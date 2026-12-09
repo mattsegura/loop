@@ -1,0 +1,17 @@
+{
+  "name": "loop",
+  "description": "Loop for Claude Code: the Loop MCP server, the Loop Skills and the session start reminder.",
+  "owner": {
+    "name": "Loop",
+    "url": "https://useloop.sh"
+  },
+  "plugins": [
+    {
+      "name": "loop",
+      "description": "Loop: one shared gateway for your AI agents. Connected apps and accounts, Profiles, Skills, Memory, and an encrypted Vault, through four tools: loop__search, loop__inspect, loop__run, and loop__save.",
+      "version": "1.0.0",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

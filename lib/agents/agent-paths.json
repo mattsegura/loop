@@ -1,0 +1,310 @@
+{
+  "version": 1,
+  "description": "The folders where each agent app reads Skills. One table for Loop: lib/agents/manifest.mjs reads it (getGlobalSkillDirs, getAgentSkillPaths). A path can start with ~ (the home folder) and can hold ${VAR:-fallback} (an environment variable, else the fallback). A project folder is relative to the project.",
+  "source": {
+    "name": "vercel-labs/skills",
+    "file": "src/agents/definitions.ts",
+    "url": "https://raw.githubusercontent.com/vercel-labs/skills/main/src/agents/definitions.ts",
+    "license": "MIT",
+    "syncedAt": "2026-12-06",
+    "check": "node scripts/check-agent-paths.mjs (weekly: .github/workflows/agent-paths-sync.yml)"
+  },
+  "globalSkillDirs": [
+    {
+      "id": "claude-code",
+      "label": "Claude Code",
+      "path": "${CLAUDE_CONFIG_DIR:-~/.claude}/skills",
+      "legacy": false
+    },
+    {
+      "id": "codex",
+      "label": "Codex",
+      "path": "${CODEX_HOME:-~/.codex}/skills",
+      "legacy": true
+    },
+    {
+      "id": "antigravity",
+      "label": "Antigravity",
+      "path": "${GEMINI_CONFIG_DIR:-~/.gemini}/config/skills",
+      "legacy": false
+    },
+    {
+      "id": "cursor",
+      "label": "Cursor",
+      "path": "~/.cursor/skills",
+      "legacy": false
+    },
+    {
+      "id": "shared-agents",
+      "label": "Shared Agents (~/.agents)",
+      "path": "~/.agents/skills",
+      "legacy": false
+    },
+    {
+      "id": "hermes",
+      "label": "Hermes",
+      "path": "${HERMES_HOME:-~/.hermes}/skills",
+      "legacy": false
+    },
+    {
+      "id": "gemini",
+      "label": "Gemini CLI",
+      "path": "${GEMINI_CONFIG_DIR:-~/.gemini}/skills",
+      "legacy": false
+    },
+    {
+      "id": "opencode",
+      "label": "OpenCode",
+      "path": "${XDG_CONFIG_HOME:-~/.config}/opencode/skills",
+      "legacy": false
+    },
+    {
+      "id": "windsurf",
+      "label": "Windsurf",
+      "path": "~/.codeium/windsurf/skills",
+      "legacy": false
+    },
+    {
+      "id": "goose",
+      "label": "Goose",
+      "path": "${XDG_CONFIG_HOME:-~/.config}/goose/skills",
+      "legacy": false
+    },
+    {
+      "id": "github-copilot",
+      "label": "GitHub Copilot",
+      "path": "~/.copilot/skills",
+      "legacy": false
+    },
+    {
+      "id": "openclaw",
+      "label": "OpenClaw",
+      "path": "~/.openclaw/skills",
+      "legacy": false
+    }
+  ],
+  "agents": [
+    {
+      "id": "claude-code",
+      "label": "Claude Code",
+      "upstream": "claude-code",
+      "globalSkillsDir": "${CLAUDE_CONFIG_DIR:-~/.claude}/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".claude/skills"
+      ]
+    },
+    {
+      "id": "codex",
+      "label": "Codex",
+      "upstream": "codex",
+      "globalSkillsDir": "~/.agents/skills",
+      "legacyGlobalSkillsDirs": [
+        "${CODEX_HOME:-~/.codex}/skills"
+      ],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ],
+      "note": "Codex reads ~/.agents/skills. $CODEX_HOME/skills is the folder of older versions."
+    },
+    {
+      "id": "antigravity",
+      "label": "Antigravity",
+      "upstream": "antigravity",
+      "globalSkillsDir": "${GEMINI_CONFIG_DIR:-~/.gemini}/config/skills",
+      "upstreamGlobalSkillsDir": "~/.gemini/config/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ],
+      "note": "Loop also follows GEMINI_CONFIG_DIR, as its hooks do."
+    },
+    {
+      "id": "cursor",
+      "label": "Cursor",
+      "upstream": "cursor",
+      "globalSkillsDir": "~/.cursor/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    },
+    {
+      "id": "pi",
+      "label": "Pi",
+      "upstream": "pi",
+      "globalSkillsDir": "~/.agents/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    },
+    {
+      "id": "hermes",
+      "label": "Hermes",
+      "upstream": "hermes-agent",
+      "globalSkillsDir": "${HERMES_HOME:-~/.hermes}/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".hermes/skills"
+      ]
+    },
+    {
+      "id": "gemini",
+      "label": "Gemini CLI",
+      "upstream": "gemini-cli",
+      "globalSkillsDir": "${GEMINI_CONFIG_DIR:-~/.gemini}/skills",
+      "upstreamGlobalSkillsDir": "~/.gemini/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ],
+      "note": "Loop also follows GEMINI_CONFIG_DIR, as its MCP settings do."
+    },
+    {
+      "id": "opencode",
+      "label": "OpenCode",
+      "upstream": "opencode",
+      "globalSkillsDir": "${XDG_CONFIG_HOME:-~/.config}/opencode/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    },
+    {
+      "id": "windsurf",
+      "label": "Windsurf",
+      "upstream": "windsurf",
+      "globalSkillsDir": "~/.codeium/windsurf/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".windsurf/skills"
+      ]
+    },
+    {
+      "id": "goose",
+      "label": "Goose",
+      "upstream": "goose",
+      "globalSkillsDir": "${XDG_CONFIG_HOME:-~/.config}/goose/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".goose/skills"
+      ]
+    },
+    {
+      "id": "github-copilot",
+      "label": "GitHub Copilot",
+      "upstream": "github-copilot",
+      "globalSkillsDir": "~/.copilot/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    },
+    {
+      "id": "openclaw",
+      "label": "OpenClaw",
+      "upstream": "openclaw",
+      "globalSkillsDir": "~/.openclaw/skills",
+      "upstreamGlobalSkillsDir": "getOpenClawGlobalSkillsDir()",
+      "legacyGlobalSkillsDirs": [
+        "~/.clawdbot/skills",
+        "~/.moltbot/skills"
+      ],
+      "projectSkillsDirs": [
+        "skills"
+      ],
+      "note": "Upstream uses ~/.clawdbot or ~/.moltbot when ~/.openclaw does not exist: the folders of its earlier names."
+    },
+    {
+      "id": "zed",
+      "label": "Zed",
+      "upstream": "zed",
+      "globalSkillsDir": "~/.agents/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    },
+    {
+      "id": "kimi-code",
+      "label": "Kimi",
+      "upstream": "kimi-code-cli",
+      "globalSkillsDir": "~/.agents/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    },
+    {
+      "id": "cline",
+      "label": "Cline",
+      "upstream": "cline",
+      "globalSkillsDir": "~/.agents/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    },
+    {
+      "id": "amp",
+      "label": "Amp",
+      "upstream": "amp",
+      "globalSkillsDir": "${XDG_CONFIG_HOME:-~/.config}/agents/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    },
+    {
+      "id": "roo",
+      "label": "Roo Code",
+      "upstream": "roo",
+      "globalSkillsDir": "~/.roo/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".roo/skills"
+      ]
+    },
+    {
+      "id": "kiro",
+      "label": "Kiro CLI",
+      "upstream": "kiro-cli",
+      "globalSkillsDir": "~/.kiro/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".kiro/skills"
+      ]
+    },
+    {
+      "id": "qwen-code",
+      "label": "Qwen Code",
+      "upstream": "qwen-code",
+      "globalSkillsDir": "~/.qwen/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".qwen/skills"
+      ]
+    },
+    {
+      "id": "continue",
+      "label": "Continue",
+      "upstream": "continue",
+      "globalSkillsDir": "~/.continue/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".continue/skills"
+      ]
+    },
+    {
+      "id": "droid",
+      "label": "Droid",
+      "upstream": "droid",
+      "globalSkillsDir": "~/.factory/skills",
+      "legacyGlobalSkillsDirs": [],
+      "projectSkillsDirs": [
+        ".agents/skills"
+      ]
+    }
+  ]
+}

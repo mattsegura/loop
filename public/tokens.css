@@ -1,0 +1,195 @@
+/* Shared design tokens for Loop (index, landing, invite, join), with seven Looks at the end.
+   Midnight & Ivory palette with WCAG AA >= 4.5:1 text contrast, plus Paper, Night, Moss, Tide, Graphite. */
+:root {
+  --bg: light-dark(#F5F3EC, #0C1424);
+  --ink: light-dark(#0C1424, #F5F3EC);
+  --text: light-dark(#18233A, #D3D6DC);
+  --muted: light-dark(#46526A, #C4CBD8);
+  --soft: light-dark(#525F78, #A8B2C4);
+  --faint: light-dark(#525F78, #A8B2C4);
+  --hair: light-dark(rgba(12, 20, 36, .16), rgba(211, 214, 220, .18));
+  --line: light-dark(#D8D6CE, #273552);
+  --card: light-dark(#FBFBF8, #18233A);
+  --card-line: light-dark(#E3E0D7, #22304B);
+  /* A field or box edge that must be seen (inputs, forms). Several rules used it before it was defined. */
+  --border: light-dark(rgba(12, 20, 36, .24), rgba(211, 214, 220, .24));
+  --surface: var(--card);
+  --focus: var(--ink);
+  --tint: light-dark(#EAE7DE, #152036);
+  --tint2: light-dark(#F0EDE5, #111A2D);
+  --brand: light-dark(#0C1424, #F5F3EC);
+  --brown: light-dark(#0C1424, #F5F3EC);
+  --brown-2: light-dark(#18233A, #D3D6DC);
+  --code-bg: #080E1A;
+  --code-ink: #F5F3EC;
+  --code-border: light-dark(rgba(12, 20, 36, .2), rgba(211, 214, 220, .16));
+  --nav-bg: #18233A;
+  --nav-ink: #D3D6DC;
+  --nav-active: #F5F3EC;
+  --nav-active-bg: light-dark(rgba(245, 243, 236, .16), rgba(245, 243, 236, .14));
+  --ok: light-dark(#2A6647, #8CD0A8);
+  --ok-bg: light-dark(#E3EFE7, #1B2E2A);
+  --warn: light-dark(#824F15, #E5B56E);
+  --warn-bg: light-dark(#F6ECD9, #2E271E);
+  --no: light-dark(#9F3A2B, #F49A8B);
+  --no-bg: light-dark(#F7E7E4, #332229);
+  --info: light-dark(#2C4F7C, #B4C6E7);
+  --info-bg: light-dark(#E4ECF5, #202A40);
+  --hover: light-dark(rgba(12, 20, 36, .04), rgba(211, 214, 220, .06));
+  --hover-strong: light-dark(rgba(12, 20, 36, .08), rgba(211, 214, 220, .11));
+  --scrim: light-dark(rgba(12, 20, 36, .24), rgba(4, 8, 16, .56));
+  --shadow-sm: light-dark(0 1px 3px rgba(12, 20, 36, .10), 0 1px 3px rgba(0, 0, 0, .40));
+  --shadow-md: light-dark(0 14px 36px -12px rgba(12, 20, 36, .20), 0 18px 44px -10px rgba(0, 0, 0, .62));
+  --z-dock: 10;
+  --z-header: 20;
+  --z-banner: 25;
+  --z-page: 30;
+  --z-approval: 40;
+  --z-sheet: 50;
+  --z-toast: 60;
+  --z-skip: 80;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+
+/* Map and canvas colors. A canvas cannot read CSS variables by itself, so the Library map reads
+   these with getComputedStyle and keeps its old hex values as fallbacks. Each Look below sets
+   its own copy. */
+:root {
+  --map-paper: var(--bg);
+  --map-bg: var(--map-paper);
+  --map-ink: var(--ink);
+  --map-label: var(--muted);
+  --map-line: var(--hair);
+  --map-about: light-dark(#7D5342, #D8A994);
+  --map-preference: light-dark(#32507C, #A9BCE2);
+  --map-work: light-dark(#2A6647, #8CD0A8);
+  --map-fact: light-dark(#92621A, #E5B56E);
+  --map-memory: light-dark(#7D5342, #D8A994);
+  --map-source: light-dark(#315674, #9EC2DF);
+  --map-note: light-dark(#5D5088, #B9ACE0);
+  --map-task: light-dark(#915632, #D89A77);
+  --map-people: light-dark(#171E2E, #D3D6DC);
+  --map-connection: light-dark(#236562, #88CCC5);
+  --map-skill: light-dark(#5C6825, #C0CC87);
+  --map-vault: light-dark(#7A5F22, #DFC079);
+  --map-app: light-dark(#6B4473, #CFA4D3);
+}
+
+/* ── Looks ────────────────────────────────────────────────────────────────────
+   Seven full palettes. theme-boot.js sets <html data-look="..."> before the page paints.
+   Midnight is the default Loop Look; Ivory is its light companion. Paper and Night are the classic
+   warm paper-and-espresso Loop palettes.
+   Every text color (--ink, --text, --muted, --soft, --faint, --brand) is >= 4.5:1 on --bg,
+   --card and --tint, and every state color is >= 4.5:1 on its own -bg and --card
+   (test/onboarding-themes.test.mjs checks this). The selectors are :root[data-look=...] so they
+   win over the light-dark() defaults in app.css. */
+:root[data-look="midnight"] {
+  color-scheme: dark;
+  --bg: #0C1424; --ink: #F5F3EC; --text: #D3D6DC; --muted: #C4CBD8; --soft: #A8B2C4; --faint: #A8B2C4;
+  --hair: rgba(211, 214, 220, .18); --line: #273552; --card: #18233A; --card-line: #22304B; --border: rgba(211, 214, 220, .24);
+  --tint: #152036; --tint2: #111A2D; --brand: #F5F3EC; --brown: #F5F3EC; --brown-2: #D3D6DC;
+  --code-bg: #080E1A; --code-ink: #F5F3EC; --code-border: rgba(211, 214, 220, .16);
+  --nav-bg: #18233A; --nav-ink: #D3D6DC; --nav-active: #F5F3EC; --nav-active-bg: rgba(245, 243, 236, .14);
+  --ok: #8CD0A8; --ok-bg: #152826; --warn: #E5B56E; --warn-bg: #29221A; --no: #F49A8B; --no-bg: #2C1D24; --info: #B4C6E7; --info-bg: #18243A;
+  --hover: rgba(211, 214, 220, .06); --hover-strong: rgba(211, 214, 220, .11); --scrim: rgba(4, 8, 16, .56);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, .40); --shadow-md: 0 18px 44px -10px rgba(0, 0, 0, .62);
+  --map-paper: #0C1424; --map-ink: #F5F3EC; --map-label: #C4CBD8; --map-line: rgba(211, 214, 220, .28);
+  --map-about: #D8A994; --map-preference: #A9BCE2; --map-work: #8CD0A8; --map-fact: #E5B56E; --map-memory: #D8A994;
+  --map-source: #9EC2DF; --map-note: #B9ACE0; --map-task: #D89A77; --map-people: #D3D6DC; --map-connection: #88CCC5;
+  --map-skill: #C0CC87; --map-vault: #DFC079; --map-app: #CFA4D3;
+}
+:root[data-look="ivory"] {
+  color-scheme: light;
+  --bg: #F5F3EC; --ink: #0C1424; --text: #18233A; --muted: #46526A; --soft: #525F78; --faint: #525F78;
+  --hair: rgba(12, 20, 36, .16); --line: #D8D6CE; --card: #FBFBF8; --card-line: #E3E0D7; --border: rgba(12, 20, 36, .24);
+  --tint: #EAE7DE; --tint2: #F0EDE5; --brand: #0C1424; --brown: #0C1424; --brown-2: #18233A;
+  --code-bg: #080E1A; --code-ink: #F5F3EC; --code-border: rgba(12, 20, 36, .2);
+  --nav-bg: #18233A; --nav-ink: #D3D6DC; --nav-active: #F5F3EC; --nav-active-bg: rgba(245, 243, 236, .16);
+  --ok: #2A6647; --ok-bg: #E3EFE7; --warn: #824F15; --warn-bg: #F6ECD9; --no: #9F3A2B; --no-bg: #F7E7E4; --info: #2C4F7C; --info-bg: #E4ECF5;
+  --hover: rgba(12, 20, 36, .04); --hover-strong: rgba(12, 20, 36, .08); --scrim: rgba(12, 20, 36, .24);
+  --shadow-sm: 0 1px 3px rgba(12, 20, 36, .10); --shadow-md: 0 14px 36px -12px rgba(12, 20, 36, .20);
+  --map-paper: #F5F3EC; --map-ink: #0C1424; --map-label: #46526A; --map-line: rgba(12, 20, 36, .18);
+  --map-about: #7D5342; --map-preference: #32507C; --map-work: #2A6647; --map-fact: #92621A; --map-memory: #7D5342;
+  --map-source: #315674; --map-note: #5D5088; --map-task: #915632; --map-people: #0C1424; --map-connection: #236562;
+  --map-skill: #5C6825; --map-vault: #7A5F22; --map-app: #6B4473;
+}
+:root[data-look="paper"] {
+  color-scheme: light;
+  --bg: #FDFCFB; --ink: #3F2C2A; --text: #4D3533; --muted: #6F5A57; --soft: #7E6865; --faint: #7E6865;
+  --hair: rgba(77, 53, 51, .16); --line: #E8DFDC; --card: #FFFFFF; --card-line: #EFE7E4; --border: rgba(77, 53, 51, .22);
+  --tint: #F5EFED; --tint2: #F7F2F0; --brand: #4D3533; --brown: #4D3533; --brown-2: #64494A;
+  --code-bg: #3F2C2A; --code-ink: #F3EAE7; --code-border: rgba(77, 53, 51, .2);
+  --nav-bg: #4D3533; --nav-ink: #E9DEDB; --nav-active: #FFFFFF; --nav-active-bg: rgba(255, 255, 255, .16);
+  --ok: #3F7556; --ok-bg: #E9F2EC; --warn: #8E5B22; --warn-bg: #FBF1E4; --no: #A3412F; --no-bg: #FBEBE7; --info: #4B5E86; --info-bg: #ECEFF6;
+  --hover: rgba(77, 53, 51, .045); --hover-strong: rgba(77, 53, 51, .09); --scrim: rgba(63, 44, 42, .24);
+  --shadow-sm: 0 1px 3px rgba(63, 44, 42, .11); --shadow-md: 0 14px 36px -12px rgba(63, 44, 42, .22);
+  --map-about: #8A5A44; --map-preference: #4B5E86; --map-work: #3F7556; --map-fact: #B07A2A; --map-memory: #8A5A44;
+  --map-source: #3F5F7A; --map-note: #6B5B8E; --map-task: #A0603A; --map-people: #4D3533; --map-connection: #2F6F6A;
+  --map-skill: #6E7A34; --map-vault: #8A6D2C; --map-app: #7A4E7E;
+}
+:root[data-look="night"] {
+  color-scheme: dark;
+  --bg: #1A1614; --ink: #F1E5E4; --text: #E6D8D6; --muted: #C3AEAA; --soft: #B49F9C; --faint: #B49F9C;
+  --hair: rgba(230, 216, 214, .16); --line: #36312F; --card: #241F1E; --card-line: #2D2927; --border: rgba(230, 216, 214, .2);
+  --tint: #252120; --tint2: #211F1E; --brand: #E6D8D6; --brown: #E6D8D6; --brown-2: #CEBFBF;
+  --code-bg: #110E0D; --code-ink: #F3EAE7; --code-border: rgba(230, 216, 214, .16);
+  --nav-bg: #3A2F2D; --nav-ink: #E9DEDB; --nav-active: #FFFFFF; --nav-active-bg: rgba(255, 255, 255, .16);
+  --ok: #87B89A; --ok-bg: #202522; --warn: #D19F6E; --warn-bg: #241F18; --no: #F0907D; --no-bg: #2A211F; --info: #A1B5DD; --info-bg: #222427;
+  --hover: rgba(230, 216, 214, .055); --hover-strong: rgba(230, 216, 214, .10); --scrim: rgba(10, 8, 7, .56);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, .42); --shadow-md: 0 18px 44px -10px rgba(0, 0, 0, .64);
+  --map-about: #D39C83; --map-preference: #A3B3D6; --map-work: #8EC0A1; --map-fact: #DDB06A; --map-memory: #D39C83;
+  --map-source: #9DBCD7; --map-note: #B2A4D6; --map-task: #CD906D; --map-people: #E6D8D6; --map-connection: #86C2BC;
+  --map-skill: #B9C47E; --map-vault: #D6B871; --map-app: #C79BCB;
+}
+:root[data-look="moss"] {
+  color-scheme: light;
+  --bg: #F3F6EF; --ink: #1E3226; --text: #2A4032; --muted: #475C4D; --soft: #536857; --faint: #536857;
+  --hair: rgba(42, 64, 50, .16); --line: #D9E2D3; --card: #FBFCF9; --card-line: #E4EBDF; --border: rgba(42, 64, 50, .24);
+  --tint: #E8EEE3; --tint2: #EEF2EA; --brand: #2F5D3F; --brown: #2F5D3F; --brown-2: #3F6E4F;
+  --code-bg: #1E3226; --code-ink: #F3F6EF; --code-border: rgba(42, 64, 50, .2);
+  --nav-bg: #2F5D3F; --nav-ink: #E6EFE9; --nav-active: #FFFFFF; --nav-active-bg: rgba(255, 255, 255, .16);
+  --ok: #2E6943; --ok-bg: #E2EEE4; --warn: #805018; --warn-bg: #F5EDDB; --no: #9E3B2B; --no-bg: #F7E7E2; --info: #38527A; --info-bg: #E5EBF2;
+  --hover: rgba(30, 50, 38, .045); --hover-strong: rgba(30, 50, 38, .09); --scrim: rgba(30, 50, 38, .24);
+  --shadow-sm: 0 1px 3px rgba(30, 50, 38, .10); --shadow-md: 0 14px 36px -12px rgba(30, 50, 38, .20);
+  --map-about: #7E5640; --map-preference: #44597F; --map-work: #2F6B45; --map-fact: #9A6A1F; --map-memory: #7E5640;
+  --map-source: #3A5A73; --map-note: #62558A; --map-task: #965A35; --map-people: #2A4032; --map-connection: #2A6964;
+  --map-skill: #5F6B26; --map-vault: #7E6326; --map-app: #714877;
+}
+:root[data-look="tide"] {
+  color-scheme: light;
+  --bg: #F2F6F9; --ink: #1A2938; --text: #243646; --muted: #41566A; --soft: #4D6275; --faint: #4D6275;
+  --hair: rgba(36, 54, 70, .16); --line: #D6E0E8; --card: #FBFCFD; --card-line: #E2E9EF; --border: rgba(36, 54, 70, .24);
+  --tint: #E6EDF3; --tint2: #ECF1F5; --brand: #1F4E79; --brown: #1F4E79; --brown-2: #2D5F8B;
+  --code-bg: #1A2938; --code-ink: #F2F6F9; --code-border: rgba(36, 54, 70, .2);
+  --nav-bg: #1F4E79; --nav-ink: #E5EFF7; --nav-active: #FFFFFF; --nav-active-bg: rgba(255, 255, 255, .16);
+  --ok: #2C6848; --ok-bg: #E2EEE7; --warn: #7F4F19; --warn-bg: #F5ECDC; --no: #9F3C2D; --no-bg: #F7E6E3; --info: #2E5482; --info-bg: #E3EBF5;
+  --hover: rgba(26, 41, 56, .045); --hover-strong: rgba(26, 41, 56, .09); --scrim: rgba(26, 41, 56, .24);
+  --shadow-sm: 0 1px 3px rgba(26, 41, 56, .10); --shadow-md: 0 14px 36px -12px rgba(26, 41, 56, .20);
+  --map-about: #865741; --map-preference: #2E5482; --map-work: #2C6848; --map-fact: #9A6A1F; --map-memory: #865741;
+  --map-source: #2F5A78; --map-note: #5E528C; --map-task: #965A35; --map-people: #243646; --map-connection: #22686A;
+  --map-skill: #5F6B26; --map-vault: #7E6326; --map-app: #6E4876;
+}
+:root[data-look="graphite"] {
+  color-scheme: dark;
+  --bg: #1B1F24; --ink: #ECEFF3; --text: #DCE1E7; --muted: #B7C0CA; --soft: #A7B1BC; --faint: #A7B1BC;
+  --hair: rgba(220, 225, 231, .16); --line: #353C45; --card: #242930; --card-line: #2E343C; --border: rgba(220, 225, 231, .2);
+  --tint: #283038; --tint2: #21262C; --brand: #D9B25F; --brown: #D9B25F; --brown-2: #C9A452;
+  --code-bg: #14171B; --code-ink: #ECEFF3; --code-border: rgba(220, 225, 231, .16);
+  --nav-bg: #2A3038; --nav-ink: #DCE1E7; --nav-active: #FFFFFF; --nav-active-bg: rgba(255, 255, 255, .16);
+  --ok: #8DC5A1; --ok-bg: #1F2A25; --warn: #DFAE6C; --warn-bg: #2B2519; --no: #F09485; --no-bg: #2E2122; --info: #A7BDDA; --info-bg: #212834;
+  --hover: rgba(220, 225, 231, .055); --hover-strong: rgba(220, 225, 231, .10); --scrim: rgba(8, 10, 13, .56);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, .42); --shadow-md: 0 18px 44px -10px rgba(0, 0, 0, .64);
+  --map-about: #D9A58C; --map-preference: #A7BDDA; --map-work: #8DC5A1; --map-fact: #DFB46E; --map-memory: #D9A58C;
+  --map-source: #9EC0DA; --map-note: #B9ACDB; --map-task: #D69A76; --map-people: #DCE1E7; --map-connection: #8CC7C1;
+  --map-skill: #BFCB84; --map-vault: #D9B25F; --map-app: #CDA2D1;
+}
+
+/* Per-Look bottom navigation bar surfaces (moved from onboarding.css). */
+:root[data-look="midnight"] .nav { background: var(--nav-bg); box-shadow: 0 8px 24px rgba(0, 0, 0, .45), inset 0 0 0 1px rgba(211, 214, 220, .14); }
+:root[data-look="ivory"] .nav { background: var(--nav-bg); }
+:root[data-look="paper"] .nav { background: var(--nav-bg); }
+:root[data-look="night"] .nav { background: var(--nav-bg); }
+:root[data-look="graphite"] .nav { background: var(--nav-bg); }
+:root[data-look="tide"] .nav, :root[data-look="moss"] .nav { background: var(--brand); }

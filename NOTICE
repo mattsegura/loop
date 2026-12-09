@@ -1,0 +1,29 @@
+Loop
+Copyright (c) 2026 Matthew Segura (https://useloop.sh)
+
+Open-Source Core License
+------------------------
+Unless stated otherwise in a file or directory LICENSE, the open-source Loop local
+gateway and client source code in this repository is licensed under the GNU Affero
+General Public License v3.0 (AGPL-3.0-only). See the LICENSE file for full terms.
+
+Commercial licensing (non-AGPL) and hosted Loop Cloud plans are available from
+Matthew Segura at https://useloop.sh (contact: sales@useloop.sh).
+
+Proprietary Cloud Extension Exclusion
+-------------------------------------
+Any files under `cloud/` or `deploy/` (when present in a commercial or hosted build)
+are proprietary and All Rights Reserved (see `cloud/LICENSE`). They are not licensed
+under AGPL-3.0-only.
+
+Trademark and Brand Assets Exclusion
+------------------------------------
+The "Loop" name, the "useloop.sh" domain, the Loop logo (`public/logo.svg`), app icons
+(`public/favicon.svg`, `public/favicon.png`, `public/apple-touch-icon.png`,
+`public/icon-512.png`), preview imagery (`public/og-preview.png`), and marketing site
+copy are trademarks and brand assets of Matthew Segura. They are NOT licensed under
+AGPL-3.0-only.
+
+If you fork or redistribute modified versions of Loop under AGPL-3.0-only, you must
+remove or replace Loop's logos and branding so your distribution does not imply
+official endorsement or affiliation with Loop or useloop.sh.

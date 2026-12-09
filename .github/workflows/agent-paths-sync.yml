@@ -1,0 +1,60 @@
+name: Agent paths sync
+
+# Each week, compare the vendored table of agent folders (lib/agents/agent-paths.json) with its source,
+# vercel-labs/skills src/agents/definitions.ts. The job changes no file. When the source differs, the job fails and
+# opens (or updates) one issue with the difference, so that a person updates the table.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: agent-paths-sync
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    name: Compare with the source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Compare the table with its source
+        id: diff
+        run: |
+          set +e
+          node scripts/check-agent-paths.mjs --markdown > agent-paths-diff.md
+          code=$?
+          cat agent-paths-diff.md
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Report a difference
+        if: steps.diff.outputs.code == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Agent path table differs from its source"
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file agent-paths-diff.md
+          else
+            gh issue create --title "$title" --body-file agent-paths-diff.md
+          fi
+
+      - name: Fail when the table differs or the source cannot be read
+        if: steps.diff.outputs.code != '0'
+        run: |
+          echo "check-agent-paths ended with code ${{ steps.diff.outputs.code }} (1: the table differs, 2: the source cannot be read)."
+          exit 1

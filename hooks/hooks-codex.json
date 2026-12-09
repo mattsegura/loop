@@ -1,0 +1,16 @@
+{
+  "description": "Loop: at the start of a session, tell the agent to check Loop first (no network call).",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/loop-hook.mjs\" session-start --client codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

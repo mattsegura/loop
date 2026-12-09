@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "loop": {
+      "type": "http",
+      "url": "https://useloop.sh/mcp"
+    }
+  }
+}

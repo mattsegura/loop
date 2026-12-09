@@ -1,0 +1,50 @@
+{
+  "name": "loop-local-hub",
+  "version": "1.0.0",
+  "description": "Open-source gateway for your AI agents — shared connections, profiles, skills, memory, encrypted Vault, and approvals.",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "gateway",
+    "vault",
+    "oauth",
+    "claude",
+    "codex",
+    "cursor"
+  ],
+  "type": "module",
+  "bin": {
+    "loop": "./scripts/loop.mjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "preview": "node scripts/preview-worktree.mjs",
+    "preview:codex": "node scripts/codex-preview.mjs",
+    "restart": "sh scripts/restart-loop.sh",
+    "autoreload": "node scripts/auto-restart.mjs",
+    "connect": "node scripts/connect-agents.mjs",
+    "update": "node scripts/loop.mjs update",
+    "hooks": "node scripts/agent-hooks.mjs",
+    "test": "node scripts/run-tests.mjs --mode=all",
+    "test:unit": "node scripts/run-tests.mjs --mode=unit",
+    "test:changed": "node scripts/run-tests.mjs --mode=changed",
+    "test:rerun": "node scripts/run-tests.mjs --mode=rerun",
+    "test:audit": "node --test --test-reporter=spec test/audit/*.test.mjs"
+  },
+  "dependencies": {
+    "@json-render/core": "^0.23.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ioredis": "^6.1.1",
+    "jose": "^6.2.18",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "linkedom": "^0.18.15"
+  }
+}

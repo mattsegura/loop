@@ -1,0 +1,40 @@
+{
+  "name": "loop",
+  "version": "1.0.0",
+  "description": "Loop: one shared gateway for your AI agents. Connected apps and accounts, Profiles, Skills, Memory, and an encrypted Vault, through four tools: loop__search, loop__inspect, loop__run, and loop__save.",
+  "author": {
+    "name": "Loop",
+    "url": "https://useloop.sh"
+  },
+  "homepage": "https://useloop.sh",
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "loop",
+    "mcp",
+    "connections",
+    "profiles",
+    "skills",
+    "memory",
+    "vault"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks-codex.json",
+  "interface": {
+    "displayName": "Loop",
+    "shortDescription": "One shared gateway for the connected apps, Profiles, Skills, Memory, and Vault of your agents",
+    "longDescription": "Loop gives each of your agents the same connected apps and accounts, Profiles, Skills, Memory, and encrypted Vault. The agent finds a tool or item with loop__search, inspects details with loop__inspect, runs it with loop__run, and saves with loop__save. Sign in with `codex mcp login loop`.",
+    "developerName": "Loop",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "What do I have connected in Loop?",
+      "Show my Loop profiles and skills."
+    ],
+    "websiteURL": "https://useloop.sh"
+  }
+}
