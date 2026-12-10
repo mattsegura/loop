@@ -158,4 +158,11 @@ test('the gateway rule: a connection credential is blocked, a bound item passes,
 
   await vault.set('LOOSE', 'loose-value', {});
   assert.deepEqual((await check('LOOSE', { text: '{{vault:LOOSE}}' })).unboundKeys, ['LOOSE'], 'an item that no Connection uses needs approval');
+
+  const unapproved = { ...PAY, addedBy: { kind: 'agent', name: 'Helper', agentId: 'ag_1', approved: false } };
+  assert.equal(
+    (await check('CARD', { card: { number: '{{vault:CARD}}' } }, { conn: unapproved })).blocked?.code,
+    'unapproved_connection',
+    'an unapproved agent-added connection never receives Vault items',
+  );
 });

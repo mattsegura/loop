@@ -507,6 +507,16 @@ describe('Vault', () => {
       masks(Buffer.from(`Bearer ${SECRET}`).toString('base64'));
     });
 
+    it('HTML entities and long secrets (> 512 chars) without RegExp caps', () => {
+      const htmlEscaped = SECRET.replace(/&/g, '&amp;').replace(/\//g, '&#x2f;').replace(/_/g, '&#95;');
+      masks(htmlEscaped);
+      const longSecret = `sk_long_${'a1b2c3d4'.repeat(80)}_end`;
+      assert.equal(maskSecrets(`v=${encodeURIComponent(encodeURIComponent(longSecret))}`, [longSecret]), `v=${MASK}`);
+      // Repeated %25 text stays linear-time with zero catastrophic stalls.
+      const noisy = `${'%25'.repeat(5000)} ${SECRET}`;
+      assert.equal(maskSecrets(noisy, [SECRET]).endsWith(` ${MASK}`), true);
+    });
+
     it('no false positives: unrelated hex, percent-encoding, escapes, short secrets and numbers', () => {
       const text = `id ${CORE} sk_bench_ deadbeef ${Buffer.from('sk_bench_9f8e').toString('hex')} %41%42 \\u0041 a+b`;
       assert.equal(maskSecrets(text, [SECRET]), text);
@@ -515,8 +525,9 @@ describe('Vault', () => {
       assert.equal(maskSecrets(`h=${shortHex}`, ['a1b2']), `h=${shortHex}`);
       // Secrets under 4 characters stay whole-token matches.
       assert.equal(maskSecrets('abc abcd %61%62%63', ['abc']), `${MASK} abcd %61%62%63`);
-      // A numeric secret that is a JSON value stays valid JSON.
-      assert.deepEqual(JSON.parse(maskSecrets('{"pin":4829,"other":14829}', ['4829'])), { pin: MASK, other: `1${MASK}` });
+      // A short numeric secret masks exact JSON number matches without corrupting unrelated numbers.
+      assert.deepEqual(JSON.parse(maskSecrets('{"pin":4829,"other":14829}', ['4829'])), { pin: MASK, other: 14829 });
+      assert.equal(maskSecrets('pin=4829 id=14829', ['4829']), `pin=${MASK} id=14829`);
     });
   });
 });
