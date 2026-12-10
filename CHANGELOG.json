@@ -14,22 +14,26 @@
         {
           "kind": "new",
           "title": "Hosted Loop is free",
-          "detail": "Connect agents, pair computers and invite people at no cost."
+          "detail": "Connect agents, pair computers and invite people at no cost.",
+          "icon": "free"
         },
         {
           "kind": "new",
           "title": "Your keys stay hidden",
-          "detail": "Everything an agent gets back is checked for secrets first."
+          "detail": "Everything an agent gets back is checked for secrets first.",
+          "icon": "key"
         },
         {
           "kind": "new",
           "title": "One record of everything",
-          "detail": "Every action is saved in one place."
+          "detail": "Every action is saved in one place.",
+          "icon": "ledger"
         },
         {
           "kind": "new",
           "title": "Safer paired computers",
-          "detail": "Each computer signs what it sends."
+          "detail": "Each computer signs what it sends.",
+          "icon": "link"
         },
         {
           "kind": "improved",
