@@ -355,7 +355,7 @@ test('P0-2: a working call after the owner opened the sign-in marks it done with
   await run({ tool: `${conn.id}__MANAGE`, arguments: { account: 'work' } });
   const reported = body(await run({ tool: `${conn.id}__MANAGE`, signIn: { url: 'https://connect.composio.dev/link/work_mcp', app: 'Gmail' } }));
   assert.equal(reported.status, 'app_sign_in_required');
-  assert.match(reported.signInUrl, /#connections\?conn=/, 'agents give only the Loop link');
+  assert.match(reported.signInUrl, /#home\?app=/, 'agents give only the Loop link');
   assert.doesNotMatch(JSON.stringify(reported), /connect\.composio\.dev\/link/, 'never the upstream link');
   assert.match(reported.nextStep, /Loop marks the sign-in as done by itself/);
 

@@ -1,5 +1,5 @@
 // The Loop plugin (docs/plugin-bundle.md): this repository is a plugin for Claude Code and for Codex, with the Loop
-// MCP server, the Loop Skills and the session start hook. The bundle holds no secret: each app signs in with OAuth.
+// MCP server and the Loop Skills. The bundle holds no secret: each app signs in with OAuth.
 // Each test uses temporary folders only: never the real ~/.claude or ~/.codex.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

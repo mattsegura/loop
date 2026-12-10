@@ -144,11 +144,11 @@ test('P2-4: refusalResult keeps the words and adds code, field, keys and ownerUr
     error: 'Only the Loop owner can set "remoteAccess", in the Loop dashboard.',
     code: 'owner_only_field',
     field: 'remoteAccess',
-    ownerUrl: 'https://loop.example/#connections?conn=notes',
+    ownerUrl: 'https://loop.example/#home?app=notes',
   });
-  assert.equal(ownerPageUrl(access, 'agent', 'muse'), 'https://loop.example/#agents?agent=muse&tab=access');
+  assert.equal(ownerPageUrl(access, 'agent', 'muse'), 'https://loop.example/#agents/muse/more');
   assert.equal(ownerPageUrl(access, 'vault', 'K 1'), 'https://loop.example/#vault?key=K%201');
-  assert.equal(ownerPageUrl(access, 'billing'), 'https://loop.example/#settings?tab=billing');
+  assert.equal(ownerPageUrl(access, 'plan'), 'https://loop.example/#settings/plan');
   assert.equal(ownerPageUrl({ ...access, memberAgent: true }, 'connection', 'notes'), null, "a guest's agent never gets the owner's pages");
   assert.equal(ownerPageUrl(access, 'nothing'), null);
 });
@@ -167,7 +167,7 @@ test('P2-4: connection refusals carry a code, the field or keys, and a link to t
   assert.match(remote.text, /Only the Loop owner can set "remoteAccess"/);
   assert.equal(remote.structuredContent.code, 'owner_only_field');
   assert.equal(remote.structuredContent.field, 'remoteAccess');
-  assert.equal(remote.structuredContent.ownerUrl, `${loop.base}/#connections?conn=${connId}`);
+  assert.equal(remote.structuredContent.ownerUrl, `${loop.base}/#home?app=${connId}`);
 
   // An approval rule.
   const approval = await agent.call('loop__save', { type: 'connection', id: connId, data: { approval: 'allow' } });
@@ -175,7 +175,7 @@ test('P2-4: connection refusals carry a code, the field or keys, and a link to t
   assert.match(approval.text, /Agents cannot change approval policies/);
   assert.deepEqual(
     [approval.structuredContent.code, approval.structuredContent.field, approval.structuredContent.ownerUrl],
-    ['owner_only_field', 'approval', `${loop.base}/#connections?conn=${connId}`],
+    ['owner_only_field', 'approval', `${loop.base}/#home?app=${connId}`],
   );
 
   // A key that the agent does not have: the keys, and the agent's access page.
@@ -192,7 +192,7 @@ test('P2-4: connection refusals carry a code, the field or keys, and a link to t
     error: plainNotShared.text,
     code: 'SECRET_NOT_SHARED',
     keys: ['OWNER_KEY'],
-    ownerUrl: `${loop.base}/#agents?agent=${noVault.id}&tab=access`,
+    ownerUrl: `${loop.base}/#agents/${noVault.id}/more`,
   });
 
   // A Vault item locked to another website.
@@ -225,7 +225,7 @@ test('P2-4: an agent limited to a project, and an agent that cannot manage, get 
   assert.match(scopedRes.text, /limited to the "trip" profile/);
   assert.equal(scopedRes.structuredContent.code, 'profile_scope');
   assert.equal(scopedRes.structuredContent.field, 'profiles');
-  assert.equal(scopedRes.structuredContent.ownerUrl, `${loop.base}/#agents?agent=${scoped.id}&tab=access`);
+  assert.equal(scopedRes.structuredContent.ownerUrl, `${loop.base}/#agents/${scoped.id}/more`);
 
   const reader = await loop.makeAgent({ name: 'Reader', canManage: false });
   const readerRes = await reader.call('loop__save', { type: 'connection', id: made.json.mcp.id, data: { description: 'changed' } });
@@ -233,7 +233,7 @@ test('P2-4: an agent limited to a project, and an agent that cannot manage, get 
   assert.match(readerRes.text, /not allowed to change one that is in Loop|not allowed to change Loop items/);
   assert.equal(readerRes.structuredContent.code, 'agent_cannot_manage');
   assert.equal(readerRes.structuredContent.field, 'canManage');
-  assert.equal(readerRes.structuredContent.ownerUrl, `${loop.base}/#agents?agent=${reader.id}&tab=access`);
+  assert.equal(readerRes.structuredContent.ownerUrl, `${loop.base}/#agents/${reader.id}/more`);
   // The refusal changes nothing: the agent still cannot manage.
   const after = (await loop.owner('/api/agents')).json.agents.find((a) => a.id === reader.id);
   assert.equal(after.canManage, false);

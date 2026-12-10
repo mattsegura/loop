@@ -1,25 +1,7 @@
 #!/usr/bin/env node
 // Loop CLI: manage Local Loop, computer pairing, and agent connections cleanly.
 //
-// Commands:
-//   loop connect [options]     Sign in via OAuth, link local agents, or pair this computer (--pair <CODE>)
-//   loop install [options]     Install Loop MCP and canonical skill across local AI agents
-//   loop version               Show installed version and path
-//   loop status                Show version, running health, and connected agents
-//   loop check [--url ...]     Check for a newer release (explicit, never silent)
-//   loop update [--url ...]    Download, verify SHA-256, smoke-test, swap, and restart
-//   loop update --agents-only  Refresh hosted agent skill without re-login
-//   loop rollback              Switch back to the previous installed release
-//   loop start | restart       Start the relay of a paired computer (or Local Loop with --local), or restart it
-//   loop pair <CODE> [args...] Pair this computer with your Loop (starts its relay, also at each login)
-//   loop relay start|stop|restart|status|unlink   Control the thin relay of this computer
-//   loop share <program>       Share a command-line program of this computer with your Loop (one approval)
-//   loop shares | unshare <x>  List the shared programs, or stop sharing one
-//   loop profile export|import Export or import a portable Loop Profile bundle (loop.profile.v1)
-//   loop defaults [list|set|delete] Manage Job Defaults (job -> connection/tool)
-//   loop capability-map        Inspect the startup Capability Map for a Profile or agent
-//   loop policy check <connectionId> <tool> [--args JSON] [--json]   What the policy rules decide for one call
-//   loop activity [callId] [--agent <id>] [--outcome <v>] [--filter <v>] [--limit <n>] [--json]   30-day activity log
+// The commands and their options are in one table: scripts/cli/commands.mjs (`loop help`).
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { closeSync, createWriteStream, existsSync, openSync, readFileSync } from 'node:fs';
@@ -55,7 +37,6 @@ import {
   uninstallCanonicalLoopSkill,
 } from '../lib/agent-hooks.mjs';
 import {
-  AGENT_CONFIG_BACKUP_KEEP,
   INSTALLABLE_HARNESSES,
   detectInstallableAgents,
   installLoopIntoAgent,
@@ -68,6 +49,7 @@ import { SkillStore } from '../lib/skills.mjs';
 import { syncLocalSkillStubs, syncPinnedSkillStubs } from '../lib/skill-stubs.mjs';
 import { defaultDataDir } from '../lib/data-dir.mjs';
 import { installAndStartRelayService, relayServiceStatus, stopAndRemoveRelayService } from '../lib/relay-service.mjs';
+import { commandFlags, commandHelpLines, findCommand, globalHelpLines, helpData, usageText } from './cli/commands.mjs';
 import { runConnectCli, syncStandaloneAgentFiles, tryOpenBrowser } from './connect-agents.mjs';
 import { isMainModule } from '../lib/main-module.mjs';
 
@@ -663,7 +645,7 @@ async function restartRelayIfRunning({ home, env, serverDir, log = () => {}, ser
 
 /** `loop relay start | stop | restart | status | unlink [--json]` */
 async function runRelayCommand(opts, { log, tell, home, env, relayServerDir, relayService: service = null }) {
-  const usage = 'Usage: loop relay start | stop | restart | status | unlink [--json]';
+  const usage = usageText('relay');
   if (opts.rest.length > 1) throw new Error(usage);
   const sub = String(opts.rest[0] || 'status').toLowerCase();
   const say = (out, lines) => {
@@ -813,7 +795,7 @@ async function runPairCommand(opts, { fetchImpl, log, warn = () => {}, tell: tel
   const tell = tellGiven || teller(log, false);
   const code = String(opts.rest[0] || '').trim();
   if (opts.rest.length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(code)) {
-    throw new Error('Usage: loop pair <CODE> [--cloud <url>] [--name <device-name>] [--no-agents] [--dry-run] [--json]');
+    throw new Error(usageText('pair'));
   }
   const cloudUrl = requireCloudOrigin(opts.cloud || (opts.urlSpecified ? opts.url : env.LOOP_ORIGIN || DEFAULT_ORIGIN));
   const deviceName = String(opts.name || os.hostname() || 'This Computer').trim().slice(0, 80);
@@ -875,7 +857,6 @@ async function runPairCommand(opts, { fetchImpl, log, warn = () => {}, tell: tel
 // loop share <program> · loop shares · loop unshare <name-or-id>
 // ---------------------------------------------------------------------------------------------------------
 
-const SHARE_USAGE = 'Usage: loop share <program> [--name <label>] [--allow "<subcommand>"]... [--remote ask_approval|local_only|remote_auto] [--timeout <seconds>] [--description "<text>"] [--cloud <url>] [--name-device <name>] [--no-agents] [--no-open] [--dry-run] [--json]';
 const REMOTE_ACCESS_TEXT = Object.freeze({
   local_only: 'only agents on this computer',
   ask_approval: 'each agent; an agent on another computer asks you first',
@@ -940,7 +921,7 @@ async function waitForDeviceApproval({ fetchImpl, cloudUrl, start, sleep }) {
 
 /** `loop shares [--json]` (also `loop share --list`): the tools that this computer shares. */
 async function runSharesCommand(opts, { log, tell, home, env, relayServerDir, relayService = null }) {
-  if (opts.rest.length) throw new Error('Usage: loop shares [--json]');
+  if (opts.rest.length) throw new Error(usageText('shares'));
   let tools = [];
   // A computer that never had a relay shares nothing: do not start one only to say so.
   if (existsSync(relayDirOf({ home, env }))) {
@@ -971,9 +952,9 @@ async function runSharesCommand(opts, { log, tell, home, env, relayServerDir, re
 
 /** `loop unshare <name-or-id> [--json]`: finds the tool by its id, its name or the file name of its program. */
 async function runUnshareCommand(opts, { log, tell, home, env, relayServerDir, relayService = null }) {
-  if (opts.rest.length !== 1) throw new Error('Usage: loop unshare <name-or-id>');
+  if (opts.rest.length !== 1) throw new Error(usageText('unshare'));
   const wanted = String(opts.rest[0] || '').trim();
-  if (!wanted) throw new Error('Usage: loop unshare <name-or-id>   (the names are in: loop shares)');
+  if (!wanted) throw new Error(`${usageText('unshare')}   (the names are in: loop shares)`);
   if (!existsSync(relayDirOf({ home, env }))) throw new Error(`${thisComputer()} shares no program.`);
   await ensureRelayDaemonRuns({ env, home, serverDir: relayServerDir, service: relayService });
   const api = await relayApi({ home, env });
@@ -1021,7 +1002,7 @@ async function runShareCommand(opts, ctx) {
   if (opts.list && opts.rest.length) throw new Error('Usage: loop share --list');
   if (opts.list) return runSharesCommand(opts, ctx);
   const given = String(opts.rest[0] || '');
-  if (!given) throw new Error(SHARE_USAGE);
+  if (!given) throw new Error(usageText('share'));
   if (opts.rest.length > 1) {
     throw new Error(`loop share takes one program. To allow only some of its subcommands, use --allow: loop share ${given} --allow "${opts.rest.slice(1).join(' ')}"`);
   }
@@ -1238,7 +1219,7 @@ async function runShareCommand(opts, ctx) {
   return out;
 }
 
-// Each option of the CLI is in one of these two tables. An argument that starts with "-" and is in neither is
+// Each option of the CLI is in one of these two tables; scripts/cli/commands.mjs says which command reads it. An argument that starts with "-" and is in neither is
 // an error: before, it became a positional leftover and the command ran without it.
 // An option with a value: `--flag <value>` or `--flag=<value>`.
 const CLI_VALUE_FLAGS = Object.freeze({
@@ -1293,62 +1274,6 @@ const CLI_SWITCHES = Object.freeze({
   '--list': 'list',
 });
 
-const CONNECT_OPTIONS = Object.freeze([
-  '--oauth', '--claim', '--pair', '--no-pair', '--url', '--agents', '--all', '--profile', '--name', '--server-name',
-  '--no-files', '--no-open', '--headless', '--dry-run', '--json', '--token', '--remove', '--force',
-  '--unify-scopes', '--port', '--cloud', '--update', '--check', '--no-agents',
-]);
-const LOCAL_API_OPTIONS = Object.freeze(['--url', '--port', '--json']);
-// The options and the number of positional arguments that each command reads. `options: null` is a command
-// that gives its arguments to another program, which reads them itself.
-const CLI_COMMANDS = Object.freeze({
-  help: { options: [], rest: Infinity },
-  version: { options: ['--json'], rest: 0 },
-  status: { options: ['--all', '--json', '--port', '--name', '--server-name'], rest: 0 },
-  check: { options: ['--url', '--json'], rest: 0 },
-  update: { options: ['--url', '--agents-only', '--check', '--force', '--no-restart', '--no-hooks', '--json'], rest: 0 },
-  rollback: { options: ['--no-restart', '--no-hooks', '--json'], rest: 0 },
-  start: { options: ['--local', '--relay', '--port', '--no-open'], rest: 0 },
-  restart: { options: ['--local', '--json'], rest: 0 },
-  pair: { options: ['--cloud', '--url', '--name', '--dry-run', '--no-agents', '--json'], rest: 1 },
-  relay: { options: ['--json'], rest: 1 },
-  share: {
-    options: [
-      '--name', '--allow', '--remote', '--timeout', '--description', '--cloud', '--url', '--name-device',
-      '--no-agents', '--no-open', '--headless', '--dry-run', '--list', '--json',
-    ],
-    rest: Infinity,
-  },
-  shares: { options: ['--json'], rest: 0 },
-  unshare: { options: ['--json'], rest: 1 },
-  install: {
-    options: [
-      '--all', '--url', '--name', '--server-name', '--agents', '--oauth', '--token', '--no-files', '--unify-scopes',
-      '--force', '--dry-run', '--remove', '--port', '--json',
-    ],
-    rest: 0,
-    agents: true,
-    help: 'loop install --help',
-  },
-  connect: { options: CONNECT_OPTIONS, rest: 2, agents: true, help: 'loop connect --help' },
-  add: { options: CONNECT_OPTIONS, rest: 2, agents: true, help: 'loop add --help' },
-  hooks: { options: ['--dry-run', '--json'], rest: 1 },
-  skills: { options: [...LOCAL_API_OPTIONS, '--all', '--dry-run', '--data-dir', '--token'], rest: 2 },
-  profile: { options: [...LOCAL_API_OPTIONS, '--dry-run', '--profile'], rest: 2 },
-  profiles: { options: [...LOCAL_API_OPTIONS, '--dry-run', '--profile'], rest: 2 },
-  defaults: { options: [...LOCAL_API_OPTIONS, '--profile', '--note'], rest: 3 },
-  default: { options: [...LOCAL_API_OPTIONS, '--profile', '--note'], rest: 3 },
-  'capability-map': { options: [...LOCAL_API_OPTIONS, '--profile', '--agent'], rest: 0 },
-  'cap-map': { options: [...LOCAL_API_OPTIONS, '--profile', '--agent'], rest: 0 },
-  tools: { options: [...LOCAL_API_OPTIONS, '--token', '--actor', '--role'], rest: 0 },
-  call: { options: [...LOCAL_API_OPTIONS, '--token', '--actor', '--role', '--args'], rest: 2 },
-  policy: { options: [...LOCAL_API_OPTIONS, '--args'], rest: 3 },
-  activity: {
-    options: [...LOCAL_API_OPTIONS, '--agent', '--outcome', '--filter', '--limit', '--all', '--call-id', '--ref', '--before', '--actor'],
-    rest: 1,
-  },
-});
-
 // "-", a negative number and JSON are values, not options.
 const looksLikeOption = (arg) => arg.length > 1 && arg.startsWith('-') && !/^-\d/.test(arg);
 
@@ -1358,9 +1283,12 @@ export function parseLoopCliArgs(argv) {
   const versionFlag = args[0] === '--version' || args[0] === '-v' || args[0] === '-V';
   if (versionFlag) args.shift();
   const commandGiven = !versionFlag && Boolean(args[0]) && !args[0].startsWith('-');
-  const command = versionFlag ? 'version' : commandGiven ? args.shift().toLowerCase() : 'help';
+  // The word that the user typed ("add"), and the command that it is ("connect").
+  const typed = versionFlag ? 'version' : commandGiven ? args.shift().toLowerCase() : 'help';
+  const command = findCommand(typed)?.name || typed;
   const opts = {
     command,
+    typed,
     // True when the arguments had no command word (`loop`, `loop --help`).
     commandImplied: !versionFlag && !commandGiven,
     help: false,
@@ -1420,9 +1348,6 @@ export function parseLoopCliArgs(argv) {
     const arg = args[i];
     if (arg === '-h' || arg === '--help') {
       opts.help = true;
-      if (command !== 'connect' && command !== 'add' && command !== 'hooks' && command !== 'install') {
-        opts.command = 'help';
-      }
       continue;
     }
     if (!looksLikeOption(arg)) {
@@ -1497,25 +1422,24 @@ export function parseLoopCliArgs(argv) {
 export function validateLoopCliOptions(opts) {
   // A request for help changes nothing, so it always gets the help text.
   if (opts.help) return;
-  const spec = Object.hasOwn(CLI_COMMANDS, opts.command) ? CLI_COMMANDS[opts.command] : null;
-  if (!spec) throw new Error(`Unknown command "${opts.command}". Run "loop help" for usage.`);
-  // The other program reads the arguments itself.
-  if (spec.options === null) return;
+  const cmd = findCommand(opts.command);
+  if (!cmd) throw new Error(`Unknown command "${opts.typed}". Run "loop help" for usage.`);
+  const flags = commandFlags(cmd);
 
-  const title = opts.commandImplied ? 'loop' : `loop ${opts.command}`;
+  const title = opts.commandImplied ? 'loop' : `loop ${opts.typed}`;
   const problems = [...opts.errors];
   for (const flag of new Set(opts.seen)) {
-    if (!spec.options.includes(flag)) problems.push(`Option "${flag}" does not apply to "${title}".`);
+    if (!flags.includes(flag)) problems.push(`Option "${flag}" does not apply to "${title}".`);
   }
   const positional = opts.rest.filter((arg) => !looksLikeOption(arg));
-  if (positional.length > spec.rest) {
-    problems.push(`Unexpected argument "${positional[spec.rest]}" for "${title}".`);
+  if (positional.length > cmd.args) {
+    problems.push(`Unexpected argument "${positional[cmd.args]}" for "${title}".`);
   }
   // `loop connect pair <CODE>` is the only form of connect with positional arguments.
-  if ((opts.command === 'connect' || opts.command === 'add') && positional.length > 0 && positional[0].toLowerCase() !== 'pair') {
+  if (opts.command === 'connect' && positional.length > 0 && positional[0].toLowerCase() !== 'pair') {
     problems.push(`Unexpected argument "${positional[0]}" for "${title}".`);
   }
-  if (spec.agents && Array.isArray(opts.agents)) {
+  if (cmd.agents && Array.isArray(opts.agents)) {
     const unknown = opts.agents.filter((id) => !INSTALLABLE_HARNESSES.includes(id));
     if (unknown.length > 0) {
       problems.push(`Unknown agent ${unknown.map((id) => `"${id}"`).join(', ')}. The agent ids that Loop knows: ${INSTALLABLE_HARNESSES.join(', ')}.`);
@@ -1545,7 +1469,7 @@ export function validateLoopCliOptions(opts) {
     }
   }
   if (problems.length === 0) return;
-  throw new Error(`${[...new Set(problems)].join(' ')} Nothing was changed. Run "${spec.help || 'loop help'}" for usage.`);
+  throw new Error(`${[...new Set(problems)].join(' ')} Nothing was changed. Run "${opts.commandImplied ? 'loop help' : `${title} --help`}" for usage.`);
 }
 
 /**
@@ -1672,66 +1596,13 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
   // True when the user stated where the Local Loop is (--port or $LOOP_HUB_PORT), not the built-in default.
   const portStated = (opts.port !== null && opts.port !== undefined) || Boolean(Number(env.LOOP_HUB_PORT));
 
-  if (opts.command === 'help') {
-    log('Loop CLI — manage Local Loop, computer pairing, and agent connections.');
-    log('');
-    log('Usage: loop <command> [options]');
-    log('  add | connect [options]     Sign in via OAuth, link local agents, or pair this computer');
-    log('                              [--oauth] [--claim <CODE>] [--pair <CODE>] [--url <url>] [--agents <a,b>] [--profile <id>]');
-    log('                              [--name <device-or-server>] [--no-files] [--no-open] [--dry-run] [--json]');
-    log('  install [options]           Configure Loop MCP and canonical skill across local AI agents');
-    log('                              [--all] [--url <mcp-url>] [--name <server-name>] [--agents <a,b>]');
-    log('                              [--oauth] [--token <loop_...>] [--no-files] [--force] [--dry-run] [--json] [--remove]');
-    log('  version [--json]            Show installed Loop release and directory (also: loop --version, loop -v)');
-    log('  status [--all] [--json] [--name <server-name>] [--port <p>]');
-    log('                              Show what works, and what needs you. --all: version, pairing, and each agent');
-    log('  check [--url <origin>] [--json]   Check whether a newer Loop release exists');
-    log('  update [--url <origin>] [--force] [--no-restart] [--json]');
-    log('                              Download, verify SHA-256, test, install, and restart');
-    log('  update --agents-only        Update only the local loop skill (no re-login)');
-    log('  rollback [--no-restart] [--json]   Switch back to the previous installed release');
-    log('  start [--local] [--port <p>] [--no-open]');
-    log('                              A paired computer: start its relay (no port, no second dashboard). The relay');
-    log('                              also starts at each login (launchd on macOS, systemd of the user on Linux).');
-    log('                              Else, or with --local or --port: start Local Loop');
-    log('  restart [--local] [--json]  Restart the relay of this computer, and the Local Loop service (macOS launchd)');
-    log('  pair <CODE> [--cloud <url>] [--name <device-name>] [--no-agents] [--dry-run] [--json]');
-    log('                              Put this computer in your Loop: start its relay, pair it, and point its agents');
-    log('                              at your Loop. The code is in Loop: Add a computer. The relay starts again');
-    log('                              at each login of this computer.');
-    log('                              --no-agents: do not change the Loop address of the agents of this computer');
-    log('  relay start|stop|restart|status|unlink [--json]');
-    log('                              Control the relay of this computer (a background program with no port).');
-    log('                              stop and unlink also remove its login service: it stays off after a restart.');
-    log('                              LOOP_NO_RELAY_SERVICE=1: never install the login service');
-    log('  share <program> [--name <label>] [--allow "<subcommand>"]... [--remote ask_approval|local_only|remote_auto]');
-    log('                              [--timeout <seconds>] [--description "<text>"] [--cloud <url>] [--name-device <name>]');
-    log('                              [--no-agents] [--no-open] [--dry-run] [--json]');
-    log('                              Share a command-line program of this computer with your Loop. You approve it one time');
-    log('                              in the browser; a computer that is not in your Loop yet is added in the same step.');
-    log('  shares [--json]             List the programs that this computer shares (also: loop share --list)');
-    log('  unshare <name-or-id>        Stop sharing a program of this computer');
-    log('  skills list|pin|unpin|sync [--all] [--dry-run] [--data-dir <dir>] [--json]');
-    log('                              Manage pinned Loop skills and thin local stub links');
-    log('  profile export <id> [--json]            Export a Profile as Markdown prompt + loop.profile.v1 bundle');
-    log('  profile import <file-or-link> [--dry-run] [--json]');
-    log('                                          Preview or import a Loop Profile bundle, link, or prompt');
-    log('  defaults [list|set <job> <target>|delete <id>] [--profile <p>] [--note <n>] [--json]');
-    log('                                          Manage owner Job Defaults');
-    log('  capability-map [--profile <p>] [--agent <id>] [--json]');
-    log('                                          Show the startup Capability Map for a Profile or agent');
-    log('  tools [--url ...] [--token ...] [--json]   List available Loop tools via REST');
-    log('  call <tool> [--json \'{...}\'] [--url ...] [--token ...]   Invoke a Loop tool via REST');
-    log('  policy check <connectionId> <tool> [--args \'{...}\'] [--json]');
-    log('                                          Show the decision of the policy rules for one call, and each rule');
-    log('                                          that took part. Owner only: LOOP_OWNER_PASSWORD or LOOP_OWNER_COOKIE');
-    log('  activity [callId] [--agent <id>] [--outcome ok|error|blocked|waiting] [--filter ...] [--limit <n>] [--all] [--json]');
-    log('                                          Show what your agents did (owner only). --all: with the technical names');
-    log('');
-    log('An unknown option, an option without its value, or an unknown agent id stops the command before it changes anything.');
-    log('With --json, the result is the only text on stdout; progress and warnings go to stderr.');
-    log('A command that fails exits with a status that is not 0.');
-    return { ok: true, command: 'help' };
+  // `loop help`, `loop help <command>` and `loop <command> --help`, as text or (--json) as data.
+  if (opts.command === 'help' || opts.help) {
+    const topic = findCommand(opts.command === 'help' ? opts.rest[0] : opts.command);
+    if (opts.command === 'help' && opts.rest.length > 0 && !topic) throw new Error(`Unknown command "${opts.rest[0]}". Run "loop help" for usage.`);
+    if (opts.json) log(JSON.stringify(helpData(topic), null, 2));
+    else for (const line of topic ? commandHelpLines(topic) : globalHelpLines()) log(line);
+    return { ok: true, command: topic?.name || 'help', help: true };
   }
 
   const localUrl = () => String(opts.urlSpecified ? opts.url : (env.LOOP_HUB_URL || `http://127.0.0.1:${port}`)).replace(/\/+$/, '');
@@ -1762,16 +1633,16 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
     return localBase;
   };
 
-  if (opts.command === 'profile' || opts.command === 'profiles') {
+  if (opts.command === 'profile') {
     const baseUrl = await resolvePairedOrLocalBaseUrl();
     return runProfileCommand(opts, { fetchImpl, log, tell, toFile: !deps.log && Boolean(process.stdout.isTTY), env, baseUrl });
   }
 
-  if (opts.command === 'defaults' || opts.command === 'default') {
+  if (opts.command === 'defaults') {
     return runDefaultsCommand(opts, { fetchImpl, log, env, baseUrl: localUrl() });
   }
 
-  if (opts.command === 'capability-map' || opts.command === 'cap-map') {
+  if (opts.command === 'capability-map') {
     return runCapabilityMapCommand(opts, { fetchImpl, log, env, baseUrl: localUrl() });
   }
 
@@ -1804,7 +1675,7 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
 
     const toolName = opts.rest[0];
     if (!toolName) {
-      throw new Error('Usage: loop call <tool> [--json \'{...}\']');
+      throw new Error(usageText('call'));
     }
     const rawArgs = opts.argsJson ?? opts.rest[1] ?? '{}';
     let parsedArgs;
@@ -2071,7 +1942,7 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
     return runInstallCommand(opts, { fetchImpl, log, diag, tell, home, env, port, portStated, activeDir, findPortOwner });
   }
 
-  if (opts.command === 'connect' || opts.command === 'add') {
+  if (opts.command === 'connect') {
     return runConnectCommand(opts, {
       fetchImpl,
       log,
@@ -2091,12 +1962,7 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
   }
 
   if (opts.command === 'hooks') {
-    const usage = 'Usage: loop hooks [status | uninstall | remove] [--dry-run] [--json]';
-    if (opts.help) {
-      log('Loop no longer uses agent hooks (MCP server instructions and the loop skill handle routing).');
-      log(usage);
-      return { ok: true, command: 'hooks', help: true };
-    }
+    const usage = usageText('hooks');
     const sub = String(opts.rest[0] || '').trim().toLowerCase();
     if (sub === 'uninstall' || sub === 'remove') {
       const results = await uninstallAgentHooks({ home, env, dryRun: opts.dryRun, skill: false });
@@ -2430,7 +2296,7 @@ const POLICY_DECISION_WORDS = Object.freeze({ auto: 'allow', always_ask: 'ask', 
 
 /** `loop policy check <connectionId> <tool> [--args JSON] [--json]`: POST /api/policies/check. */
 async function runPolicyCommand(opts, { fetchImpl, log, env, baseUrl }) {
-  const usage = 'Usage: loop policy check <connectionId> <tool> [--args \'{...}\'] [--json]';
+  const usage = usageText('policy');
   const [sub, connectionId, tool] = opts.rest;
   if (String(sub || '').toLowerCase() !== 'check' || !connectionId || !tool) throw new Error(usage);
   let args = {};
@@ -2626,38 +2492,9 @@ async function runActivityCommand(opts, { fetchImpl, log, tell, env, baseUrl }) 
  *   - `loop connect` (default) signs in via OAuth device flow and links installed local agents without removing other local configs.
  */
 async function runConnectCommand(opts, { fetchImpl, log, diag = log, warn, tell, home, env, port, portStated, activeDir, findPortOwner = () => null, relayServerDir = null, relayService = null, pairCtx = null }) {
-  if (opts.help) {
-    log('loop add — sign in via OAuth, link local AI agents, and pair this computer with Loop.');
-    log('');
-    log('Usage: loop add [options]   (alias: loop connect)');
-    log('  (default)                   Sign in via OAuth device flow, link local agents, and install the loop skill');
-    log('  --oauth                     Write zero-prompt OAuth entries directly across local agents (no static token)');
-    log('  --claim <CODE>              Claim a single-use agent handoff code directly (no browser sign-in)');
-    log('  --pair <CODE>               Pair this computer with your Loop, as `loop pair <CODE>`');
-    log('  --no-pair                   Skip automatic Loop Cloud pairing during OAuth sign-in');
-    log('  --url <url>                 Loop server URL (e.g. https://useloop.sh or http://127.0.0.1:8799)');
-    log('  --agents <a,b>              Comma-separated agent ids (e.g. claude-code,codex,cursor,antigravity)');
-    log('  --profile <id>              Optional Loop profile to pre-select');
-    log('  --name <name>               Device name (with --pair) or MCP server name (default: loop)');
-    log('  --no-files                  Skip linking the loop skill');
-    log('  --no-open, --headless       Print the sign-in URL without opening a browser');
-    log('  --dry-run                   Preview changes without modifying files');
-    log('  --token <loop_...>          Write a static Loop bearer token, as `loop install --token`');
-    log('  --remove                    Remove the server entry from the agents, as `loop install --remove`');
-    log('  --update | --check          Update, or only check, the released loop skill (no sign-in)');
-    log('  --port <port>               Port of the Loop on this computer (default: 8799 or $LOOP_HUB_PORT)');
-    log('  --json                      Print the result as JSON on stdout. Progress and the sign-in address go to stderr');
-    log('');
-    log('The command has three forms. Sign-in is the default. --pair pairs the computer and reads also --cloud and --no-agents.');
-    log('--oauth, --token, --dry-run and --remove write the entries directly and read the options of `loop install`.');
-    log('An option that the form does not read stops the command, and so does an unknown agent id. Nothing is changed then.');
-    log('Adds only Loop without deleting or modifying other local MCP entries in your agent configs.');
-    return { ok: true, command: 'connect', help: true };
-  }
-
   // The form decides which options the command reads. An option that the form does not read is an error: it
   // would be dropped, and the user would believe that it had an effect.
-  const title = `loop ${opts.command}`;
+  const title = `loop ${opts.typed}`;
   const positional = opts.rest;
   const pairSub = String(positional[0] || '').toLowerCase() === 'pair';
   const onlyFor = (form, allowed) => {
@@ -2668,7 +2505,7 @@ async function runConnectCommand(opts, { fetchImpl, log, diag = log, warn, tell,
 
   const pairCode = opts.pair || (pairSub ? positional[1] : null);
   if (opts.pair !== null || pairSub) {
-    onlyFor('with a pairing code', ['--pair', ...CLI_COMMANDS.pair.options]);
+    onlyFor('with a pairing code', ['--pair', ...commandFlags(findCommand('pair'))]);
     if (opts.pair !== null && positional.length > 0) throw new Error(`Use either ${title} --pair <CODE> or ${title} pair <CODE>.`);
     const pairOpts = { ...opts, rest: pairCode ? [pairCode] : [] };
     return runPairCommand(pairOpts, pairCtx || {
@@ -2713,7 +2550,7 @@ async function runConnectCommand(opts, { fetchImpl, log, diag = log, warn, tell,
   }
 
   if (opts.oauth || opts.token || opts.dryRun || opts.remove) {
-    onlyFor('with --oauth, --token, --dry-run or --remove', CLI_COMMANDS.install.options);
+    onlyFor('with --oauth, --token, --dry-run or --remove', commandFlags(findCommand('install')));
     return runInstallCommand(opts, { fetchImpl, log, diag, tell, home, env, port, portStated, activeDir, findPortOwner });
   }
 
@@ -2755,7 +2592,7 @@ async function runConnectCommand(opts, { fetchImpl, log, diag = log, warn, tell,
  * Manages pinned Loop skills and syncs thin local SKILL.md pointer stubs into installed agent dirs.
  */
 async function runSkillsCommand(opts, { fetchImpl, log, home, env, baseUrl }) {
-  const usage = 'Usage: loop skills list | pin <slug> | unpin <slug> | sync [--all] [--dry-run] [--url <origin>] [--data-dir <dir>] [--json]';
+  const usage = usageText('skills');
   const sub = String(opts.rest[0] || 'list').toLowerCase();
   const dataDir = opts.dataDir || env.LOOP_HUB_DATA || defaultDataDir();
 
@@ -2916,7 +2753,7 @@ async function readStdinText() {
 
 /** `loop profile export <id> [--json]` | `loop profile import <file-or-link> [--dry-run] [--json]` */
 async function runProfileCommand(opts, { fetchImpl, log, tell, toFile = false, env, baseUrl }) {
-  const usage = 'Usage: loop profile export <id> [--json] | loop profile import <file-or-link> [--dry-run] [--json]';
+  const usage = usageText('profile');
   const sub = String(opts.rest[0] || '').toLowerCase();
   const cookie = await ownerCookie(fetchImpl, baseUrl, env);
   const authHeaders = {
@@ -3010,7 +2847,7 @@ async function runProfileCommand(opts, { fetchImpl, log, tell, toFile = false, e
 
 /** `loop defaults [list | set <job> <target> [--profile <p>] [--note <n>] | delete <id>] [--profile <p>] [--json]` */
 async function runDefaultsCommand(opts, { fetchImpl, log, env, baseUrl }) {
-  const usage = 'Usage: loop defaults [list | set <job> <target> [--profile <p>] [--note <n>] | delete <id>] [--profile <p>] [--json]';
+  const usage = usageText('defaults');
   const sub = String(opts.rest[0] || 'list').toLowerCase();
   const cookie = await ownerCookie(fetchImpl, baseUrl, env);
   const authHeaders = {
@@ -3383,48 +3220,6 @@ function printInstallTable(log, rows, headers = ['AGENT', 'ACTION', 'PATH']) {
  * One-call multi-agent installer for Loop MCP configs and canonical SKILL.md.
  */
 async function runInstallCommand(opts, { fetchImpl, log, diag = log, tell = teller(log, false), home, env, port, portStated = false, activeDir, findPortOwner = () => null, urlSource: statedUrlSource = null }) {
-  if (opts.help) {
-    log('Loop Install — configure Loop MCP and canonical skill across local AI agents in one call.');
-    log('');
-    log('Usage: loop install [options]');
-    log('  --all                       Target all detected installed agents (default when --agents is omitted)');
-    log('  --url <mcp-url>             Loop MCP endpoint URL (preserves non-root paths; appends /mcp to origin).');
-    log('                              Default: the paired Loop Cloud, else the URL that your agents already have');
-    log('                              for this name, else the Local Loop. A default never moves an existing entry.');
-    log('  --name, --server-name <id>  MCP server key name (default: loop; non-loop names skip skills)');
-    log('  --agents <a,b>              Comma-separated agent ids (e.g. muse,prime-agent,claude-code,codex,cursor,antigravity)');
-    log('  --oauth                     Use OAuth MCP entries without a static token (default unless --token is set)');
-    log('  --token <loop_...>          Write a static Loop bearer token instead of OAuth');
-    log('  --no-files                  Skip canonical SKILL.md installation');
-    log('  --unify-scopes              Also update matching project-scoped MCP entries (e.g. Claude Code projects)');
-    log('  --force                     Overwrite existing non-Loop skill files and rewrite unchanged MCP entries');
-    log('  --dry-run                   Preview planned MCP and skill changes without modifying files');
-    log('  --remove                    Remove the named server entry from targeted agents (for "loop": its skill link too)');
-    log('                              This does not revoke the key of the agent: remove the agent in Loop for that.');
-    log('  --port <port>               Local Loop port when auto-detecting URL (default: 8799 or $LOOP_HUB_PORT).');
-    log('                              It moves an entry for a Local Loop to that port, never an entry for a hosted Loop.');
-    log('  --json                      Print the result as JSON on stdout: "ok", each agent under "mcp" with its');
-    log('                              action or error, and "warnings". Warnings as text go to stderr.');
-    log('');
-    log('An unknown option, an option without its value, or an unknown agent id stops the command before it changes');
-    log('anything. The command exits with a status that is not 0 when an agent, the files or a hook failed.');
-    log('');
-    log(`Before Loop changes a settings file, it keeps a copy next to it: <file>.loop-backup-<time>. Only you can`);
-    log(`read the copy (it can hold keys), and Loop keeps the newest ${AGENT_CONFIG_BACKUP_KEEP} of each file. To go back, put a copy in`);
-    log('the place of the settings file.');
-    log('');
-    log('The skill belongs to "loop" only. A hosted Loop gives its released skill (~/.loop/agent-files).');
-    log('A Local Loop, also one that is paired with Loop Cloud, gives the skill of its own install.');
-    log('Another name, such as loop-dev, adds only an MCP entry.');
-    log('');
-    log('Examples:');
-    log('  loop install                                               Repair "loop" on the endpoint that it has now');
-    log('  loop install --url https://useloop.sh                      Point "loop" at a hosted Loop');
-    log('  loop install --name loop-dev --url http://127.0.0.1:8799   Add a development Loop beside it');
-    log('  loop install --name loop-dev --remove                      Remove the development entry');
-    return { ok: true, command: 'install', help: true };
-  }
-
   const serverName = String(opts.serverName || opts.name || 'loop').trim() || 'loop';
   const token = opts.token ? String(opts.token).trim() : null;
   const remove = Boolean(opts.remove);

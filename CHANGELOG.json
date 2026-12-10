@@ -1,8 +1,53 @@
 {
   "schema": 1,
   "repo": "mattsegura/loop",
-  "updatedAt": "2026-12-10T20:16:41.248Z",
+  "updatedAt": "2026-12-10T21:05:51.063Z",
   "releases": [
+    {
+      "version": "v1.2.0",
+      "date": "2026-12-10",
+      "publishedAt": "2026-12-10T21:05:51.063Z",
+      "title": "Stronger Vault PIN and agent guards",
+      "summary": "Tighter Vault PIN checks across the board, live permission checks for every agent, and a simpler computer relay.",
+      "source": "loop-cloud@80dfea6",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "Public app catalog",
+          "detail": "Browse verified apps at useloop.sh/catalog before you sign in."
+        },
+        {
+          "kind": "improved",
+          "title": "Live Vault PIN for Guard secrets",
+          "detail": "Viewing, copying, changing, or deleting Guard-protected secrets and cards now asks for your PIN each time."
+        },
+        {
+          "kind": "improved",
+          "title": "Confirm before replacing a computer",
+          "detail": "Connecting a computer shows if it replaces an existing one and waits for your confirmation."
+        },
+        {
+          "kind": "improved",
+          "title": "Live permission checks for every agent",
+          "detail": "Turning off an agent or narrowing its access stops waiting actions right away, and turning off a parent agent also turns off its child agents."
+        },
+        {
+          "kind": "improved",
+          "title": "Simpler computer relay and CLI help",
+          "detail": "One connection path for paired computers and one clear help list for every CLI command."
+        },
+        {
+          "kind": "fixed",
+          "title": "Stricter secret and approval safety",
+          "detail": "Missing Vault keys stop calls before anything is sent, outside servers cannot skip Guard, and text approvals reject replies with more than one code."
+        },
+        {
+          "kind": "fixed",
+          "title": "Reliable dashboard refresh and sign-in errors",
+          "detail": "Older page loads never overwrite recent edits, and failed app sign-ins return to the app that started them."
+        }
+      ]
+    },
     {
       "version": "v1.1.0",
       "date": "2026-12-10",

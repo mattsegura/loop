@@ -1,6 +1,7 @@
 // The Guard mode: a yes that only the owner can give, on the Loop page, with the Loop password.
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import http from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -416,10 +417,12 @@ describe('Guard end to end', () => {
     const id = held.json.approvalId;
 
     // A text or a tapped link: refused, still open.
-    for (const body of [{ decision: 'approve' }, { decision: 'approve', source: 'link', alwaysAllow: 'tool' }]) {
-      const res = await bridge(`/api/sms-bridge/approvals/${id}/decide`, body);
-      assert.equal(res.status, 403);
-      assert.equal(res.json.error, 'guard');
+    if (HAS_CLOUD_EXTENSION) {
+      for (const body of [{ decision: 'approve' }, { decision: 'approve', source: 'link', alwaysAllow: 'tool' }]) {
+        const res = await bridge(`/api/sms-bridge/approvals/${id}/decide`, body);
+        assert.equal(res.status, 403);
+        assert.equal(res.json.error, 'guard');
+      }
     }
     // A yes with no owner session: refused, also with the right PIN.
     const signedOut = await request(`${base}/api/approvals/${id}/approve`, {

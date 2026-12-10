@@ -10,6 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import { Vault } from '../lib/vault.mjs';
 import { closeWorkspaceDbsInDir } from '../lib/storage/workspace-db.mjs';
 
@@ -113,7 +114,7 @@ test('a bad KEK setting: the tool stops without showing it, and the Vault refuse
   assert.match(inChild.out, /constructed\nVAULT_KEK_INVALID/);
 });
 
-test('backup.sh snapshots live SQLite files and leaves out vault.key; restore.sh opens the copy with the KEK only', async (t) => {
+test('backup.sh snapshots live SQLite files and leaves out vault.key; restore.sh opens the copy with the KEK only', { skip: !HAS_CLOUD_EXTENSION && 'needs deploy/backup.sh' }, async (t) => {
   if (!(await hasCommand('rsync')) || !(await hasCommand('tar'))) {
     t.skip('rsync or tar is not on this computer');
     return;

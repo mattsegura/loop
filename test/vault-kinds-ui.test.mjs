@@ -161,3 +161,70 @@ test('vault-lock tracks no-PIN unlock as a boolean and omits password on reveal 
     }
   }
 });
+
+test('a secret on Guard wants the PIN typed for each look; another secret opens with the PIN of the open Vault', async () => {
+  const { window, document } = parseHTML('<!doctype html><html><body></body></html>');
+  const before = ['window', 'document', 'Element', 'HTMLElement', 'MutationObserver'].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  Object.assign(globalThis, { window, document, Element: window.Element, HTMLElement: window.HTMLElement, MutationObserver: class { observe() {} disconnect() {} } });
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const panels = [];
+  try {
+    const sent = [];
+    const ui = {
+      auth: { signedIn: true, vaultPinSet: true, vaultPinOff: false, vaultPinDigits: 4 },
+      vaultOpen() {}, toast() {},
+      send: async (method, url, body) => {
+        sent.push([url, body]);
+        if (body.password !== '1234') throw Object.assign(new Error('Wrong PIN.'), { status: 401, data: { code: 'guard_password', triesLeft: 4 } });
+        return /code$/.test(url) ? { code: '123456', secondsLeft: 30 } : { value: 'top-secret' };
+      },
+    };
+    openVault(ui, '1234');
+    const open = (secret, policies) => {
+      const panel = secretPanel(ui, secret.key, { facts: () => ({ secrets: [secret], overview: {}, policies, uses: new Map() }), changed: async () => {}, gone: async () => {} });
+      panels.push(panel);
+      document.body.append(panel.el);
+      return panel.el;
+    };
+    const type = async (el, pin) => {
+      const input = el.querySelector('[data-strip] input');
+      input.value = pin;
+      input.dispatchEvent(new window.Event('input'));
+      await settle();
+    };
+
+    const plain = open({ key: 'plain', type: 'api_key' }, {});
+    plain.querySelector('[data-act="show"]').click();
+    await settle();
+    assert.deepEqual(sent.splice(0), [['/api/vault/plain/reveal', { password: '1234' }]]);
+    assert.match(plain.textContent, /top-secret/);
+
+    const guard = open({ key: 'locked', type: 'login', username: 'me', hasCode: true, approval: 'guard' }, {});
+    await settle();
+    assert.deepEqual(sent, [], 'the open Vault sends nothing for it, not for its one-time code either');
+    guard.querySelector('[data-act="show"]').click();
+    await settle();
+    assert.deepEqual(sent, []);
+    await type(guard, '9999');
+    assert.deepEqual(sent.splice(0), [['/api/vault/locked/reveal', { password: '9999' }]]);
+    assert.doesNotMatch(guard.textContent, /top-secret/);
+    await type(guard, '1234');
+    assert.deepEqual(sent.splice(0), [['/api/vault/locked/reveal', { password: '1234' }]]);
+    assert.match(guard.textContent, /top-secret/);
+
+    // No rules of the kinds: the secret can be on Guard, so the page asks.
+    const unknown = open({ key: 'unknown', type: 'api_key' }, null);
+    unknown.querySelector('[data-act="show"]').click();
+    await settle();
+    assert.deepEqual(sent, []);
+    assert.ok(unknown.querySelector('[data-strip] input'));
+  } finally {
+    for (const panel of panels) panel.destroy();
+    lockVault();
+    for (const [name, descriptor] of before) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
+});

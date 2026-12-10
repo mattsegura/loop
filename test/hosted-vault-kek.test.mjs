@@ -10,6 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import { Vault, isHostedVaultMode, requireHostedVaultKek } from '../lib/vault.mjs';
 import { DEK_FILENAME } from '../lib/vault-envelope.mjs';
 import { closeAllWorkspaceDbs, closeWorkspaceDbsInDir } from '../lib/storage/workspace-db.mjs';
@@ -117,7 +118,7 @@ test('Vault refuses construction in hosted mode without KEK or with keychain, wh
   assert.equal(await localVault.get('LOCAL_KEY'), 'secret-local-value');
 });
 
-test('startServer and CLI boot refuse hosted mode without KEK and boot cleanly with KEK or in local mode', async (t) => {
+test('startServer and CLI boot refuse hosted mode without KEK and boot cleanly with KEK or in local mode', { skip: !HAS_CLOUD_EXTENSION && 'hosted mode needs cloud/' }, async (t) => {
   const hostedDir = await tempDir(t, 'loop-hosted-boot-');
   const localDir = await tempDir(t, 'loop-local-boot-');
   const kek = randomBytes(32);

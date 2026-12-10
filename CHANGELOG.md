@@ -2,6 +2,28 @@
 
 Every release of the Loop open core. Also at https://useloop.sh/changelog.
 
+## v1.2.0 · Stronger Vault PIN and agent guards
+
+_2026-12-10_
+
+Tighter Vault PIN checks across the board, live permission checks for every agent, and a simpler computer relay.
+
+### New
+
+- Public app catalog. Browse verified apps at useloop.sh/catalog before you sign in.
+
+### Improved
+
+- Live Vault PIN for Guard secrets. Viewing, copying, changing, or deleting Guard-protected secrets and cards now asks for your PIN each time.
+- Confirm before replacing a computer. Connecting a computer shows if it replaces an existing one and waits for your confirmation.
+- Live permission checks for every agent. Turning off an agent or narrowing its access stops waiting actions right away, and turning off a parent agent also turns off its child agents.
+- Simpler computer relay and CLI help. One connection path for paired computers and one clear help list for every CLI command.
+
+### Fixed
+
+- Stricter secret and approval safety. Missing Vault keys stop calls before anything is sent, outside servers cannot skip Guard, and text approvals reject replies with more than one code.
+- Reliable dashboard refresh and sign-in errors. Older page loads never overwrite recent edits, and failed app sign-ins return to the app that started them.
+
 ## v1.1.0 · A safer, simpler core
 
 _2026-12-10_

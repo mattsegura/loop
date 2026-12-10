@@ -449,7 +449,7 @@ test('an upstream with a key says insufficient_scope in a JSON-RPC error or an e
   assert.deepEqual(viaResult.requiredScopes, ['chat:write']);
   assert.equal('grantedScopes' in viaResult, false, 'Loop does not know the scopes of a key');
   assert.equal('signInUrl' in viaResult, false);
-  assert.match(viaResult.connectionUrl, new RegExp(`\\?conn=${conn.id}$`));
+  assert.match(viaResult.connectionUrl, new RegExp(`#home\\?app=${conn.id}$`));
   // Heuristic scope text in a tool error result never releases operationId (execution already reached the tool).
   assert.match(viaResult.nextStep, /They fix it at connectionUrl\. Then check upstream first, then repeat the loop__run call with a new operationId\./);
   assert.deepEqual((await store.get(conn.id)).scopeChallenge.scopes, ['chat:write']);

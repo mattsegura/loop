@@ -153,7 +153,6 @@ export const ROUTE_MARKS = Object.freeze({
   '/api/local/connect/agent-requests/:id': LINK_PAGE,
   '/api/local/connect/import-to-cloud': COMPUTER,
   '/api/local/connect/link': COMPUTER,
-  '/api/local/connect/network': COMPUTER,
   '/api/local/connect/status': COMPUTER,
   '/api/local/connect/sync': COMPUTER,
   '/api/local/mcps/:id/copy-to-cloud': COMPUTER,
@@ -164,7 +163,6 @@ export const ROUTE_MARKS = Object.freeze({
   '/api/local/tool-setups': COMPUTER,
   '/api/local/tool-setups/:id/install': COMPUTER,
   '/api/local/tool-setups/:id/uninstall': COMPUTER,
-  '/api/local/tunnel/invoke': { internal: 'A call from another computer of the owner.' },
 
   // The owner, other people and the plan
   '/api/auth/bring-back': OWNER_SIGN_IN,
@@ -187,17 +185,18 @@ export const ROUTE_MARKS = Object.freeze({
   '/api/agent-handoff/claim': LINK_PAGE,
   '/api/agent-handoff/preview': LINK_PAGE,
   '/api/agent-handoff/status': LINK_PAGE,
-  '/api/billing': { agent: 'search status', owner: 'Only the owner pays.' },
   '/api/billing/webhook': { internal: 'The payment service calls it.' },
-  '/api/invites': { agent: 'handoff referral_link' },
   '/api/invites/lookup': LINK_PAGE,
   '/api/people': PEOPLE,
   '/api/shares': SHARE,
   '/api/shares/:id': SHARE,
+  '/api/public-catalog': { internal: 'The data of the public catalog page (useloop.sh/catalog); agents search the catalog with loop__search.' },
+  '/api/public-catalog/install-link': { internal: 'The public catalog page turns a listed profile into an install link; the person installs it on the Profile install page.' },
+  '/api/public-catalog/skill': { internal: 'The public catalog page shows the text of a listed skill.' },
+  '/api/public-catalog/publish-link': { owner: 'Only the owner publishes one of their skills to the public catalog, on GitHub under their own name.' },
   '/api/share': LINK_PAGE,
   '/api/share/:id': LINK_PAGE,
   '/api/share/:id/bundle|added': LINK_PAGE,
-  '/api/sms-agent': { owner: 'Only the owner connects the agent that answers texts.' },
   '/api/settings': { owner: 'The settings of Loop are for the owner.' },
   '/api/export': BACKUP,
   '/api/restore': BACKUP,
@@ -257,6 +256,9 @@ function sourceFiles(root, dir) {
 
 /* ---------- the check ---------- */
 
+// server.mjs gives these to Loop Cloud, so their marks are in cloud/route-marks.mjs. Without cloud/ they do nothing.
+const CLOUD_ROUTES = new Set(['/api/billing', '/api/invites', '/api/sms-agent']);
+
 // What is wrong with a call of an `agent` mark, or ''. A call must be one that Loop has.
 function wrongCall(call) {
   const [tool, type, action = 'save'] = String(call).split(' ');
@@ -278,7 +280,8 @@ function wrongMark(mark) {
 /** What is wrong, one line each: a route without a mark, a mark without a route, or a mark that is not true. */
 export async function routeMarkProblems(root = ROOT) {
   const cloudMarks = path.join(root, 'cloud', 'route-marks.mjs');
-  const marks = { ...ROUTE_MARKS, ...(existsSync(cloudMarks) ? (await import(pathToFileURL(cloudMarks).href)).CLOUD_ROUTE_MARKS : {}) };
+  const hasCloud = existsSync(cloudMarks);
+  const marks = { ...ROUTE_MARKS, ...(hasCloud ? (await import(pathToFileURL(cloudMarks).href)).CLOUD_ROUTE_MARKS : {}) };
   const at = new Map();
   for (const file of ['server.mjs', ...sourceFiles(root, 'lib'), ...sourceFiles(root, 'cloud')]) {
     for (const { route, line } of routesOf(readFileSync(path.join(root, file), 'utf8'))) {
@@ -287,7 +290,7 @@ export async function routeMarkProblems(root = ROOT) {
   }
   const problems = [];
   for (const [route, place] of at) {
-    if (!marks[route]) problems.push(`${route} (${place}) has no mark. Say in ${place.startsWith('cloud/') ? 'cloud' : 'scripts'}/route-marks.mjs if an agent can do this job.`);
+    if (!marks[route] && (hasCloud || !CLOUD_ROUTES.has(route))) problems.push(`${route} (${place}) has no mark. Say in ${place.startsWith('cloud/') || CLOUD_ROUTES.has(route) ? 'cloud' : 'scripts'}/route-marks.mjs if an agent can do this job.`);
   }
   for (const [route, mark] of Object.entries(marks)) {
     const wrong = at.has(route) ? wrongMark(mark) : 'no code has this route now';

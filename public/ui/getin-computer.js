@@ -37,6 +37,7 @@ export async function connectComputer(view, ctx, param) {
   let picked = new Set(); // the agents to connect
   let open = false; // the list of profiles
   let joins = false; // the computer comes into the Loop too, so that the agents can use the apps on it
+  let confirmReplace = false; // the person said yes: this computer takes the place of one that is in the Loop
   let remote = REMOTE_ACCESS[0]; // who can run the program that the computer shares
   let shared = false; // the yes shared the program
   let problem = '';
@@ -63,6 +64,14 @@ export async function connectComputer(view, ctx, param) {
   const device = () => String(data.pairedDeviceName || data.pairInfo?.deviceName || '').replace(/[\p{Cc}\p{Cf}]/gu, '').trim() || name();
   // Only a computer that asked for it can join, and only with all of the Loop (the server asks the same).
   const canJoin = () => Boolean(data.pairInfo?.requested && data.pairInfo.canPair && isGeneral(profile));
+  const pairs = () => (joins || mustPairToShare()) && canJoin();
+  // The computer of the Loop that this one takes the place of: { id, name } or null. The person says yes to that apart.
+  const replaced = () => {
+    const { existingDeviceId: id, existingDeviceName } = request().pairRequest || {};
+    const called = String(existingDeviceName || '').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+    return id && called ? { id, name: called } : null;
+  };
+  const mustConfirm = () => Boolean(pairs() && replaced() && !confirmReplace);
 
   /** Reads the request of a code. */
   async function look(code) {
@@ -85,6 +94,7 @@ export async function connectComputer(view, ctx, param) {
     overview = data.profileRecords ? { ...all, profileRecords: data.profileRecords } : all;
     profile = shareOnly() ? GENERAL : startProfile(data); // a share with no agent has no profile to choose
     picked = new Set(agents().map((a) => a.id));
+    confirmReplace = false;
     joins = canJoin(); // on from the start: one yes pairs the computer and shares the program
     remote = REMOTE_ACCESS.includes(share()?.remoteAccess) ? share().remoteAccess : REMOTE_ACCESS[0];
     shared = false;
@@ -103,10 +113,12 @@ export async function connectComputer(view, ctx, param) {
 
   /** The computer of an answer, for a message about it after the page went on: "MacBook Pro (ABCD-EFGH)". */
   const whoOf = (computer, code) => (computer === 'this computer' ? `the computer with the code ${code}` : `${computer} (${code})`);
+  /** Loop took no yes: the person must first say that this computer takes the place of another one. The code still waits. */
+  const wantsConfirm = (err) => err?.status === 409 && err.data?.code === 'CONFIRM_DEVICE_REPLACE';
   /** An answer came back for a question that is not on screen now. The page stays as it is; a message says what Loop did. */
   function late(sent, err) {
     if (!err) toast(sent.yes ? `Loop connected ${sent.who}.` : `You said no to ${sent.who}.`);
-    else if (err.status === 404 || err.status === 409) toast(`Loop did not take your answer for ${sent.who}. Its code does not wait now.`, { kind: 'err' });
+    else if (err.status === 404 || (err.status === 409 && !wantsConfirm(err))) toast(`Loop did not take your answer for ${sent.who}. Its code does not wait now.`, { kind: 'err' });
     else toast(`Loop did not get your answer for ${sent.who}.`, { kind: 'err' });
   }
   /** What an answer is for, read before it goes: the code, the question (`turn`) and the name. They do not change later. */
@@ -114,11 +126,11 @@ export async function connectComputer(view, ctx, param) {
   const current = (sent) => sent.turn === turn;
 
   async function yes(hit) {
-    if (answered || step !== 'ask' || Date.now() - shownAt < SOON_MS || (mustPairToShare() && !canJoin())) return;
+    if (answered || step !== 'ask' || Date.now() - shownAt < SOON_MS || (mustPairToShare() && !canJoin()) || mustConfirm()) return;
     const sent = sentNow(true);
     const choice = shareOnly() ? {} : yesBody({ agent: null, profile, memory: true, overview });
     const sharing = share() ? { approveShareCli: true, shareRemoteAccess: remote } : {};
-    const body = JSON.stringify({ ...choice, ...(picked.size ? { agents: [...picked] } : {}), ...((joins || mustPairToShare()) && canJoin() ? { pairComputer: true } : {}), ...sharing });
+    const body = JSON.stringify({ ...choice, ...(picked.size ? { agents: [...picked] } : {}), ...(pairs() ? { pairComputer: true, ...(replaced() && confirmReplace ? { confirmedDeviceId: replaced().id } : {}) } : {}), ...sharing });
     answered = true;
     draw(); // the no and the choices are off while Loop answers (askPage and draw read `answered`)
     let got;
@@ -126,6 +138,7 @@ export async function connectComputer(view, ctx, param) {
       got = await busy(view.querySelector('[data-act=yes]') || hit, () => api(`/api/oauth/device/${encodeURIComponent(sent.code)}/approve`, { method: 'POST', body }));
     } catch (err) {
       if (!current(sent)) { late(sent, err); return; }
+      if (wantsConfirm(err)) { askReplace(err.data.device); toast(err.message, { kind: 'err' }); return; }
       if (err?.status === 404 || err?.status === 409) { show('ended'); return; }
       answered = false;
       if (step === 'ask') draw(); // the buttons and the choices work again
@@ -137,6 +150,16 @@ export async function connectComputer(view, ctx, param) {
     joins = Boolean(got?.pairApproved);
     shared = Boolean(share() && got?.shareApproved);
     show('done');
+  }
+  /** The question stays, with one more line: the computer that this one takes the place of, and a switch that is off. */
+  function askReplace(other) {
+    const pairRequest = { ...request().pairRequest };
+    if (other?.id) Object.assign(pairRequest, { existingDeviceId: other.id, existingDeviceName: other.name });
+    pairRequest.existingDeviceName ||= 'a computer in your Loop';
+    data = { ...data, request: { ...request(), pairRequest } };
+    confirmReplace = false;
+    answered = false;
+    if (step === 'ask') draw();
   }
   /** A no. The page says "You said no" after Loop took it, and not before. */
   async function no(hit) {
@@ -170,10 +193,15 @@ export async function connectComputer(view, ctx, param) {
     if (!info.canPair) return kv('The apps on it', h`<b>${info.reason === 'device_limit_reached' ? 'Your plan has no room' : 'They come with a plan'}</b>`);
     if (!canJoin()) return kv('The apps on it', h`<b>Only with General</b>`);
     const label = `The apps on ${info.deviceName && info.deviceName !== request().clientName ? info.deviceName : 'it'}`;
-    if (mustPairToShare()) {
-      return kv(label, h`<b>Your agents can use them</b>`);
-    }
-    return kv(label, h`<b>${joins ? 'Your agents can use them' : 'Only on that computer'}</b>${toggle(joins, 'joins', { label: 'The apps on that computer, for all your agents' })}`);
+    const row = mustPairToShare()
+      ? kv(label, h`<b>Your agents can use them</b>`)
+      : kv(label, h`<b>${joins ? 'Your agents can use them' : 'Only on that computer'}</b>${toggle(joins, 'joins', { label: 'The apps on that computer, for all your agents' })}`);
+    return h`${row}${replaceRow()}`;
+  }
+  /** This computer takes the place of one that is in the Loop: the yes works after the person turns this on. */
+  function replaceRow() {
+    const other = pairs() ? replaced() : null;
+    return other ? kv(`Replaces ${other.name}`, h`<b>${confirmReplace ? 'Confirmed' : 'Confirm first'}</b>${toggle(confirmReplace, 'confirm-replace', { label: `Replaces ${other.name}` })}`) : '';
   }
   /** The program that the computer shares: its name and file, the commands, and who can run it. */
   function shareRows(first) {
@@ -213,11 +241,11 @@ export async function connectComputer(view, ctx, param) {
     const pairRequired = mustPairToShare();
     const pairBlocked = pairRequired && !canJoin();
     const kept = chosen().filter((a) => (data.connectedAgents || []).includes(a.id)).map((a) => a.name);
-    const pairs = pairRequired ? true : (joins && canJoin());
+    const joining = pairRequired || pairs();
     const keeps = kept.length ? `${names(kept)} ${kept.length === 1 ? 'keeps its' : 'keep their'} profile and rights. ` : all.length ? '' : 'An agent that is connected already keeps its profile and rights. ';
-    const joining = pairs ? 'The computer joins your Loop, too: that gives no agent more rights. ' : '';
-    return card(h`<div class="in gi-pc">${tile('mac')}<p class="gi-code">${request().userCode}</p><div class="gi-kv">${all.length === 1 ? kv('It connects', h`<b>${all[0].name}</b>`, { first: true }) : all.length ? h`${kv('It connects', h`<b>${chosen().length === all.length ? plural(all.length, 'agent') : `${chosen().length} of ${all.length}`}</b>`, { first: true })}<div class="L">${checks(all.map((a) => [a.id, a.name]), picked, 'agent')}</div>` : ''}${only ? '' : h`${useRow({ profile, overview, open, first: !all.length })}${rightsRows()}`}${shareRows(only)}${joinRow()}</div>${only ? '' : h`<p class="Q c">${keeps}${joining}You change the rights of each agent in Agents, under More.</p>`}${pairBlocked ? h`<p class="Q c">Pairing this computer is required to share ${cli.program}.</p>` : ''}<p class="Q c">Say yes only if you started this on that computer.</p>${btn(cli ? (pairs ? 'Yes, pair and share' : 'Yes, share it') : 'Yes, connect it', { act: 'yes', size: 'lg fw', disabled: answered || pairBlocked || (all.length > 0 && !picked.size) })}${btn('No', { act: 'no', kind: 'g', size: 'fw', disabled: answered })}</div><div class="PF"><span>This page ends in ${plural(left(), 'minute')}.</span>${fromLink ? '' : lk('Use another code', 'type', { kind: 'm z' })}</div>`, {
-      title: cli ? (pairs ? `Pair ${device()} and share ${cli.program}?` : `Share ${cli.program} from ${device()}?`) : `Connect ${name()}?`,
+    const joinSay = joining ? 'The computer joins your Loop, too: that gives no agent more rights. ' : '';
+    return card(h`<div class="in gi-pc">${tile('mac')}<p class="gi-code">${request().userCode}</p><div class="gi-kv">${all.length === 1 ? kv('It connects', h`<b>${all[0].name}</b>`, { first: true }) : all.length ? h`${kv('It connects', h`<b>${chosen().length === all.length ? plural(all.length, 'agent') : `${chosen().length} of ${all.length}`}</b>`, { first: true })}<div class="L">${checks(all.map((a) => [a.id, a.name]), picked, 'agent')}</div>` : ''}${only ? '' : h`${useRow({ profile, overview, open, first: !all.length })}${rightsRows()}`}${shareRows(only)}${joinRow()}</div>${only ? '' : h`<p class="Q c">${keeps}${joinSay}You change the rights of each agent in Agents, under More.</p>`}${pairBlocked ? h`<p class="Q c">Pairing this computer is required to share ${cli.program}.</p>` : ''}${pairs() && replaced() ? h`<p class="Q c">This computer takes the place of ${replaced().name} in your Loop.</p>` : ''}<p class="Q c">Say yes only if you started this on that computer.</p>${btn(cli ? (joining ? 'Yes, pair and share' : 'Yes, share it') : 'Yes, connect it', { act: 'yes', size: 'lg fw', disabled: answered || pairBlocked || mustConfirm() || (all.length > 0 && !picked.size) })}${btn('No', { act: 'no', kind: 'g', size: 'fw', disabled: answered })}</div><div class="PF"><span>This page ends in ${plural(left(), 'minute')}.</span>${fromLink ? '' : lk('Use another code', 'type', { kind: 'm z' })}</div>`, {
+      title: cli ? (joining ? `Pair ${device()} and share ${cli.program}?` : `Share ${cli.program} from ${device()}?`) : `Connect ${name()}?`,
       sub: 'Is this the code that you see on it?',
     });
   }
@@ -245,7 +273,7 @@ export async function connectComputer(view, ctx, param) {
   };
 
   // The choices of a question: they are off from the moment that the answer goes to Loop.
-  const CHOICES = '[data-act=open], [data-act=profile], [data-act=joins], [data-act=shareRemoteAccess], [data-act=agent]';
+  const CHOICES = '[data-act=open], [data-act=profile], [data-act=joins], [data-act=confirm-replace], [data-act=shareRemoteAccess], [data-act=agent]';
   function draw() {
     paint(view, PAGE[step]());
     if (step === 'ask') for (const control of view.querySelectorAll(CHOICES)) control.disabled = answered;
@@ -273,8 +301,9 @@ export async function connectComputer(view, ctx, param) {
     type: () => leave('type'),
     // No choice changes after the answer went to Loop: what the page shows is what Loop got.
     open: () => { if (answered) return; open = !open; draw(); },
-    profile: (hit) => { if (answered) return; profile = hit.dataset.value; open = false; draw(); },
-    joins: () => { if (answered || mustPairToShare()) return; joins = !joins; draw(); },
+    profile: (hit) => { if (answered) return; profile = hit.dataset.value; open = false; confirmReplace = false; draw(); },
+    joins: () => { if (answered || mustPairToShare()) return; joins = !joins; confirmReplace = false; draw(); },
+    'confirm-replace': () => { if (answered) return; confirmReplace = !confirmReplace; draw(); },
     shareRemoteAccess: (hit) => { if (answered) return; if (REMOTE_ACCESS.includes(hit.dataset.value)) remote = hit.dataset.value; draw(); },
     agent: (hit) => { if (answered) return; const id = hit.dataset.value; if (!picked.delete(id)) picked.add(id); draw(); },
   });

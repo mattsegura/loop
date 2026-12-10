@@ -3,6 +3,7 @@
 // functions of it that are tested here are cut out of its source and run alone.
 
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -326,7 +327,7 @@ test('a question in place keeps its dialog name and gives the focus back to its 
 
 // ── Contrast and landing order ────────────────────────────────────────────────
 
-test('secondary text on the invite page meets 4.5:1', async () => {
+test('secondary text on the invite page meets 4.5:1', { skip: !HAS_CLOUD_EXTENSION && 'requires hosted public/invite.html' }, async () => {
   const luminance = (color) => color
     .map((c) => c / 255)
     .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
@@ -353,7 +354,7 @@ test('secondary text on the invite page meets 4.5:1', async () => {
   }
 });
 
-test('the landing page puts the headline and button before the picture', async () => {
+test('the landing page puts the headline and button before the picture', { skip: !HAS_CLOUD_EXTENSION && 'requires hosted public/landing.html' }, async () => {
   const html = await read('public/landing.html');
   assert.ok(html.indexOf('<h1>') > -1);
   assert.ok(html.indexOf('<h1>') < html.indexOf('hero-beacons'));

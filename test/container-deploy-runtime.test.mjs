@@ -231,7 +231,7 @@ test('packageRelease builds verifiable tarball, RELEASE file, and release.json m
   mkdirSync(path.join(appDir, 'public'), { recursive: true });
   mkdirSync(path.join(appDir, 'skills', 'loop'), { recursive: true });
   mkdirSync(path.join(appDir, 'hooks'), { recursive: true });
-  mkdirSync(path.join(appDir, 'scripts'), { recursive: true });
+  mkdirSync(path.join(appDir, 'scripts', 'cli'), { recursive: true });
   writeFileSync(path.join(appDir, 'package.json'), JSON.stringify({ name: 'loop-local-hub', version: '1.0.0' }));
   writeFileSync(path.join(appDir, 'package-lock.json'), JSON.stringify({ name: 'loop-local-hub', lockfileVersion: 3 }));
   writeFileSync(path.join(appDir, 'server.mjs'), '// server\n');
@@ -243,6 +243,7 @@ test('packageRelease builds verifiable tarball, RELEASE file, and release.json m
   writeFileSync(path.join(appDir, 'hooks', 'loop-hook.mjs'), '// hook\n');
   writeFileSync(path.join(appDir, 'scripts', 'loop.mjs'), '// loop\n');
   writeFileSync(path.join(appDir, 'scripts', 'loop-cli.mjs'), '// loop-cli\n');
+  writeFileSync(path.join(appDir, 'scripts', 'cli', 'commands.mjs'), '// commands\n');
   writeFileSync(path.join(appDir, 'scripts', 'loop-relay.mjs'), '// loop-relay\n');
   writeFileSync(path.join(appDir, 'scripts', 'connect-agents.mjs'), '// connect-agents\n');
   writeFileSync(path.join(appDir, 'scripts', 'install.sh'), '#!/bin/sh\n');
@@ -262,7 +263,9 @@ test('packageRelease builds verifiable tarball, RELEASE file, and release.json m
   assert.match(res.manifest.tarball.sha256, /^[0-9a-f]{64}$/);
   assert.ok(res.manifest.tarball.bytes > 0);
   const tarList = execFileSync('tar', ['-tzf', res.tarPath], { encoding: 'utf8' }).split('\n');
-  assert.ok(tarList.includes('scripts/loop-relay.mjs'), 'release tarball must contain scripts/loop-relay.mjs');
+  for (const file of ['scripts/loop-relay.mjs', 'scripts/cli/commands.mjs']) {
+    assert.ok(tarList.includes(file), `release tarball must contain ${file}`);
+  }
 
   const manifest = await buildReleaseManifest({
     root: appDir,

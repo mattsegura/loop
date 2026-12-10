@@ -1224,6 +1224,7 @@ test('3. Named action grant "Search Work Gmail" maps to GMAIL_FETCH_EMAILS pinne
     memoryAccess: 'none',
     toolGrants: { [conn.id]: ['action:gmail.search:ca_work'] },
   };
+  store.getAgent = async (id) => (id === agent.id ? agent : null);
   const rpc = (method, params, options = {}) => handleMcpRequest(store, null, pool, {
     jsonrpc: '2.0', id: 1, method, params,
   }, { agent, activity, ...options });

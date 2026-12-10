@@ -177,7 +177,7 @@ Users open hosted Loop, sign in with an email code, a passkey, or Google/GitHub 
 | `LOOP_HOSTED` | (unset) | Set to `1` for hosted mode (disables host discovery; enforces public HTTPS outbound policy on port 443). |
 | `LOOP_TRUSTED_MCP_ORIGINS` | (any public HTTPS origin on 443) | Optional comma-separated allowlist of public HTTPS origins for hosted workspaces. |
 | `LOOP_HUB_PORT` | `8799` | Local port for the web UI and `/mcp` gateway. |
-| `LOOP_HUB_DATA` | macOS: `~/Library/Application Support/Loop Hub`<br>Linux: `$XDG_DATA_HOME/loop-hub` | Workspace storage directory (`config.json`, `memory.json`, `vault.json`, `vault.key`/`vault.dek`, `activity.jsonl`). |
+| `LOOP_HUB_DATA` | macOS: `~/Library/Application Support/Loop Hub`<br>Linux: `$XDG_DATA_HOME/loop-hub` | Workspace storage directory (`config.json`, `memory.json`, `vault.json`, `vault.key`/`vault.dek`, `workspace.db`). |
 | `LOOP_VAULT_KEK` / `LOOP_VAULT_KEK_FILE` | (unset) | Key-encryption key wrapping `vault.dek` on servers (see [docs/vault-sealing-and-backup-runbook.md](docs/vault-sealing-and-backup-runbook.md)). |
 | `LOOP_NO_SKILL_STUBS` | (unset) | Set to `1` to disable pinned skill stub sync at server startup. |
 | `LOOP_HUB_ALLOWED_HOSTS` | (none) | Extra comma-separated `host:port` values Loop accepts besides loopback (`127.0.0.1`, `localhost`, `[::1]`). |

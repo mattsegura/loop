@@ -8,6 +8,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseHTML } from 'linkedom';
 
+import { createData } from '../public/ui/data.js';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (file) => readFile(path.join(ROOT, file), 'utf8');
 const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
@@ -338,4 +340,35 @@ test('the owner can let an agent act without questions, and delete things in Loo
     assert.equal(sent[0].url, '/api/policies');
     assert.equal(sent[0].body.actions.delete, 'auto');
   });
+});
+
+test('the cache of the pages: an answer from before a change is asked again, and an empty answer is no crash', async () => {
+  const asked = [];
+  const data = createData((url) => new Promise((resolve) => asked.push({ url, resolve })));
+  const seen = [];
+  data.watch('/api/x', (value) => seen.push(value));
+
+  const old = data.fresh('/api/x');
+  data.changed();
+  asked[0].resolve({ n: 1 });
+  await new Promise(setImmediate);
+  assert.equal(data.peek('/api/x'), undefined, 'the old answer gets to no page');
+  asked[1].resolve({ n: 2 });
+  assert.deepEqual(await old, { n: 2 });
+  assert.deepEqual(seen, [{ n: 2 }]);
+
+  // Two changes one after the other: the request that Loop has on its way then gives the answer.
+  const late = data.fresh('/api/x');
+  data.changed();
+  const newer = data.fresh('/api/x');
+  asked[3].resolve({ n: 3 });
+  assert.deepEqual(await newer, { n: 3 });
+  asked[2].resolve({ n: 'old' });
+  data.clear(); // another person: an answer for the one before is kept for nobody
+  await Promise.race([late, new Promise(setImmediate)]);
+  assert.equal(data.peek('/api/x'), undefined);
+
+  const none = data.fresh('/api/none');
+  asked.at(-1).resolve(undefined);
+  assert.equal(await none, undefined);
 });

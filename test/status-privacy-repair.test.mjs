@@ -46,6 +46,6 @@ test('status shows error text only for the calling agent\'s own calls, and a bro
 
   const repair = (out.connectionsNeedingAuth || []).find((row) => row.connection === postiz.id);
   assert.equal(repair?.kind, 'repair', JSON.stringify(out.connectionsNeedingAuth));
-  assert.match(repair.url, /#connections\?conn=postiz&repair=1$/);
+  assert.match(repair.url, /#home\?app=postiz&repair=1$/);
   assert.equal((out.connectionsNeedingAuth || []).some((row) => row.connection === postiz.id && row.kind === 'sign_in'), false);
 });

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Keeps the running Loop on the newest code. When server.mjs, anything under lib/, or the
-// package files change, it waits for edits to settle, makes sure the new code loads, and then
+// Keeps the running Loop on the newest code. When server.mjs, anything under lib/ or cloud/,
+// or the package files change, it waits for edits to settle, makes sure the new code loads, and then
 // restarts Loop (scripts/restart-loop.sh --when-idle, so running agent calls finish first). Saves
 // that leave the code as Loop runs it, and the temporary files of editors, do not restart it. If
 // the new code does not load, Loop keeps running the last good version and the reason goes to the
@@ -23,7 +23,8 @@ const MIN_GAP_MS = Number(process.env.LOOP_RELOAD_MIN_GAP_MS) || 30_000;
 const ROOT_FILES = new Set(['server.mjs', 'package.json', 'package-lock.json']);
 const CODE_RE = /\.(mjs|cjs|js|json)$/;
 const isCode = (name) => CODE_RE.test(name) && !path.basename(name).startsWith('.');
-const libDir = path.join(root, 'lib');
+// cloud/ is optional (lib/cloud.mjs): a Local Loop does not have it.
+const CODE_DIRS = ['lib', 'cloud'].map((name) => path.join(root, name)).filter((dir) => existsSync(dir));
 
 const changed = new Set();
 let timer = null;
@@ -47,9 +48,9 @@ function queue(file) {
 
 function codeHash() {
   const files = [...ROOT_FILES].map((name) => path.join(root, name));
-  if (existsSync(libDir)) {
-    for (const name of readdirSync(libDir, { recursive: true })) {
-      if (isCode(name)) files.push(path.join(libDir, name));
+  for (const dir of CODE_DIRS) {
+    for (const name of readdirSync(dir, { recursive: true })) {
+      if (isCode(name)) files.push(path.join(dir, name));
     }
   }
   const hash = createHash('sha256');
@@ -122,9 +123,9 @@ function reload() {
 watch(root, (_event, name) => {
   if (name && ROOT_FILES.has(String(name))) queue(path.join(root, String(name)));
 });
-if (existsSync(libDir)) {
-  watch(libDir, { recursive: true }, (_event, name) => {
-    if (name && isCode(String(name))) queue(path.join(libDir, String(name)));
+for (const dir of CODE_DIRS) {
+  watch(dir, { recursive: true }, (_event, name) => {
+    if (name && isCode(String(name))) queue(path.join(dir, String(name)));
   });
 }
-log(`Watching ${root} (server.mjs, lib/, package files). Loop restarts ${QUIET_MS} ms after the last change, at most once every ${MIN_GAP_MS} ms.`);
+log(`Watching ${root} (server.mjs, ${CODE_DIRS.map((dir) => `${path.basename(dir)}/`).join(', ')}, package files). Loop restarts ${QUIET_MS} ms after the last change, at most once every ${MIN_GAP_MS} ms.`);

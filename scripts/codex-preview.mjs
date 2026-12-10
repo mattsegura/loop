@@ -10,6 +10,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -130,6 +131,16 @@ async function verifyMcpHandshake(port, token) {
   return body.result;
 }
 
+function stripPreviewConnectState(dataDir) {
+  rmSync(path.join(dataDir, 'loop-connect.json'), { force: true });
+  const wsRoot = path.join(dataDir, 'user-workspaces');
+  if (!existsSync(wsRoot)) return;
+  for (const ent of readdirSync(wsRoot, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    rmSync(path.join(wsRoot, ent.name, 'loop-connect.json'), { force: true });
+  }
+}
+
 // 1. Prepare isolated APFS-cloned Loop data directory.
 mkdirSync(sandboxRoot, { recursive: true, mode: 0o700 });
 if (!reuseData || !existsSync(previewDataDir)) {
@@ -142,6 +153,7 @@ if (!reuseData || !existsSync(previewDataDir)) {
     mkdirSync(previewDataDir, { recursive: true, mode: 0o700 });
   }
 }
+stripPreviewConnectState(previewDataDir);
 
 // 2. Provision a dedicated test agent + bearer token inside the cloned store.
 const token = generateAgentToken();

@@ -1,5 +1,6 @@
 // Security and access boundaries for the Catalog, status, owner-only pages, agent invites, and job defaults.
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,13 +40,13 @@ test('ownerPagesFor and ownerOnlyMatch cover owner-only jobs, avoid app false po
   const guest = mkAccess({ id: 'agt_g', name: 'Guest', canManage: false, profile: 'work' }, { memberAgent: true, shareProject: 'work' });
 
   const pages = ownerPagesFor(manager);
-  assert.equal(pages.people, `${DASH}#settings?tab=people`);
-  assert.equal(pages.plan, `${DASH}#settings?tab=billing`);
-  assert.equal(pages.computers, `${DASH}#settings/computers`);
-  assert.equal(pages.addComputer, `${DASH}#settings/computers/add`);
-  assert.equal(pages.approvalRules, `${DASH}#settings?tab=approvals`);
-  assert.equal(pages.agents, `${DASH}#settings?tab=agents`);
-  assert.equal(pages.activity, `${DASH}#settings/activity`);
+  assert.equal(pages.people, `${DASH}#settings/people`);
+  assert.equal(pages.plan, `${DASH}#settings/plan`);
+  assert.equal(pages.computers, `${DASH}#agents/computers`);
+  assert.equal(pages.addComputer, `${DASH}#agents/add-computer`);
+  assert.equal(pages.approvalRules, `${DASH}#settings/rules`);
+  assert.equal(pages.agents, `${DASH}#agents`);
+  assert.equal(pages.activity, `${DASH}#activity`);
   assert.equal(ownerPagesFor(guest), null);
 
   const friends = ownerOnlyMatch('share my mail account with a friend', manager);
@@ -96,9 +97,9 @@ test('searchStatus enforces capability-bounded visibility for agents, calls, and
 
   const fullAccess = mkAccess(claude);
   const fullOut = parseTool(await searchStatus({ access: fullAccess, store, sources: { activity, hasPlan: async () => true }, workspaceId: 'ws_1' }));
-  assert.ok(fullOut.ownerPages?.plan.endsWith('#settings?tab=billing'));
-  assert.ok(fullOut.ownerPages?.people.endsWith('#settings?tab=people'));
-  assert.ok(fullOut.ownerPages?.approvalRules.endsWith('#settings?tab=approvals'));
+  assert.ok(fullOut.ownerPages?.plan.endsWith('#settings/plan'));
+  assert.ok(fullOut.ownerPages?.people.endsWith('#settings/people'));
+  assert.ok(fullOut.ownerPages?.approvalRules.endsWith('#settings/rules'));
   assert.equal(fullOut.plan, 'active');
   assert.ok(fullOut.agents.some((a) => a.id === codex.id && a.name === 'Codex' && a.lastSeenAt));
   assert.ok(fullOut.agents.some((a) => a.id === claude.id && a.thisAgent === true));
@@ -112,7 +113,7 @@ test('searchStatus enforces capability-bounded visibility for agents, calls, and
     const out = parseTool(await searchStatus({ access: mkAccess(restricted), store, sources: { activity } }));
     assert.equal(out.agents, undefined);
     assert.equal(out.calls, undefined);
-    assert.ok(out.ownerPages?.activity.endsWith('#settings/activity'));
+    assert.ok(out.ownerPages?.activity.endsWith('#activity'));
   }
 
   // Guest agents see no ownerPages, no other agents, and no other calls.
@@ -146,7 +147,7 @@ test('agent invite requires explicit scope, defaults memoryAccess to none, and w
   const noScope = await handleSave({ ...common, args: { type: 'agent', action: 'invite', data: { name: 'Friend' } } });
   assert.equal(noScope.isError, true);
   assert.equal(noScope.structuredContent.code, 'scope_required');
-  assert.equal(noScope.structuredContent.ownerUrl, `${DASH}#settings?tab=people`);
+  assert.equal(noScope.structuredContent.ownerUrl, `${DASH}#settings/people`);
   assert.equal(approvalQueue.listPending().length, 0);
 
   // Explicit profile without memoryAccess defaults memoryAccess to "none" and adds blast-radius note on approval card.
@@ -162,7 +163,7 @@ test('agent invite requires explicit scope, defaults memoryAccess to none, and w
   // type: "person" points the owner directly to People.
   const person = await handleSave({ ...common, args: { type: 'person', data: { name: 'Sam' } } });
   assert.equal(person.isError, true);
-  assert.equal(person.structuredContent.ownerUrl, `${DASH}#settings?tab=people`);
+  assert.equal(person.structuredContent.ownerUrl, `${DASH}#settings/people`);
 });
 
 test('job_default delete and owner-default overwrite enforce owner approval while fresh agent take-back stays smooth', async (t) => {
@@ -235,11 +236,11 @@ test('searchCatalog and handleSearch surface ownerOnly links and hide catalog fr
     record() {},
   }));
   assert.equal(searched.ownerOnly?.topic, 'people');
-  assert.equal(searched.ownerOnly?.url, `${DASH}#settings?tab=people`);
-  assert.match(searched.nextStep || '', /#settings\?tab=people/);
+  assert.equal(searched.ownerOnly?.url, `${DASH}#settings/people`);
+  assert.match(searched.nextStep || '', /#settings\/people/);
 });
 
-test('llms.txt is served at /llms.txt and on / when Accept includes text/markdown', async (t) => {
+test('llms.txt is served at /llms.txt and on / when Accept includes text/markdown', { skip: !HAS_CLOUD_EXTENSION && 'requires hosted public/llms.txt' }, async (t) => {
   const dir = mkDir(t);
   const srv = await startServer({ port: 0, host: '127.0.0.1', dataDir: dir, hosted: false });
   t.after(() => srv.close());

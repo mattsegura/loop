@@ -362,7 +362,7 @@ it('indents visible connections under their categories and distinguishes repeate
   // A rejected key gets the place to paste a new one, never a sign-in link.
   const keyed = all.connections.find((c) => c.id === 'keyed');
   assert.equal(keyed.signInUrl, undefined);
-  assert.equal(keyed.updateKeyUrl, 'http://127.0.0.1:8799/#connections?conn=keyed');
+  assert.equal(keyed.updateKeyUrl, 'http://127.0.0.1:8799/#home?app=keyed');
   assert.equal(all.connections.find((c) => c.id === 'paper').signInUrl, 'http://127.0.0.1:8799/#connections?signin=paper');
   const work = await inventory('work');
   assert.equal(work.total, 1);
@@ -1680,7 +1680,7 @@ describe('Loop MCP Gateway End-to-End', () => {
       data: { name: 'Token Rejected Test', transport: 'http', url: mockHttp.url, token: 'wrong-token-1111' },
     }));
     const connId = saved.connection.id;
-    const updateKeyUrl = `${baseUrl}/#connections?conn=${connId}`;
+    const updateKeyUrl = `${baseUrl}/#home?app=${connId}`;
     assert.equal(saved.connection.authRequired, true);
     assert.equal(saved.connection.statusLabel, 'Token rejected');
     assert.equal(saved.signInUrl, undefined);

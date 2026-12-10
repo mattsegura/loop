@@ -2,6 +2,7 @@
 // Verifies that local/test installs send zero telemetry, secrets/PII/payloads never leave Loop,
 // and /ph/* enforces strict path, method, header, gzip, and self-loop boundaries.
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import { Readable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -491,15 +492,17 @@ test('posthog proxy: allowlists capture and static assets, strips auth/cookies, 
 test('posthog html injection and browser URL scrubbing protect secrets and inspector.html', async () => {
   const meta = JSON.stringify({ key: 'phc_test_key', host: '/ph' });
 
-  const landingOn = makeMockRes();
-  await servePublic({ method: 'GET' }, landingOn, '/landing.html', null, { posthogMeta: meta });
-  assert.equal(landingOn.status, 200);
-  assert.match(landingOn.text, /<meta name="loop-posthog" content="/);
-  assert.match(landingOn.text, /<script type="module" src="\/analytics\.js"><\/script>/);
+  if (HAS_CLOUD_EXTENSION) {
+    const landingOn = makeMockRes();
+    await servePublic({ method: 'GET' }, landingOn, '/landing.html', null, { posthogMeta: meta });
+    assert.equal(landingOn.status, 200);
+    assert.match(landingOn.text, /<meta name="loop-posthog" content="/);
+    assert.match(landingOn.text, /<script type="module" src="\/analytics\.js"><\/script>/);
 
-  const landingOff = makeMockRes();
-  await servePublic({ method: 'GET' }, landingOff, '/landing.html', null, { posthogMeta: '' });
-  assert.doesNotMatch(landingOff.text, /loop-posthog|\/analytics\.js/);
+    const landingOff = makeMockRes();
+    await servePublic({ method: 'GET' }, landingOff, '/landing.html', null, { posthogMeta: '' });
+    assert.doesNotMatch(landingOff.text, /loop-posthog|\/analytics\.js/);
+  }
 
   const inspectorOn = makeMockRes();
   await servePublic({ method: 'GET' }, inspectorOn, '/inspector.html', null, { posthogMeta: meta });

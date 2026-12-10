@@ -1,13 +1,10 @@
 // The computers of this Loop: their rows on the page of the agents, what opens under one, and "Add a computer".
-import { PRIVATE, acts, btn, busy, command, confirmIn, day, el, faces, field, h, icon, kv, lk, logo, names, need, note, paint, plural, row, segment, sheet, tile, toggle } from './kit.js';
+import { PRIVATE, acts, btn, busy, command, confirmIn, day, el, faces, field, h, kv, lk, logo, names, note, paint, plural, row, sheet, tile, toggle } from './kit.js';
 import { appsOf, appsOn, computerOf, computersOf } from './facts.js';
 import { nameLine } from './agents-one.js';
 import { putIn, spotOf, waitPanel } from './agents-wait.js';
 
 const url = (id, more = '') => `/api/connect/devices/${encodeURIComponent(id)}${more}`;
-const WAYS = [['loop_relay', 'The usual way'], ['tailscale', 'Tailscale'], ['cloudflare_tunnel', 'Cloudflare']];
-const wayName = (mode) => (WAYS.find(([v]) => v === mode) || WAYS[0])[1];
-const isPrivate = (mode) => mode === 'tailscale' || mode === 'cloudflare_tunnel';
 export const HERE = /Mac/.test(navigator.platform) ? 'This Mac' : 'This computer';
 const computerIcon = (name) => (/\b(mini|studio|imac|server|desktop|tower|pc|linux)\b/i.test(name) ? 'mon' : 'mac');
 const agentsOn = (overview, id) => (overview?.agentKeys || []).filter((a) => computerOf(a) === id);
@@ -50,9 +47,6 @@ export function computerPanel(my, id) {
   const box = el(h`<div class="OP ag-c"></div>`);
   let scan = null; // the agents that are installed on it
   let found = []; // the apps that its agents have and Loop does not: [{ name, agent }]
-  // How Loop reaches it, while the person changes it: { mode, address, only, bad, saving }. It is the draft of the
-  // person: it stays open, with what they chose and typed, until Loop saved it (saveWay). `bad` is the line under it.
-  let way = null;
   let later = false; // "Not now": its agents stay in the other Loop
   let saving = {};
   const computer = () => {
@@ -92,14 +86,6 @@ export function computerPanel(my, id) {
     ];
   }
 
-  function wayRows(dev) {
-    const mode = way?.mode || dev.transportMode;
-    return h`<div class="KV ag-kv"><button type="button" class="hit" data-act="way" aria-expanded="${String(Boolean(way))}" aria-label="How Loop reaches it, ${wayName(dev.transportMode)}"></button><s>How Loop reaches it</s><b>${wayName(dev.transportMode)}</b>${icon('down')}</div>${way
-      ? h`<div class="ag-in"><p>The usual way is good for most people.</p><div class="mt">${segment(WAYS, mode, 'way-to', { label: 'How Loop reaches it' })}</div>${isPrivate(mode)
-        ? h`${field({ label: `Its address on ${wayName(mode)}`, name: 'address', value: way.address ?? (mode === dev.transportMode ? dev.tunnelEndpoint || '' : ''), placeholder: 'https://', mono: true, mode: 'url', error: way.bad || '' })}<div class="KV nb"><s>Only this way</s>${toggle(way.only ?? (mode === dev.transportMode && dev.requirePrivateTunnel), 'way-only', { label: 'Only this way', disabled: Boolean(way.saving) })}</div><span class="BS mt">${btn('Save', { act: 'way-save', kind: 'o', size: 'sm', disabled: Boolean(way.saving) })}</span>`
-        : way.bad ? h`<p class="er mt" role="alert">${way.bad}</p>` : ''}</div>` : ''}`;
-  }
-
   function draw() {
     const dev = computer();
     if (!dev) return;
@@ -109,19 +95,10 @@ export function computerPanel(my, id) {
       ...(dev.removedAccounts || []).map((a) => kv(`You removed ${a.name}`, lk('Bring it back', 'bring', { data: { id: a.id, name: a.name } }))),
       kv('Your other computers can use its apps', toggle(dev.shareAccounts !== false, 'share', { label: 'Your other computers can use its apps' })),
       kv('New apps run here first', toggle(dev.isDefault, 'first', { label: 'New apps run here first' })),
-      wayRows(dev),
       nameLine(dev.name, { max: 40 }),
       kv(lk('Remove this computer', 'remove', { kind: 'rd' }), ''),
     ];
-    paint(box, h`${!dev.online && isPrivate(dev.transportMode) ? need({ lead: icon('alert'), title: `Loop cannot reach ${dev.name}`, sub: `${wayName(dev.transportMode)} or the computer is off.`, end: h`<span class="BS">${btn('Use the usual way', { act: 'usual', kind: 'g', size: 'sm' })}${btn('Try again', { act: 'again', size: 'sm' })}</span>` }) : ''}${rows}`);
-    drawn();
-  }
-  /** After each paint: while Loop saves the way, its choices and its address do not change. */
-  function drawn() {
-    const frozen = Boolean(way?.saving);
-    for (const choice of box.querySelectorAll('[data-act=way-to]')) choice.disabled = frozen;
-    const address = box.querySelector('[name=address]');
-    if (address) address.readOnly = frozen;
+    paint(box, h`${rows}`);
   }
 
   async function save(patch, call) {
@@ -132,60 +109,11 @@ export function computerPanel(my, id) {
     my.draw();
   }
   const patchIt = (patch) => save(patch, () => ui.send('PATCH', url(id), patch));
-  /**
-   * Saves how Loop reaches it, from the draft. The draft stays open as the person made it (the way, the address,
-   * "Only this way") until Loop saved it. When Loop says no, or the request did not get to Loop, the reason shows
-   * under the draft and the person can change it or save again: nothing that they typed goes away.
-   */
-  async function saveWay(body) {
-    const draft = way;
-    draft.bad = '';
-    draft.saving = true;
-    draw();
-    try {
-      await ui.send('PATCH', url(id, '/network'), body);
-    } catch (err) {
-      draft.saving = false;
-      draft.bad = err?.status ? err.message : 'Loop did not save it. Try again.';
-      if (way !== draft) { fail(err); return; }
-      draw();
-      box.querySelector('[name=address]')?.focus();
-      return;
-    }
-    if (way === draft) way = null; // saved: the draft closes with the next paint, which has what Loop saved
-    try { await my.reload(); } catch (err) { fail(err); }
-    my.draw();
-  }
-  const network = (body) => save({ transportMode: body.transportMode, tunnelEndpoint: body.tunnelEndpoint || null, requirePrivateTunnel: body.requirePrivateTunnel === true }, () => ui.send('PATCH', url(id, '/network'), body));
 
   acts(box, {
     share: () => patchIt({ shareAccounts: computer().shareAccounts === false }),
     first: () => { const on = !computer().isDefault; save({ isDefault: on }, () => ui.send('PATCH', '/api/connect/devices/default', { deviceId: on ? id : null })); },
     later: () => { later = true; draw(); },
-    way: () => { if (way?.saving) return; way = way ? null : {}; draw(); },
-    'way-to': (hit) => {
-      if (way?.saving) return;
-      const mode = hit.dataset.value;
-      // An address that the person typed stays when they look at another way.
-      way = { mode, ...(way?.address !== undefined ? { address: way.address } : {}) };
-      if (isPrivate(mode)) { draw(); box.querySelector('[name=address]')?.focus(); return; }
-      if (computer().transportMode === mode) { way = null; draw(); return; }
-      saveWay({ transportMode: mode });
-    },
-    'way-only': () => { if (way.saving) return; const dev = computer(); const mode = way.mode || dev.transportMode; way.only = !(way.only ?? (mode === dev.transportMode && dev.requirePrivateTunnel)); draw(); },
-    'way-save': (hit) => {
-      if (way.saving) return;
-      const input = box.querySelector('[name=address]');
-      const address = input.value.trim();
-      way.address = input.value;
-      if (!/^https:\/\/\S+$/.test(address)) { way.bad = 'The address starts with https://'; draw(); input.focus(); return; }
-      const dev = computer();
-      const transportMode = way.mode || dev.transportMode;
-      const only = way.only ?? (transportMode === dev.transportMode && dev.requirePrivateTunnel);
-      busy(hit, () => saveWay({ transportMode, tunnelEndpoint: address, requirePrivateTunnel: Boolean(only) }));
-    },
-    usual: (hit) => busy(hit, () => network({ transportMode: 'loop_relay' })),
-    again: (hit) => busy(hit, () => my.reload()),
     join: (hit) => busy(hit, async () => {
       const { results = [] } = await ui.send('POST', url(id, '/agents'), { agents: hit.dataset.ids.split(' ') });
       const ok = results.filter((r) => r.ok).map((r) => r.name);
@@ -224,12 +152,6 @@ export function computerPanel(my, id) {
       if (!await confirmIn(box, { text: `Remove ${dev.name}?${said} Nothing changes on the computer.` })) return;
       await busy(hit, () => ui.send('DELETE', url(id)).then(() => { ui.toast(`${dev.name} is gone`); return my.reload(); })).catch(fail);
     },
-  });
-  // The address is in the draft while the person types it, so no paint and no failed save takes it away.
-  box.addEventListener('input', (e) => {
-    if (!way || !e.target.matches('[name=address]')) return;
-    way.address = e.target.value;
-    if (way.bad) { way.bad = ''; draw(); }
   });
   box.addEventListener('change', (e) => {
     if (!e.target.matches('[name=name]')) return;

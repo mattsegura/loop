@@ -2,6 +2,7 @@
 // lib/text-approval-codes.mjs). The signed approval link and a "no" need none. A Guard approval (also each use of a
 // Step-up credential) is never approved by a text or a link.
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import http from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -70,6 +71,14 @@ test('a code has 6 digits, is used once, lasts 10 minutes but not past the appro
   for (const reply of ['YES', 'yes please', '', undefined]) assert.equal(codes.check(approval, reply).reason, 'required');
   assert.deepEqual(codes.check(approval, c.code), { ok: true });
 
+  // Two codes in one reply: Loop does not know which one the person means. It uses no try, also when one is right.
+  const e = codes.issue(approval);
+  const other = e.code === '111111' ? '222222' : '111111';
+  for (let i = 0; i < TEXT_CODE_TRIES + 1; i += 1) {
+    assert.deepEqual(codes.check(approval, `YES ${e.code} or ${other}`), { ok: false, reason: 'ambiguous', triesLeft: e.triesLeft });
+  }
+  assert.deepEqual(codes.check(approval, `YES ${e.code} ${e.code}`), { ok: true }, 'the same code two times is one code');
+
   // A decided approval: its code goes.
   const d = codes.issue(approval);
   codes.forget(approval.id);
@@ -132,7 +141,7 @@ function request(port, route, { method = 'GET', headers = {}, body } = {}) {
   });
 }
 
-test('a running Loop: a yes by text needs the code of the approval, also from a link; a no needs none; Guard stays on the Loop page', { timeout: 60_000 }, async (t) => {
+test('a running Loop: a yes by text needs the code of the approval, also from a link; a no needs none; Guard stays on the Loop page', { timeout: 60_000, skip: !HAS_CLOUD_EXTENSION && 'requires cloud/ sms-bridge' }, async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'loop-text-codes-'));
   const srv = await startServer({
     port: 0, dataDir: dir, authMode: 'local-test', autoSync: false, detectLocalAgents: false,

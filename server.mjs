@@ -21,7 +21,7 @@ import { createCredentialRefreshService } from './lib/credential-refresh.mjs';
 import { runLentTool, isTokenRejected, rpcError } from './lib/mcp-server.mjs';
 import { approvedAddedBy, isNamePending, memoryPinnedBy } from './lib/context-names.mjs';
 import { InspectorTraceStore } from './lib/mcp-inspector.mjs';
-import { finishOAuthFlow, startOAuthFlow } from './lib/oauth.mjs';
+import { finishOAuthFlow, peekOAuthFlowConnId, startOAuthFlow } from './lib/oauth.mjs';
 import { inferAgentKind, McpOAuthServer } from './lib/mcp-oauth.mjs';
 import { newOAuthAgentDefaults } from './lib/agents/host-identities.mjs';
 import { DeviceAuthServer } from './lib/device-auth.mjs';
@@ -33,7 +33,6 @@ import { ActivityLog } from './lib/activity.mjs';
 import { ClientRegistry } from './lib/clients.mjs';
 import {
   agentTokenVaultKey,
-  computerNameOf,
   extractBearerToken,
   findAgentByToken,
   generateAgentToken,
@@ -83,8 +82,6 @@ import {
 } from './lib/profiles.mjs';
 import {
   formatErrorResponse,
-  isRawInternalError,
-  readFormOrJsonBody,
   readJsonBody,
   readRawBody,
   resolveLoopPublicOrigin,
@@ -105,19 +102,22 @@ import { describeBuiltinSurface } from './lib/mcp/surface-registry.mjs';
 import { HOST_TOOL_SPECS } from './lib/mcp/tool-schemas.mjs';
 import { createAccessView } from './lib/access-view.mjs';
 import { handleOnboardingRoute } from './lib/routes/onboarding.mjs';
-import { handleAgentsRoute } from './lib/routes/agents.mjs';
+import { childAgentsOf, handleAgentsRoute } from './lib/routes/agents.mjs';
 import { handleApprovalsAndPoliciesRoute } from './lib/routes/approvals-and-policies.mjs';
 import { handleMemoryAndProfilesRoute } from './lib/routes/memory-and-profiles.mjs';
 import { createResultSpill } from './lib/mcp/result-spill.mjs';
 import { SpillStore } from './lib/mcp/spill-store.mjs';
+import { handleAgentHandoffRoutes } from './lib/routes/agent-handoff.mjs';
 import { handleConnectionsAndSkillsRoute } from './lib/routes/connections-and-skills.mjs';
-import { handleVaultAndSettingsRoute, isProtectedVaultItem } from './lib/routes/vault-and-settings.mjs';
+import { handleVaultAndSettingsRoute } from './lib/routes/vault-and-settings.mjs';
+import { isProtectedVaultItem } from './lib/routes/vault-protection.mjs';
 import { handleCardMakerRoute } from './lib/routes/card-maker.mjs';
 import { handleOnePasswordRoute, onePasswordState } from './lib/routes/one-password.mjs';
 import { OnePassword, sourceError } from './lib/one-password.mjs';
 import { handleInspectorRoute } from './lib/routes/inspector.mjs';
 import { handleRemovedRoute } from './lib/routes/removed.mjs';
 import { handlePublicShare, handleShareLinksRoute } from './lib/routes/share-links.mjs';
+import { handlePublicCatalog, handlePublicCatalogOwner, sharedPublicCatalog } from './lib/public-catalog.mjs';
 import { handleOnThisMacRoute } from './lib/routes/on-this-mac.mjs';
 import { handleSignInPlacesRoute } from './lib/routes/sign-in-places.mjs';
 import { handleDeleteLoopRoute } from './lib/routes/delete-loop.mjs';
@@ -334,24 +334,9 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       });
     },
   });
-  // Lexical search only: the embedder and the reranker were removed in Stage 1 (REVAMP_PLAN.md).
   const searchIndex = new SearchIndex(dataDir, {
-    embedder: opts.embedder || null,
     hosted: Boolean(sharedSearch?.hosted || personal),
-    onTelemetry: (ev) => {
-      if (!posthog?.enabled || !ev?.event) return;
-      posthog.captureThrottled(`search_tel:${wsAnalyticsKey}:${ev.event}`, 60_000, ev.event, {
-        workspaceId: wsAnalyticsKey,
-        props: {
-          ...(ev.phase ? { phase: String(ev.phase) } : {}),
-          ...(ev.fallbackGear ? { fallback_gear: String(ev.fallbackGear) } : {}),
-          ...(ev.errorCode ? { error_code: String(ev.errorCode) } : {}),
-        },
-      });
-    },
-    ...(opts.searchIndexOptions || {}),
   });
-  let searchReindexTimer = null;
   const runSearchReindex = async () => {
     if (closed) return null;
     try {
@@ -372,15 +357,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       });
       return null;
     }
-  };
-  const scheduleSearchReindex = () => {
-    if (closed || !searchIndex.embedder?.isAvailable()) return;
-    if (searchReindexTimer) return;
-    searchReindexTimer = setTimeout(() => {
-      searchReindexTimer = null;
-      if (!closed) track(runSearchReindex());
-    }, 300);
-    searchReindexTimer.unref?.();
   };
   let syncBroadcastTimer = null;
   const scheduleConnectionsBroadcast = () => {
@@ -437,7 +413,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       if (updated) localConnect?.scheduleCatalog();
       refreshLogos(updated);
       findWhose(updated);
-      scheduleSearchReindex();
       if (posthog?.enabled && updated) {
         const failed = Boolean(updated.lastError || (Number(updated.syncFailures) || 0) > 0);
         const safeConnId = sanitizeToolName(updated.id);
@@ -469,16 +444,10 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     },
     onCatalogChanged: ({ toolsChanged, resourcesChanged, promptsChanged, skillsChanged }) => {
       if (closed) return;
-      if (toolsChanged) {
-        broadcastMcpNotification('notifications/tools/list_changed');
-        scheduleSearchReindex();
-      }
+      if (toolsChanged) broadcastMcpNotification('notifications/tools/list_changed');
       if (resourcesChanged) broadcastMcpNotification('notifications/resources/list_changed');
       if (promptsChanged) broadcastMcpNotification('notifications/prompts/list_changed');
-      if (skillsChanged) {
-        scheduleSearchReindex();
-        broadcastSse('skills', { at: Date.now() });
-      }
+      if (skillsChanged) broadcastSse('skills', { at: Date.now() });
     },
   });
   pool.signIns.onChange = () => {
@@ -646,6 +615,9 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     };
   };
 
+  // The connection of a sign-in that is not finished, or '' (lib/oauth.mjs).
+  const peekSignInConnId = (state, activePort = portRef.current) => peekOAuthFlowConnId(state, signInOptions(null, activePort));
+
   async function finishSignIn(code, state, { iss = undefined, activePort = portRef.current } = {}) {
     const { connId, connUrl, oauth } = await finishOAuthFlow(code, state, vault, {
       ...signInOptions(null, activePort),
@@ -703,6 +675,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       } else {
         await deleteConnectionOAuthKeys(vault, connId, { oauth });
       }
+      if (err && typeof err === 'object' && !err.connId) err.connId = connId;
       throw err;
     }
     if (prevOAuth) {
@@ -1003,9 +976,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     if (set.size === 0) mcpSseClients.delete(sessionId);
   };
   const broadcastMcpNotification = (method) => {
-    if (method === 'notifications/tools/list_changed') {
-      scheduleSearchReindex();
-    }
     if (closed) return;
     if (method === 'notifications/tools/list_changed') toolsBroadcastSeq += 1;
     // The `subscriptions/listen` streams that opted in to this type (MCP 2026-07-28), with their subscription id.
@@ -1073,6 +1043,29 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     return stopped;
   }
 
+  // The Agents that these Agents made (parentAgentId), and the ones that those made, go off with them: no Agent keeps
+  // the rights that its maker lost. They stay in the list, so the owner can turn one on again. Returns their ids.
+  async function turnOffChildAgents(parentIds, { reason = 'The agent that made this agent is off.' } = {}) {
+    const off = new Set();
+    // Again until none is left: an Agent can make one while Loop turns the others off.
+    for (;;) {
+      const next = childAgentsOf(await store.listAgents(), parentIds).filter((agent) => agent.enabled !== false && !off.has(agent.id));
+      if (next.length === 0) break;
+      for (const { id: agentId } of next) {
+        off.add(agentId);
+        await store.updateAgent(agentId, { enabled: false });
+        try { mcpOAuth?.revokeRefreshTokens?.({ agentId, workspaceId: id || null }); } catch { /* its sign-ins end with it */ }
+        try { sharedSearch?.agentHandoffs?.revokeLink?.(id || null, agentId); } catch { /* the link ends with its agent */ }
+      }
+      stopAgentsNow(next.map((agent) => agent.id), { reason });
+    }
+    for (const approval of approvalQueue.listPending()) {
+      if (!off.has(approval.agentId)) continue;
+      try { approvalQueue.deny(approval.id); } catch { /* it was decided meanwhile */ }
+    }
+    return [...off];
+  }
+
   // Ends Agents at once: an Agent the owner removes, the Agents of a Guest who leaves or is removed from a
   // Share, the Agents of a deleted Project (arch-v2 step 2.3). First no new call can start (the record,
   // the token, OAuth sign-ins and agent links go); then what runs stops (calls, streams, questions to the
@@ -1089,6 +1082,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       try { sharedSearch?.agentHandoffs?.revokeLink?.(id || null, agentId); } catch { /* the link ends with its agent */ }
     }
     stopAgentsNow(gone, { reason });
+    await turnOffChildAgents(ids);
     for (const approval of approvalQueue.listPending()) {
       if (gone.has(approval.agentId)) {
         try { approvalQueue.deny(approval.id); } catch { /* it was decided meanwhile */ }
@@ -1217,7 +1211,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   const unsubscribeMemory = memoryStore.subscribe(({ was, now }) => {
     if (was || now) store.history.noteSaved(was, now);
     broadcastSse('memory', { at: Date.now() });
-    scheduleSearchReindex();
   });
   let reloadTimer = null;
   let startupSyncTimer = null;
@@ -1242,14 +1235,9 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     const startDelay = Number.isFinite(Number(opts.autoSyncDelayMs)) ? Math.max(0, Number(opts.autoSyncDelayMs)) : 1200;
     startupSyncTimer = setTimeout(() => {
       startupSyncTimer = null;
-      if (!closed) {
-        sweepStaleConnections();
-        scheduleSearchReindex();
-      }
+      if (!closed) sweepStaleConnections();
     }, startDelay);
     startupSyncTimer.unref?.();
-  } else if (searchIndex.embedder?.isAvailable()) {
-    scheduleSearchReindex();
   }
   try {
     if (!personal) publicWatcher = watch(publicDir, { persistent: false }, () => {
@@ -1640,7 +1628,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           sendSessionMcpSseEvent,
           broadcastSse,
           projectGone,
-          scheduleSearchReindex,
           scheduleConnectionsBroadcast,
           notifyCatalogChange,
           getOutboundPolicy,
@@ -1673,7 +1660,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           agentPictures, mcpOAuth, agentsPayload, listConnectedApps, issueOAuthAgentToken,
           pickAgentFields, guardSetupRefusal, guardPasswordRefusal, unfinishedSignIns,
           signInRowPrefix: SIGN_IN_ROW_PREFIX, getOutboundPolicy, syncInBackground, sanitizeMcp,
-          track, broadcastSse, broadcastMcpNotification, endAgents: endAgentsNow, stopAgents: stopAgentsNow,
+          track, broadcastSse, broadcastMcpNotification, endAgents: endAgentsNow, stopAgents: stopAgentsNow, turnOffChildAgents,
         })) return;
       }
 
@@ -1720,7 +1707,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           buildProfileRecords, parseProfileQueryParam, projectGone,
           broadcastSse, broadcastMcpNotification, pool, personal, localPrograms, accessView,
           policyStore, outboundPolicy: getOutboundPolicy(activePort), selfIdentity: getSelfIdentity(activePort),
-          scheduleSearchReindex, syncInBackground, track,
+          syncInBackground, track,
           listPlaces: sharedSearch?.hosted && sharedSearch?.loopConnectServer
             ? () => sharedSearch.loopConnectServer.getDevicesInfo(dataDir)
             : null,
@@ -1738,6 +1725,10 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           pathname, method, searchIndex, broadcastSse, broadcastMcpNotification,
           here: { dir: dataDir, skillStore, memoryStore, home: opts.installerHome || opts.home, env: opts.installerEnv },
         })) return;
+      }
+
+      if (pathname === '/api/public-catalog/publish-link') {
+        if (await handlePublicCatalogOwner(req, res, { pathname, method, catalog: sharedPublicCatalog(), skillStore })) return;
       }
 
       if (pathname === '/api/shares' || pathname.startsWith('/api/shares/') || pathname.startsWith('/api/share/')) {
@@ -1809,7 +1800,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           sendJson,
           broadcast: (type, data = {}) => broadcastSse(type, { at: Date.now(), ...data }),
           toolsChanged: () => broadcastMcpNotification('notifications/tools/list_changed'),
-          scheduleSearchReindex,
           posthog,
           workspaceId: wsAnalyticsKey,
           // "Someone else signs in" for a new app from the Catalog (POST /api/catalog/:id/connect-link).
@@ -1827,6 +1817,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
             ? () => localConnect.canCopyToCloud()
             : null,
           memoryStore,
+          vaultGuardRefusal,
         });
         if (handledV3) return;
       }
@@ -1989,9 +1980,9 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           localInstallStore, localConnect, logos, searchIndex, activity, parseProfileQueryParam,
           buildProfileRecords, decorateMcp, connectionRuntimeStatus,
           refreshLogos, sanitizeMcp, getOutboundPolicy, getSelfIdentity, signInOptions,
-          isSafeAuthorizeUrl, mapOAuthCallbackErrorCode, finishSignIn,
-          getToolsBroadcastSeq: () => toolsBroadcastSeq, scheduleSearchReindex,
-          scheduleConnectionsBroadcast, track, broadcastSse, broadcastMcpNotification, credentialGuardRefusal, approvalQueue,
+          isSafeAuthorizeUrl, mapOAuthCallbackErrorCode, finishSignIn, peekSignInConnId,
+          getToolsBroadcastSeq: () => toolsBroadcastSeq,
+          scheduleConnectionsBroadcast, track, broadcastSse, broadcastMcpNotification, credentialGuardRefusal, vaultGuardRefusal, approvalQueue,
           posthog, workspaceId: wsAnalyticsKey, syncSkillStubs,
           // The owner removed a connection from Loop (see relayAccountRemoved above).
           relayAccountRemoved,
@@ -2008,7 +1999,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       })) return;
 
       if (pathname.startsWith('/api/vault/sources/privacy')) {
-        if (await handleCardMakerRoute(req, res, { pathname, method, url, vault, owner, guardPasswordRefusal, broadcastSse })) return;
+        if (await handleCardMakerRoute(req, res, { pathname, method, url, vault, owner, policyStore, guardPasswordRefusal, broadcastSse })) return;
       }
       if (pathname.startsWith('/api/vault/sources/1password')) {
         if (await handleOnePasswordRoute(req, res, { pathname, method, vault, store, policyStore, onePassword, onePasswordHere, guardPasswordRefusal, broadcastSse })) return;
@@ -2041,7 +2032,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           approvalQueue, searchIndex,
           mcpOAuth, inspectorTrace, pendingInspectorElicitations,
           projectGone,
-          getOutboundPolicy, notifyCatalogChange, scheduleSearchReindex,
+          getOutboundPolicy, notifyCatalogChange,
           scheduleConnectionsBroadcast, sanitizeMcp, broadcastSse, accessView,
         })) return;
       }
@@ -2087,10 +2078,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       startupSyncTimer = null;
     }
     await credentialRefresh.stop().catch(() => {});
-    if (searchReindexTimer) {
-      clearTimeout(searchReindexTimer);
-      searchReindexTimer = null;
-    }
     if (publicWatcher) {
       publicWatcher.close();
       publicWatcher = null;
@@ -2290,7 +2277,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     guardPasswordRefusal,
     activity,
     searchIndex,
-    scheduleSearchReindex,
     broadcast: (type) => broadcastSse(type, { at: Date.now() }),
   };
   // What lib/people.mjs needs of this Loop.
@@ -2318,7 +2304,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     changed: (skills) => {
       if (closed) return;
       broadcastMcpNotification('notifications/tools/list_changed');
-      scheduleSearchReindex();
       scheduleConnectionsBroadcast();
       if (skills) broadcastSse('skills', { at: Date.now() });
       broadcastSse('people', { at: Date.now() });
@@ -2489,7 +2474,6 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     ws: wsDispatchRef,
     findAgentByKey,
     broadcastSse,
-    scheduleSearchReindex,
     scheduleConnectionsBroadcast,
     notifyCatalogChange,
     getOutboundPolicy,
@@ -2571,6 +2555,8 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     close,
     owner,
     resetVaultPin,
+    guardSetupRefusal,
+    guardPasswordRefusal,
     vaultHealth: () => vault.keyHealth(),
     id,
     capabilities: workspaceCapabilities,
@@ -2784,11 +2770,9 @@ export async function startServer(options = {}) {
   const loopConnectServer = cloud?.loopConnectServer?.LoopConnectServer ? new cloud.loopConnectServer.LoopConnectServer(dataDir, {
     ...(opts.relayCallTimeoutMs !== undefined ? { relayCallTimeoutMs: opts.relayCallTimeoutMs } : {}),
     ...(opts.relayPollHoldMs !== undefined ? { pollHoldMs: opts.relayPollHoldMs } : {}),
-    ...(opts.tunnelFetch ? { tunnelFetch: opts.tunnelFetch } : {}),
     ...(opts.connectSigningSecret ?? process.env.LOOP_CONNECT_SIGNING_SECRET
       ? { signingSecret: String(opts.connectSigningSecret ?? process.env.LOOP_CONNECT_SIGNING_SECRET).trim() }
       : {}),
-    allowLoopbackTunnel: Boolean(opts.allowLoopbackConnect || opts.port === 0 || process.env.LOOP_ALLOW_INSECURE_CONNECT === '1'),
   }) : null;
   if (loopConnectServer) loopConnectServer.posthog = posthog;
   let workspaces = null;
@@ -2867,18 +2851,10 @@ export async function startServer(options = {}) {
     : randomBytes(8).toString('hex');
   const coordinator =
     opts.coordinator ||
-    (cloud?.redisCoord?.createCoordinator
-      ? await cloud.redisCoord.createCoordinator({
-          env: opts.redisEnv || process.env,
-          ...(opts.redisUrl !== undefined ? { url: opts.redisUrl } : {}),
-          ...(opts.redisClientFactory ? { clientFactory: opts.redisClientFactory } : {}),
-          ...(opts.memoryBus ? { bus: opts.memoryBus } : {}),
-          ...(machineId ? { instanceId: machineId } : {}),
-        })
-      : new MemoryCoordinator({
-          ...(opts.memoryBus ? { bus: opts.memoryBus } : {}),
-          ...(machineId ? { instanceId: machineId } : {}),
-        }));
+    new MemoryCoordinator({
+      ...(opts.memoryBus ? { bus: opts.memoryBus } : {}),
+      ...(machineId ? { instanceId: machineId } : {}),
+    });
   const ownsCoordinator = !opts.coordinator;
   sharedSearch.coordinator = coordinator;
 
@@ -3012,6 +2988,18 @@ export async function startServer(options = {}) {
     handleDeviceAuthApi(req, res, { pathname, workspace, identity, clientIp, hosted, deviceAuth, loopConnectServer, resolveConnectWorkspace, posthog });
 
   const metricsToken = String(opts.metricsToken ?? process.env.LOOP_METRICS_TOKEN ?? '').trim();
+  // Who may read the metrics, on the main port and on the port of LOOP_METRICS_PORT alike: the metrics token; on a
+  // Loop that is not hosted, its signed-in owner too; and, with no token set, this computer itself.
+  async function authorizeMetrics(req, port) {
+    if (metricsToken) {
+      const given = createHash('sha256').update(extractBearerToken(req) || '').digest();
+      if (timingSafeEqual(given, createHash('sha256').update(metricsToken).digest())) return true;
+    }
+    if (hosted) return false;
+    if (!metricsToken && isLocalDeviceRequest(req, port, { hosted })) return true;
+    if (legacy) return workspaces.local.owner.isSignedIn(req);
+    return authApp ? isValidAuthSession(await authApp.verifyRequest(req, port).catch(() => null), authApp) : false;
+  }
   const collectWorkspaceGauges = () => {
     let pendingApprovals = 0;
     let activeSseClients = 0;
@@ -3098,12 +3086,17 @@ export async function startServer(options = {}) {
     });
     try {
       const rawReqUrl = typeof req.url === 'string' ? req.url : '/';
-      if (rawReqUrl.startsWith('//') || rawReqUrl.startsWith('/\\')) {
+      // A path that does not decode ("/api/vault/%E0%A4%A") is a bad request, here and for each route below.
+      let url;
+      try {
+        if (/^\/[/\\]/.test(rawReqUrl)) throw new Error('Not a path of Loop.');
+        url = new URL(rawReqUrl, `http://127.0.0.1:${port}`);
+        decodeURIComponent(url.pathname);
+      } catch {
         for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
         res.setHeader('Cache-Control', 'no-store');
         return sendJson(res, 400, { error: 'Invalid request URL.' });
       }
-      const url = new URL(rawReqUrl, `http://127.0.0.1:${port}`);
       const pathname = url.pathname;
       const origin = resolveLoopPublicOrigin(req, port);
       const clientIp = resolveClientIp(req);
@@ -3174,6 +3167,10 @@ export async function startServer(options = {}) {
           'Referrer-Policy': 'no-referrer',
         });
         return res.end();
+      }
+
+      if ((pathname === '/changelog.json' || pathname === '/changelog' || pathname === '/changelog/') && cloud?.routes?.changelog?.handleChangelogRoute) {
+        if (await cloud.routes.changelog.handleChangelogRoute(req, res, { pathname })) return;
       }
 
       if (
@@ -3300,25 +3297,7 @@ export async function startServer(options = {}) {
       }
 
       if (pathname === '/metrics' && req.method === 'GET') {
-        const bearer = extractBearerToken(req) || '';
-        const bearerBuf = Buffer.from(bearer, 'utf8');
-        const metricsBuf = Buffer.from(metricsToken, 'utf8');
-        const tokenOk = Boolean(
-          metricsToken &&
-          bearerBuf.length === metricsBuf.length &&
-          timingSafeEqual(bearerBuf, metricsBuf),
-        );
-        let localOwnerOk = false;
-        if (!hosted) {
-          if (legacy) {
-            localOwnerOk = workspaces.local.owner.isSignedIn(req);
-          } else if (authApp) {
-            const idRes = await authApp.verifyRequest(req, port).catch(() => null);
-            localOwnerOk = isValidAuthSession(idRes, authApp);
-          }
-        }
-        const loopbackNoTokenOk = !hosted && !metricsToken && isLocalDeviceRequest(req, port, { hosted });
-        if (!tokenOk && !localOwnerOk && !loopbackNoTokenOk) {
+        if (!(await authorizeMetrics(req, port))) {
           return sendJson(res, 401, { error: 'Metrics endpoint requires owner or metrics token.' });
         }
         const wantsProm =
@@ -3388,134 +3367,11 @@ export async function startServer(options = {}) {
         return res.end(req.method === 'HEAD' ? '' : md);
       }
 
-      if (pathname === '/api/agent-handoff/preview' || pathname === '/api/agent-handoff/status') {
-        if (req.method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' });
-        try {
-          const params = await readFormOrJsonBody(req);
-          const link = agentHandoffs.peekLink({ id: params?.id || '', claimCode: params?.claimCode || '', clientIp });
-          const ws = link.workspaceId ? workspaces.personal(link.workspaceId, false) : workspaces.local;
-          const agent = ws && link.agentId ? await ws.shareContext.store.getAgent(link.agentId) : link.pendingAgent;
-          if (!ws || !agent || agent.enabled === false) {
-            return sendJson(res, 404, { error: 'This link has ended. Ask for a new one.' }, { Pragma: 'no-cache' });
-          }
-          if (pathname.endsWith('/status')) {
-            const lastSeenAt = agent.id ? await ws.activity.lastSeenFor(agent.id) : null;
-            return sendJson(res, 200, { claimed: link.claimed, connected: link.claimed && Date.parse(lastSeenAt) >= link.claimedAt }, { Pragma: 'no-cache' });
-          }
-          if (link.claimed) {
-            return sendJson(res, 200, {
-              agent: { name: agent.name || 'Agent', kind: agent.kind || 'other' },
-              from: link.from,
-              expiresAt: link.expiresAt,
-              claimed: true,
-            }, { Pragma: 'no-cache' });
-          }
-          return sendJson(res, 200, {
-            agent: await ws.agentLinkView(agent),
-            from: link.from,
-            expiresAt: link.expiresAt,
-            claimed: link.claimed,
-            mcpUrl: `${origin}/mcp`,
-          }, { Pragma: 'no-cache' });
-        } catch (err) {
-          if (isRawInternalError(err)) throw err;
-          return sendJson(res, err?.status || 400, { error: err?.publicMessage || 'This link has ended. Ask for a new one.' }, { Pragma: 'no-cache' });
-        }
-      }
-
-      if (pathname === '/api/agent-handoff/claim') {
-        if (req.method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'POST' });
-        try {
-          const params = await readFormOrJsonBody(req);
-          const ticket = agentHandoffs.claim({
-            id: params?.id || '',
-            claimCode: params?.claimCode || params?.claim_code || params?.code || '',
-            agentName: params?.agentName || params?.agent_name || '',
-            clientId: params?.clientId || params?.client_id || '',
-            clientIp,
-          });
-          const ws = ticket.workspaceId ? workspaces.personal(ticket.workspaceId, false) : workspaces.local;
-          if (!ws) {
-            return sendJson(res, 404, { error: 'Workspace not found.' }, { Pragma: 'no-cache' });
-          }
-          const clientTag = ticket.agentKind && ticket.agentKind !== 'other' ? `handoff:${ticket.id}:${ticket.agentKind}` : null;
-          const computer = computerNameOf(params?.computer);
-          const issued = ticket.agentId
-            ? await ws.claimAgentLink(ticket.agentId, ticket.agentKind, computer)
-            : await ws.issueOAuthAgentToken(ticket.name, clientTag, {
-              byOwner: true,
-              computer,
-              profile: ticket.profile || 'all',
-              // One-prompt handoff writes a static Bearer key with no refresh_token.
-              accessTtlMs: null,
-              access: {
-                canManage: ticket.canManage,
-                memoryAccess: ticket.memoryAccess,
-                ...(ticket.accountChoice ? { accountChoice: ticket.accountChoice } : {}),
-                ...(ticket.accessSet ? { accessSet: ticket.accessSet } : {}),
-                ...(ticket.approvalMode ? { approvalMode: ticket.approvalMode } : {}),
-                ...(ticket.allowedConnections ? { allowedConnections: ticket.allowedConnections } : {}),
-              },
-              template: ticket.template || null,
-            });
-          if (!issued) return sendJson(res, 404, { error: 'This link has ended. Ask for a new one.' }, { Pragma: 'no-cache' });
-          const { agent, token } = issued;
-          agentHandoffs.recordClaimedAgent(ticket.id, agent.id);
-          if (ticket.workspaceId) tokenRouter.remember(token, ticket.workspaceId);
-          ws.activity?.record?.({
-            // A link only hands over the key: the agent itself has not called Loop yet.
-            agentId: null,
-            agentName: agent.name,
-            method: 'agent/handoff_claim',
-            target: `${agent.name} (${agent.profile || 'all'})`,
-            ok: true,
-          });
-          ws.broadcast?.('agents', { at: Date.now() });
-          posthog.capture('agent_handoff_claimed', {
-            workspaceId: ticket.workspaceId || 'local',
-            props: {
-              agent_kind: String(agent.kind || 'other'),
-              existing_agent_link: Boolean(ticket.agentId),
-              is_project_scoped: Boolean((ticket.agentId ? agent.profile : ticket.profile) && (ticket.agentId ? agent.profile : ticket.profile) !== 'all'),
-            },
-          });
-          const baseMcpUrl = `${origin}/mcp`;
-          const claimedProfile = ticket.agentId ? agent.profile : ticket.profile;
-          const mcpUrl = claimedProfile && claimedProfile !== 'all'
-            ? `${baseMcpUrl}?project=${encodeURIComponent(claimedProfile)}`
-            : baseMcpUrl;
-          if (smsAgentClient.enabled) {
-            void smsAgentClient.nudge({
-              workspaceId: ticket.workspaceId || 'local',
-              message: `${agent.name} claimed its Loop setup key. Its first request will appear under Agents.`,
-              idempotencyKey: `agent-claimed:${ticket.id}`,
-            }).catch(() => {});
-          }
-          return sendJson(res, 200, {
-            ok: true,
-            token_type: 'Bearer',
-            access_token: token,
-            mcp_url: mcpUrl,
-            agent: {
-              id: agent.id,
-              name: agent.name,
-              kind: agent.kind,
-              profile: agent.profile || 'all',
-              canManage: agent.canManage === true,
-              memoryAccess: agent.memoryAccess || 'read_write',
-            },
-          }, { Pragma: 'no-cache' });
-        } catch (err) {
-          if (err?.code === 'BODY_TOO_LARGE') {
-            return sendJson(res, 413, { error: err.publicMessage }, { Pragma: 'no-cache', Connection: 'close' });
-          }
-          if (isRawInternalError(err)) throw err;
-          return sendJson(res, err?.status || 400, {
-            error: err?.publicMessage || err?.message || 'Could not claim connect code.',
-            ...(err?.code ? { code: err.code } : {}),
-          }, { Pragma: 'no-cache' });
-        }
-      }
+      // The links that connect an agent: no sign-in, so they have a limit for each address (lib/routes/agent-handoff.mjs).
+      if (await handleAgentHandoffRoutes(req, res, {
+        pathname, origin, clientIp, agentHandoffs, workspaces, tokenRouter, posthog, smsAgentClient,
+        mayCall: () => consumeInviteLookupRateLimit(`handoff:${clientIp}`),
+      })) return;
 
       const device = legacy ? true : isLocalDeviceRequest(req, port, { hosted });
       // MCP Streamable HTTP (/mcp*), Legacy SSE (/sse, /messages), and REST bridge (/api/v1/*)
@@ -3569,6 +3425,9 @@ export async function startServer(options = {}) {
       }
       if (await handlePublicShare(req, res, {
         pathname, shareLinks, mayLook: () => consumeInviteLookupRateLimit(`share:${clientIp}`),
+      })) return;
+      if (await handlePublicCatalog(req, res, {
+        pathname, url, catalog: sharedPublicCatalog(), mayLook: () => consumeInviteLookupRateLimit(`catalog:${clientIp}`),
       })) return;
       if (pathname === '/api/invites/lookup') {
         if (!inviteStore) return sendJson(res, 404, { error: 'Not found.' });
@@ -3801,6 +3660,7 @@ export async function startServer(options = {}) {
   const STREAMING_PATH_RE = /^(?:\/events|(?:\/w\/[a-f0-9]{64})?\/(?:sse|mcp)|\/api\/connect\/relay\/poll(?:\/v2)?)$/;
   const isLongLivedStreamRequest = (method, rawPath) =>
     method === 'GET' && STREAMING_PATH_RE.test(rawPath);
+  const REQUEST_TIMEOUT_MS = 120_000;
   const whenAgentsIdle = async (maxMs = 60_000) => {
     const until = Date.now() + maxMs;
     while (openAgentCalls > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
@@ -3909,9 +3769,10 @@ export async function startServer(options = {}) {
       }
     });
   });
-  // Align Node HTTP timeouts with reverse proxies (Caddy) so SSE streams never hit the 5-minute
-  // default requestTimeout and keep-alive connections outlast proxy idle pools.
-  server.requestTimeout = 0;
+  // How long a client may take to send one whole request (headers and body), so that a slow sender cannot hold a
+  // socket for ever. It does not limit an answer: an open stream (SSE, MCP, relay poll) goes on. Keep-alive
+  // connections outlast the idle pools of proxies (Caddy).
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 70_000;
   await new Promise((resolve, reject) => {
@@ -3927,22 +3788,34 @@ export async function startServer(options = {}) {
       allowZero: opts.metricsPort === 0,
     });
     metricsServer = http.createServer((req, res) => {
-      const reqPath = (req.url || '/').split('?')[0];
-      if (reqPath !== '/metrics') {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-        return res.end('Not found\n');
-      }
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
-        return res.end('Method not allowed\n');
-      }
-      const text = metrics.toPrometheus();
-      res.writeHead(200, {
-        'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
-        'Cache-Control': 'no-store',
+      // The same checks as /metrics on the main port: the Host and the origin (guardRequest), then who asks.
+      const answerMetrics = async () => {
+        for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
+        res.setHeader('Cache-Control', 'no-store');
+        const text = (status, body, headers = {}) => {
+          res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', ...headers });
+          res.end(req.method === 'HEAD' ? '' : body);
+        };
+        const reqPath = (req.url || '/').split('?')[0];
+        const blocked = guardRequest(req, reqPath, boundMetricsPort);
+        if (blocked) return text(blocked.status, `${blocked.error}\n`);
+        if (reqPath !== '/metrics') return text(404, 'Not found\n');
+        if (req.method !== 'GET' && req.method !== 'HEAD') return text(405, 'Method not allowed\n', { Allow: 'GET, HEAD' });
+        if (!(await authorizeMetrics(req, boundMetricsPort))) {
+          return text(401, 'Metrics endpoint requires owner or metrics token.\n', { 'WWW-Authenticate': 'Bearer' });
+        }
+        return text(200, metrics.toPrometheus(), { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+      };
+      answerMetrics().catch((err) => {
+        console.error('[loop-server] Metrics request error:', err);
+        if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end();
       });
-      return res.end(req.method === 'HEAD' ? '' : text);
     });
+    metricsServer.requestTimeout = REQUEST_TIMEOUT_MS;
+    if (hosted && !metricsToken) {
+      console.warn('[loop-server] LOOP_METRICS_PORT is set without LOOP_METRICS_TOKEN: a hosted Loop answers 401 to each metrics request until the token is set.');
+    }
     try {
       await new Promise((resolve, reject) => {
         metricsServer.once('error', reject);

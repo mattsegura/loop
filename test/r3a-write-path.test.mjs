@@ -160,7 +160,7 @@ test('P1-3: action "memory" with the id of another agent changes nothing', async
   const res = await agent.call('loop__write', { type: 'agent', action: 'memory', id: other.id, data: { memory: 'off' } });
   assert.equal(res.isError, true);
   assert.match(res.text, /changes only this agent's own Memory/);
-  assert.match(res.json.ownerUrl, /#agents\?agent=/);
+  assert.match(res.json.ownerUrl, /#agents\/[\w-]+\/more/);
   const listing = await agent.call('loop__search', { type: 'memory' });
   assert.doesNotMatch(listing.text, /Memory is off/);
   // Its own id works.

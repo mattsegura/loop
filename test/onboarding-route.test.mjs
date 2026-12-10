@@ -2,6 +2,7 @@
 // and no setup or For you list for a workspace that was in use before.
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -220,7 +221,7 @@ describe('GET/PATCH /api/onboarding over HTTP', () => {
     }
   });
 
-  it('refuses a checkout returnTo that is not on the allowlist (HTTP)', async () => {
+  it('refuses a checkout returnTo that is not on the allowlist (HTTP)', { skip: !HAS_CLOUD_EXTENSION && 'requires cloud/ hosted billing' }, async () => {
     const dataDir = makeTmpDir();
     const calls = [];
     const billingFetch = async (url, init) => {

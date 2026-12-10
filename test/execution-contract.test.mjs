@@ -2,6 +2,7 @@
 // batch chaining ($from/pick/parallel), /mcp/whoami, /metrics, and stateful tool-vs-skill evaluation.
 
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import http, { createServer } from 'node:http';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -1004,6 +1005,8 @@ test('/metrics exposes JSON & Prometheus telemetry with token gating, and statef
   assert.equal(deals.deal_b.stage, 'negotiation');
   assert.deepEqual(deals.deal_b.notes, []);
 
-  assert.equal(await stat(path.resolve('Dockerfile')).then(() => true, () => false), true);
-  assert.equal(await stat(path.resolve('.dockerignore')).then(() => true, () => false), true);
+  if (HAS_CLOUD_EXTENSION) {
+    assert.equal(await stat(path.resolve('Dockerfile')).then(() => true, () => false), true);
+    assert.equal(await stat(path.resolve('.dockerignore')).then(() => true, () => false), true);
+  }
 });

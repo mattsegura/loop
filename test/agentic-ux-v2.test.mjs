@@ -266,7 +266,7 @@ test('Server-side hub OAuth URL interception wraps raw Composio links before the
   assert.ok(!rawText.includes(rawComposioLink), 'raw upstream OAuth URL must never reach the model');
   const parsed = JSON.parse(rawText);
   assert.equal(parsed.status, 'app_sign_in_required');
-  assert.match(String(parsed.signInUrl || ''), /#connections\?conn=/);
+  assert.match(String(parsed.signInUrl || ''), /#home\?app=/);
   assert.match(String(parsed.continuationId || ''), /^cont_[0-9a-f]{20}$/);
   assert.equal(signIns.list(conn).length, 1);
 });
@@ -508,7 +508,7 @@ test('loop__handoff verbs, loop__inspect new types, and scoped event isolation w
     method: 'tools/call',
     params: { name: 'loop__handoff', arguments: { action: 'owner_link', topic: 'people' } },
   }, { agent: manager, policyStore, approvalQueue }));
-  assert.match(linkRes.url, /#settings\?tab=people/);
+  assert.match(linkRes.url, /#settings\/people/);
 
   // loop__inspect({ type: "schema" }) and type: "catalog" and type: "agent".
   const schemaRes = parseReply(await handleMcpRequest(store, vault, null, {

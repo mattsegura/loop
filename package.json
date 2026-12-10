@@ -34,6 +34,7 @@
     "test:unit": "node scripts/run-tests.mjs --mode=unit",
     "test:changed": "node scripts/run-tests.mjs --mode=changed",
     "test:rerun": "node scripts/run-tests.mjs --mode=rerun",
+    "publish:open-core": "node scripts/publish-open-core.mjs",
     "test:audit": "node --test --test-reporter=spec test/audit/*.test.mjs"
   },
   "dependencies": {
@@ -42,7 +43,6 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@simplewebauthn/browser": "^14.2.0",
     "better-auth": "^1.7.30",
-    "ioredis": "^6.1.1",
     "jose": "^6.2.18",
     "yaml": "^2.9.1"
   },

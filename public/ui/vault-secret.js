@@ -8,7 +8,7 @@ import { cardFields, cardFrom, codeField, NO_MANAGER, peek, readCard, secretFiel
 import { isOpen, lockVault, useVault, vaultPin } from './vault-lock.js';
 import { PAYMENT, money } from './vault-payment.js';
 import { pick, saveWho, whoRows } from './vault-who.js';
-import { appOfSecret, capital, inWords, isOfApp, isSite, keptFor, kindOf, modeOf, sinksFrom, siteOf, sitesOf, stepsUp, titleOf, usersOf, whoText } from './vault-words.js';
+import { appOfSecret, capital, inWords, isOfApp, isSite, keptFor, kindOf, modeOf, sinksFrom, siteOf, sitesOf, stepsUp, titleOf, UNKNOWN_MODE, usersOf, whoText } from './vault-words.js';
 
 const SHOW_MS = 30000;
 const DOTS = '••••••••••••••••';
@@ -50,9 +50,35 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
 
   /* ----- the value ----- */
 
-  /** The value from the server, with the PIN of the open Vault. '' = the Vault locked again. */
+  /**
+   * A secret on Guard: each look at it wants the PIN, typed now. The PIN of the open Vault is not enough. When the
+   * page does not have the rules of the kinds, the secret can be on Guard, so the page asks for the PIN too.
+   */
+  const guarded = () => {
+    const s = secret();
+    const mode = s ? modeOf(s, facts().policies) : '';
+    return mode === 'guard' || (mode === UNKNOWN_MODE && ui.auth.vaultPinSet === true);
+  };
+  /**
+   * Asks for the PIN, and then the server for what it opens. → the answer, or null when the person closed the PIN.
+   * `use` gets a promise of the answer inside the last key press: Safari copies only there.
+   */
+  async function withLivePin(what, read, text, use = null) {
+    const done = await withPin(el, ui, (pin) => {
+      const answer = ui.send('POST', `${url}/${what}`, { password: pin }).then((got) => ({ ...read(got), pin }));
+      use?.(answer).catch(() => { /* the PIN was wrong, and the boxes say it */ });
+      return answer;
+    }, { ask: true, text });
+    if (!done) return null;
+    useVault();
+    return done.value;
+  }
+  const liveValue = (use) => withLivePin('reveal', (got) => ({ value: String(got.value ?? '') }), `Type your PIN to ${use ? 'copy' : 'see'} it`, use);
+
+  /** The value from the server. '' = the Vault locked again, or the person closed the PIN. */
   async function reveal() {
     if (kept) return kept;
+    if (guarded()) return (await liveValue())?.value || '';
     if (!isOpen()) { lockVault(); return ''; }
     const pin = vaultPin();
     try {
@@ -75,18 +101,28 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
 
   /** The one-time code of a login. It is a new one each 30 seconds; the old one stays on screen until Loop has it. */
   let asking = false;
-  async function getCode() {
-    if (asking || !secret()?.hasCode || !isOpen() || document.hidden) return;
-    const pin = vaultPin();
-    asking = true;
-    try {
-      const got = await ui.send('POST', `${url}/code`, withPass({}, pin));
-      p.code = { text: String(got.code || ''), until: Date.now() + (Number(got.secondsLeft) || 30) * 1000 };
-    } catch { p.code = null; }
-    asking = false;
+  let asked = false; // Loop was asked for a code: a panel that opened before the rules came asks when it has them
+  const codeFrom = (got) => ({ text: String(got.code || ''), until: Date.now() + (Number(got.secondsLeft) || 30) * 1000 });
+  function showCode(code) {
+    p.code = code;
     if (dead) return;
     run();
     draw();
+  }
+  async function getCode() {
+    if (asking || !secret()?.hasCode || guarded() || !isOpen() || document.hidden) return;
+    const pin = vaultPin();
+    asking = true;
+    asked = true;
+    let code = null;
+    try { code = codeFrom(await ui.send('POST', `${url}/code`, withPass({}, pin))); } catch { /* no code on screen */ }
+    asking = false;
+    showCode(code);
+  }
+  /** On Guard: one code for one PIN. */
+  async function liveCode() {
+    const got = await withLivePin('code', codeFrom, 'Type your PIN to see the code');
+    if (got) showCode({ text: got.text, until: got.until });
   }
 
   const run = () => { clearInterval(timer); timer = setInterval(tick, 500); };
@@ -94,7 +130,7 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
     const now = Date.now();
     if (kept && !p.value && now >= p.until) kept = '';
     if (p.value && now >= p.until) { hide(); draw(); }
-    if (p.code && now >= p.code.until) getCode();
+    if (p.code && now >= p.code.until) { if (guarded()) showCode(null); else getCode(); }
     const left = el.querySelector('[data-left]');
     if (left) left.textContent = p.value ? left.dataset.left === 'long' ? `Hides in ${plural(seconds(p.until - now), 'second')}` : `${seconds(p.until - now)} s` : '';
     const code = el.querySelector('[data-code]');
@@ -112,7 +148,7 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
     if (kind === 'login') {
       return h`<div class="KV nb"><s>${/@/.test(s.username || '') ? 'Email' : 'User name'}</s><b>${s.username || 'None'}</b></div>
         <div class="KV"><s>Password</s>${p.value ? h`<b class="mo">${p.value}</b>${shown()}` : h`<b>••••••••</b>${showAndCopy()}`}</div>
-        ${p.code ? h`<div class="KV"><s>One-time code</s><button type="button" class="vt-code" data-act="copy-code" title="Copy it">${p.code.text.replace(/^(\d{3})(\d{3})$/, '$1 $2')}</button><span class="E q" data-code></span></div>` : ''}`;
+        ${p.code ? h`<div class="KV"><s>One-time code</s><button type="button" class="vt-code" data-act="copy-code" title="Copy it">${p.code.text.replace(/^(\d{3})(\d{3})$/, '$1 $2')}</button><span class="E q" data-code></span></div>` : s.hasCode && guarded() ? h`<div class="KV"><s>One-time code</s><b>••• •••</b>${lk('Show', 'show-code')}</div>` : ''}`;
     }
     if (kind === 'card') {
       const card = p.value ? readCard(p.value) : null;
@@ -235,7 +271,7 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
   const fail = (err) => ui.toast(err?.message || 'Loop could not save this.', { kind: 'err' });
   const withPass = (body, pin) => (pin ? { ...body, password: pin } : body);
   /** The PIN of the open Vault, for what the person changes here. A secret on Guard wants it typed. */
-  const known = () => (modeOf(secret(), facts().policies) === 'guard' ? '' : vaultPin());
+  const known = () => (guarded() ? '' : vaultPin());
 
   async function setMode(to) {
     const s = secret();
@@ -275,6 +311,7 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
     const got = valuesIn(form);
     const name = form.dataset.form;
     let call = null;
+    let typedNow = ''; // the PIN of Guard that the person types for the first part of it
     if (name === 'rename') {
       if (!got.name.trim()) { p.error = 'It needs a name.'; draw(); return; }
       call = (pin) => ui.send('PATCH', url, withPass({ description: got.name.trim() }, pin));
@@ -296,7 +333,11 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
       if (kind === 'card') {
         try { body = cardFrom(got); } catch (err) { p.error = err.message; draw(); return; }
       } else if (kind === 'login' && username && username !== s.username && !got.value) {
-        try { body.value = await reveal(); } catch (err) { fail(err); return; } // the same password, for a new user name
+        try { // the same password, for a new user name
+          if (guarded()) ({ value: body.value = '', pin: typedNow = '' } = await liveValue() || {});
+          else body.value = await reveal();
+        } catch (err) { fail(err); return; }
+        if (!body.value) return; // the person closed the PIN, or the Vault locked
       }
       if (otp) body.otp = otp;
       if (username) body.username = username;
@@ -305,7 +346,7 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
       call = (pin) => (full ? ui.send('POST', '/api/vault', withPass({ key, type: s.type, overwrite: true, ...body }, pin)) : ui.send('PATCH', url, withPass({ otp }, pin)));
     }
     try {
-      const done = await busy(form.querySelector('[type=submit]'), () => withPin(el, ui, call, { known: known() }));
+      const done = await busy(form.querySelector('[type=submit]'), () => withPin(el, ui, call, { known: typedNow || known() }));
       if (!done) return;
       p.form = '';
       p.error = '';
@@ -380,11 +421,17 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
   acts(el, {
     show: async (hit) => { try { const v = await busy(hit, reveal); if (v) show(v); } catch (err) { fail(err); } },
     copy: async (hit) => {
+      if (!p.value && !kept && guarded()) {
+        const take = (answer) => copyWhenHere(ui, answer.then(({ value: v }) => (v ? main(v) : '')));
+        try { await busy(hit, () => liveValue(take)); } catch (err) { fail(err); }
+        return;
+      }
       const got = p.value ? Promise.resolve(p.value) : reveal();
       try { await busy(hit, () => copyWhenHere(ui, got.then((v) => (v ? main(v) : '')))); } catch (err) { fail(err); }
     },
     'copy-name': () => ui.copy(key),
     'copy-code': () => ui.copy(p.code?.text || ''),
+    'show-code': async (hit) => { try { await busy(hit, liveCode); } catch (err) { fail(err); } },
     'code-off': async (hit) => {
       try {
         if (!(await busy(hit, () => withPin(el, ui, (pin) => ui.send('PATCH', url, withPass({ otp: '' }, pin)), { known: known() })))) return;
@@ -463,7 +510,7 @@ export function secretPanel(ui, key, { facts, changed, gone, value = '' }) {
 
   return {
     el,
-    draw,
+    draw() { draw(); if (!asked) getCode(); },
     /** The person is in the middle of something here. */
     busy: () => Boolean(p.value || p.form),
     destroy() {

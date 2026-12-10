@@ -78,7 +78,7 @@ test('P1-5: a sign-in and the owner\'s approval of an app another agent added co
     assert.deepEqual(rechecks, ['ctx'], 'the mark was checked first');
     assert.match(answer.signInUrl, /#connections\?signin=ctx$/);
     assert.match(answer.appApproval.reason, /Codex Helper added Context Docs and you have not approved it yet/);
-    assert.match(answer.appApproval.approveAppUrl, /#connections\?conn=ctx$/);
+    assert.match(answer.appApproval.approveAppUrl, /#home\?app=ctx$/);
     assert.match(answer.nextStep, /signInUrl/);
     assert.match(answer.nextStep, /approve Context Docs.*approveAppUrl/);
     assert.equal(calls.length, 0);

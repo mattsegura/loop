@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { DASHBOARD_PAGES, dashboardUrl } from '../lib/dashboard-urls.mjs';
 import { isToolEnabled as storeIsToolEnabled } from '../lib/store.mjs';
 import { isToolEnabled as leafIsToolEnabled } from '../lib/tool-enabled.mjs';
+import { ATLAS_PATH, renderArchitectureAtlas } from '../scripts/generate-architecture-atlas.mjs';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LIB_DIR = path.join(ROOT_DIR, 'lib');
@@ -327,4 +329,183 @@ test('lib/runtime/ modules never import server.mjs or lib/routes/', () => {
     [],
     `lib/runtime/ modules must not import server.mjs or lib/routes/: ${violations.join(', ')}`,
   );
+});
+
+test('pure leaf registries (lib/dashboard-urls.mjs, lib/error-codes.mjs) have zero local imports', () => {
+  const graph = buildStaticImportGraph(ROOT_DIR, LIB_DIR);
+  for (const leaf of ['lib/dashboard-urls.mjs', 'lib/error-codes.mjs']) {
+    assert.ok(graph.has(leaf), `${leaf} must exist`);
+    assert.deepEqual(graph.get(leaf), [], `${leaf} must stay a zero-local-import pure registry`);
+  }
+});
+
+test('open-core boundary: server.mjs and lib/ (except lib/cloud.mjs) never import cloud/', () => {
+  const files = [path.join(ROOT_DIR, 'server.mjs'), ...walkMjsFiles(LIB_DIR)];
+  const violations = [];
+  for (const file of files) {
+    const rel = toPosix(path.relative(ROOT_DIR, file));
+    if (rel === 'lib/cloud.mjs') continue;
+    const source = readFileSync(file, 'utf8');
+    for (const spec of [...extractStaticSpecifiers(source), ...extractDynamicLiteralSpecifiers(source)]) {
+      if (!isLocalSpecifier(spec)) continue;
+      const target = resolveLocalSpecifier(file, spec, ROOT_DIR);
+      if (target === 'cloud' || target.startsWith('cloud/')) {
+        violations.push(`${rel} -> ${target}`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `Open-core boundary violated by direct cloud/ imports: ${violations.join(', ')}`);
+});
+
+test('deleted dead layers (redis-coord, ioredis, private tunnel) do not exist in runtime code', () => {
+  assert.equal(existsSync(path.join(ROOT_DIR, 'cloud/redis-coord.mjs')), false, 'cloud/redis-coord.mjs must remain deleted');
+  const pkg = JSON.parse(readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  assert.equal(pkg.dependencies?.ioredis, undefined, 'ioredis must not be in package.json dependencies');
+  assert.equal(pkg.optionalDependencies?.ioredis, undefined, 'ioredis must not be in optionalDependencies');
+
+  const scanDirs = ['lib', 'cloud', 'public', 'scripts']
+    .map((d) => path.join(ROOT_DIR, d))
+    .filter((d) => existsSync(d));
+  const files = [path.join(ROOT_DIR, 'server.mjs')];
+  const walkAnyJs = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walkAnyJs(full);
+      else if (entry.isFile() && (entry.name.endsWith('.mjs') || entry.name.endsWith('.js'))) files.push(full);
+    }
+  };
+  for (const d of scanDirs) walkAnyJs(d);
+
+  const forbidden = [
+    { name: 'redis-coord.mjs', re: /\bredis-coord\.mjs\b/ },
+    { name: 'redisCoord', re: /\bredisCoord\b/ },
+    { name: 'ioredis', re: /['"]ioredis['"]/ },
+    { name: '/api/local/tunnel/invoke', re: /\/api\/local\/tunnel\/invoke\b/ },
+    { name: 'tunnelFetch', re: /\btunnelFetch\b/ },
+    { name: 'cloudflare_tunnel', re: /\bcloudflare_tunnel\b/ },
+  ];
+  const hits = [];
+  for (const file of files) {
+    const rel = toPosix(path.relative(ROOT_DIR, file));
+    const source = stripCommentsAndTemplates(readFileSync(file, 'utf8'));
+    for (const { name, re } of forbidden) {
+      if (re.test(source)) hits.push(`${rel}: ${name}`);
+    }
+  }
+  assert.deepEqual(hits, [], `Removed dead-layer symbols found in runtime code: ${hits.join(', ')}`);
+});
+
+test('Guard and Vault-PIN security chokepoints are used by all mutating route handlers', () => {
+  const routesDir = path.join(ROOT_DIR, 'lib/routes');
+  const routeFiles = walkMjsFiles(routesDir);
+
+  for (const file of routeFiles) {
+    const rel = toPosix(path.relative(ROOT_DIR, file));
+    if (rel === 'lib/routes/rebind-guard.mjs') continue;
+    const src = readFileSync(file, 'utf8');
+    const code = stripCommentsAndTemplates(src);
+    if (/\brebindSecrets\s*===\s*true\b|\brebindSecrets\s*:\s*true\b/.test(code)) {
+      const imports = extractStaticSpecifiers(src).map((s) => (isLocalSpecifier(s) ? resolveLocalSpecifier(file, s, ROOT_DIR) : s));
+      assert.ok(imports.includes('lib/routes/rebind-guard.mjs'), `${rel} handles rebindSecrets without importing lib/routes/rebind-guard.mjs`);
+    }
+  }
+
+  for (const rel of ['lib/routes/agents.mjs', 'lib/routes/oauth-consent.mjs', 'lib/routes/device-auth.mjs']) {
+    const file = path.join(ROOT_DIR, rel);
+    const src = readFileSync(file, 'utf8');
+    const imports = extractStaticSpecifiers(src).map((s) => (isLocalSpecifier(s) ? resolveLocalSpecifier(file, s, ROOT_DIR) : s));
+    assert.ok(imports.includes('lib/routes/approval-mode-guard.mjs'), `${rel} must import lib/routes/approval-mode-guard.mjs`);
+    assert.match(stripCommentsAndTemplates(src), /\bapprovalModeRefusal\s*\(/, `${rel} must call approvalModeRefusal()`);
+  }
+
+  for (const rel of [
+    'lib/routes/vault-and-settings.mjs',
+    'lib/routes/card-maker.mjs',
+    'lib/routes/one-password.mjs',
+    'lib/routes/removed.mjs',
+  ]) {
+    const file = path.join(ROOT_DIR, rel);
+    const src = readFileSync(file, 'utf8');
+    const imports = extractStaticSpecifiers(src).map((s) => (isLocalSpecifier(s) ? resolveLocalSpecifier(file, s, ROOT_DIR) : s));
+    assert.ok(imports.includes('lib/routes/vault-protection.mjs'), `${rel} must import lib/routes/vault-protection.mjs`);
+    assert.match(stripCommentsAndTemplates(src), /\bisProtectedVaultItem\s*\(/, `${rel} must call isProtectedVaultItem()`);
+  }
+});
+
+test('OAuth agent post-wait access drift check keys on agent id, never tokenHash', () => {
+  const gatewaySrc = stripCommentsAndTemplates(readFileSync(path.join(ROOT_DIR, 'lib/mcp/execution-gateway.mjs'), 'utf8'));
+  assert.doesNotMatch(
+    gatewaySrc,
+    /access\.agent\?\.tokenHash/,
+    'execution-gateway.mjs must not gate post-approval/post-wait drift checks on access.agent?.tokenHash (OAuth agents have no static tokenHash)',
+  );
+  assert.match(
+    gatewaySrc,
+    /access\?\.agent\?\.id|access\.agent\?\.id|agent\?\.id/,
+    'execution-gateway.mjs must check live agent id for access drift',
+  );
+});
+
+test('dashboard deep-link registry resolves to valid UI sections/rows and lib/mcp/ emits no legacy hashes', () => {
+  const appJs = readFileSync(path.join(ROOT_DIR, 'public/app.js'), 'utf8');
+  const pagesBlock = appJs.match(/const PAGES = \{([\s\S]*?)\n\};/);
+  assert.ok(pagesBlock, 'Could not locate PAGES router table in public/app.js');
+  const validSections = new Set(
+    [...pagesBlock[1].matchAll(/^\s{2}([a-z]+):/gm)].map((m) => m[1]),
+  );
+  validSections.add('connections');
+
+  const settingsJs = readFileSync(path.join(ROOT_DIR, 'public/ui/settings.js'), 'utf8');
+  const rowsBlock = settingsJs.match(/const rows = \{([\s\S]*?)\n\s*\};/);
+  assert.ok(rowsBlock, 'Could not locate rows table in public/ui/settings.js');
+  const validSettingsRows = new Set(
+    [...rowsBlock[1].matchAll(/\b([a-zA-Z0-9]+):\s*[a-zA-Z0-9]+Row\(/g)].map((m) => m[1].toLowerCase()),
+  );
+  validSettingsRows.add('people');
+
+  for (const [name, entry] of Object.entries(DASHBOARD_PAGES)) {
+    const built = typeof entry === 'function' ? dashboardUrl('https://loop.example', name, 'sample-id', 'agent-id') : dashboardUrl('https://loop.example', name);
+    const hashIdx = built.indexOf('#');
+    assert.ok(hashIdx >= 0, `DASHBOARD_PAGES.${name} must include a # hash: ${built}`);
+    const rawHash = built.slice(hashIdx + 1);
+    const section = rawHash.split(/[/?=]/)[0].toLowerCase();
+    assert.ok(validSections.has(section), `DASHBOARD_PAGES.${name} points to unknown UI section "#${section}" (${built})`);
+    if (section === 'settings') {
+      const sub = (rawHash.split('?')[0].split('/')[1] || '').toLowerCase();
+      assert.ok(validSettingsRows.has(sub), `DASHBOARD_PAGES.${name} points to unknown settings row "#settings/${sub}" (${built})`);
+    }
+  }
+
+  const mcpFiles = walkMjsFiles(path.join(ROOT_DIR, 'lib/mcp'));
+  const legacyHits = [];
+  for (const file of mcpFiles) {
+    const rel = toPosix(path.relative(ROOT_DIR, file));
+    const src = readFileSync(file, 'utf8');
+    if (/#catalog\b|#settings\/security\b|#connections\?conn=/.test(src)) {
+      legacyHits.push(rel);
+    }
+  }
+  assert.deepEqual(legacyHits, [], `Hardcoded legacy dashboard hash found in lib/mcp/: ${legacyHits.join(', ')}`);
+});
+
+test('MCP handler guidance uses canonical profile/profiles terminology, never deprecated project/projects hints', () => {
+  const handlerFiles = walkMjsFiles(path.join(ROOT_DIR, 'lib/mcp/handlers'));
+  const violations = [];
+  const deprecatedHintRe = /loop__(?:search|inspect|write|save)\s*\([^)]*type\s*:\s*['"`]projects?['"`]/g;
+  for (const file of handlerFiles) {
+    const rel = toPosix(path.relative(ROOT_DIR, file));
+    const src = readFileSync(file, 'utf8');
+    const noLineComments = src.replace(/^\s*\/\/.*$/gm, '');
+    if (deprecatedHintRe.test(noLineComments)) {
+      violations.push(rel);
+    }
+  }
+  assert.deepEqual(violations, [], `Deprecated project/projects MCP tool call hint found in: ${violations.join(', ')}`);
+});
+
+test('docs/ARCHITECTURE.md matches scripts/generate-architecture-atlas.mjs output', () => {
+  assert.ok(existsSync(ATLAS_PATH), 'docs/ARCHITECTURE.md must exist (run node scripts/generate-architecture-atlas.mjs)');
+  const actual = readFileSync(ATLAS_PATH, 'utf8');
+  const expected = renderArchitectureAtlas();
+  assert.equal(actual, expected, 'docs/ARCHITECTURE.md is out of date; run: node scripts/generate-architecture-atlas.mjs');
 });

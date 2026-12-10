@@ -16,6 +16,7 @@
 import { accountState, agentsOf, appName, appsOf, canUse, isGeneral, profileName } from './facts.js';
 import { idOf } from './find.js';
 import { names, plural } from './kit.js';
+import { withPin } from './pin.js';
 import { signIn } from './signin.js';
 
 export const OVERVIEW = '/api/overview';
@@ -359,7 +360,7 @@ export function addLink(ui, { name, logo = '', url, headers = null, profile = ''
     await after?.(mcp.id);
     return mcp;
   };
-  const asKey = (found) => async ({ token, headersPatch, rebindSecrets }) => save(found, { ...(token ? { token } : {}), ...(headersPatch ? { headers: { ...headers, ...headersPatch } } : {}), ...(rebindSecrets ? { rebindSecrets } : {}) });
+  const asKey = (found) => async ({ token, headersPatch, ...more }) => save(found, { ...(token ? { token } : {}), ...(headersPatch ? { headers: { ...headers, ...headersPatch } } : {}), ...more });
   const known = probe && typeof probe.then !== 'function' ? probe : null;
   const go = async () => {
     const found = known || await probe;
@@ -456,17 +457,21 @@ export async function removeIt(ui, work) {
   ui.go('#add');
 }
 
-/** body: { token } or { headersPatch: { name: value } }. Gives 'ok' or 'refused'; throws what the server says. */
-export async function saveKey(ui, work, body) {
-  let mcp = null;
-  if (work.save) {
-    mcp = await work.save(body);
+/**
+ * body: { token } or { headersPatch: { name: value } }. rebind: the person said yes to a new site for the key, and Loop
+ * can want the PIN for that (its boxes open in `host`). Gives 'ok', 'refused', or 'closed' (no PIN); throws what the server says.
+ */
+export async function saveKey(ui, work, { token, headersPatch }, { rebind = false, host = null } = {}) {
+  const { save } = work;
+  const write = (more) => (save ? save({ ...(token ? { token } : { headersPatch }), ...more })
+    : ui.send('PATCH', pathOf(work.id), { ...(token ? keyBody(accountOf(ui, work.id), token) : { headersPatch }), ...more }));
+  const done = rebind ? await withPin(host, ui, (pin) => write({ rebindSecrets: true, ...(pin ? { password: pin } : {}) })) : { value: await write({}) };
+  if (!done) return 'closed';
+  let mcp = done.value;
+  if (save) {
     work.save = null;
     gotId(ui, work, mcp.id);
-  } else {
-    await ui.send('PATCH', pathOf(work.id), body.token ? keyBody(accountOf(ui, work.id), body.token) : body);
-    mcp = (await ui.send('POST', pathOf(work.id, '/sync'))).mcp;
-  }
+  } else mcp = (await ui.send('POST', pathOf(work.id, '/sync'))).mcp;
   const { state } = accountState(mcp || {});
   if (state === 'key' || state === 'signin') return 'refused';
   work.quiet = true;

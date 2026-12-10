@@ -41,27 +41,27 @@ const bodyOf = (result) => JSON.parse(textOf(result));
 /* ---------- links (lib/mcp/access-control.mjs) ---------- */
 
 test('P1-3/P1-6 links: repair=1 and forAgent only for a signed-in agent of the owner', () => {
-  assert.equal(buildRepairUrl(agentAccess(), 'gh work'), `${BASE}#connections?conn=gh%20work&repair=1`);
-  assert.equal(buildConnectionForAgentUrl(agentAccess(), 'gh'), `${BASE}#connections?conn=gh&forAgent=bot`);
+  assert.equal(buildRepairUrl(agentAccess(), 'gh work'), `${BASE}#home?app=gh%20work&repair=1`);
+  assert.equal(buildConnectionForAgentUrl(agentAccess(), 'gh'), `${BASE}#home?app=gh&forAgent=bot`);
   assert.equal(
     buildConnectionForAgentUrl(agentAccess({ agent: { id: 'a&b=c', profile: 'all' } }), 'gh'),
-    `${BASE}#connections?conn=gh&forAgent=a%26b%3Dc`,
+    `${BASE}#home?app=gh&forAgent=a%26b%3Dc`,
     'the agent id is encoded, so it cannot add parameters',
   );
   // A guest's agent and the owner's own chat get the plain page.
   assert.equal(buildConnectionForAgentUrl(agentAccess({ memberAgent: true }), 'gh'), buildConnectionUrl(agentAccess(), 'gh'));
-  assert.equal(buildConnectionForAgentUrl(agentAccess({ ownerSession: true }), 'gh'), `${BASE}#connections?conn=gh`);
-  assert.equal(buildConnectionForAgentUrl({ dashboardUrl: BASE }, 'gh'), `${BASE}#connections?conn=gh`);
+  assert.equal(buildConnectionForAgentUrl(agentAccess({ ownerSession: true }), 'gh'), `${BASE}#home?app=gh`);
+  assert.equal(buildConnectionForAgentUrl({ dashboardUrl: BASE }, 'gh'), `${BASE}#home?app=gh`);
 });
 
-test('P1-5 links: agentAccessUrl and allowVaultItemHint take an optional Vault key and keep every old rule', () => {
+test('P1-5 links: agentAccessUrl and allowVaultItemHint open the question about one Vault key, or the page of the agent', () => {
   const access = agentAccess();
-  const plain = `${BASE}#agents?agent=bot&tab=access`;
+  const plain = `${BASE}#agents/bot/more`;
   assert.equal(agentAccessUrl(access), plain, 'no key: the same link as before');
   assert.equal(agentAccessUrl(access, {}), plain);
   assert.equal(agentAccessUrl(access, { secret: '' }), plain);
-  assert.equal(agentAccessUrl(access, { secret: 'OPENAI_KEY' }), `${plain}&secret=OPENAI_KEY`);
-  assert.equal(agentAccessUrl(access, { secret: 'a b&c' }), `${plain}&secret=a%20b%26c`);
+  assert.equal(agentAccessUrl(access, { secret: 'OPENAI_KEY' }), `${BASE}#vault?key=OPENAI_KEY&agent=bot`);
+  assert.equal(agentAccessUrl(access, { secret: 'a b&c' }), `${BASE}#vault?key=a%20b%26c&agent=bot`);
   assert.equal(agentAccessUrl(access, { secret: 'x'.repeat(201) }), plain, 'an overlong key is left out');
   // Still no link for a guest, a project-bound agent, or a restricted access set, with or without a key.
   assert.equal(agentAccessUrl({ ...access, memberAgent: true }, { secret: 'K' }), null);
@@ -70,7 +70,7 @@ test('P1-5 links: agentAccessUrl and allowVaultItemHint take an optional Vault k
   assert.equal(agentAccessUrl({ ...access, accessSetRecord: { kind: 'read_only' } }, { secret: 'K' }), null);
 
   assert.equal(allowVaultItemHint(access), `the user can allow it here: ${plain}`);
-  assert.equal(allowVaultItemHint(access, { secret: 'K' }), `the user can allow it here: ${plain}&secret=K`);
+  assert.equal(allowVaultItemHint(access, { secret: 'K' }), `the user can allow it here: ${BASE}#vault?key=K&agent=bot`);
   assert.equal(allowVaultItemHint({ ...access, memberAgent: true }, { secret: 'K' }), 'the user can allow it in the Vault of Loop.');
 });
 
@@ -92,13 +92,13 @@ const brokenConn = { ...signInConn, id: 'broken', name: 'Broken', signInBroken: 
 
 test('P1-3: a sign-in that cannot start links to the repair view, for every agent', () => {
   const viewer = signInFields(brokenConn, agentAccess());
-  assert.equal(viewer.connectionUrl, `${BASE}#connections?conn=broken&repair=1`);
+  assert.equal(viewer.connectionUrl, `${BASE}#home?app=broken&repair=1`);
   assert.equal(viewer.signInBroken, brokenConn.signInBroken);
   assert.match(viewer.nextStep, /API key instead or remove Broken/);
   assert.match(viewer.nextStep, /Never ask for a key in chat/);
   assert.doesNotMatch(viewer.nextStep, /loop__save/);
   const manager = signInFields(brokenConn, agentAccess({ canManage: true }));
-  assert.equal(manager.connectionUrl, `${BASE}#connections?conn=broken&repair=1`);
+  assert.equal(manager.connectionUrl, `${BASE}#home?app=broken&repair=1`);
 });
 
 test('P1-3: a non-manager may check readiness by itself, read only, and still never gets loop__save', () => {
@@ -112,7 +112,7 @@ test('P1-3: a non-manager may check readiness by itself, read only, and still ne
   assert.match(signInFields(signInConn, agentAccess(), { retryRun: true }).nextStep, /connected: true, retry the same loop__run call/);
 
   const rotate = signInFields(keyConn, agentAccess());
-  assert.equal(rotate.updateKeyUrl, `${BASE}#connections?conn=keyed`, 'the key link stays the one that loop__save gives');
+  assert.equal(rotate.updateKeyUrl, `${BASE}#home?app=keyed`, 'the key link stays the one that loop__save gives');
   assert.equal(rotate.checkReady, 'loop__search({ type: "connections", connection: "keyed" })');
   assert.match(rotate.nextStep, /Never ask for the key in chat/);
   assert.doesNotMatch(rotate.nextStep, /loop__save/);
@@ -129,7 +129,7 @@ test('P1-6: the "is off" message of a manager agent adds the one-click link, but
   const off = { id: 'old_gh', name: 'Old GitHub', enabled: false, profiles: ['all'] };
   const message = offMessage(off, agentAccess({ canManage: true }));
   assert.match(message, /loop__write\(\{ type: "connection", id: "old_gh", data: \{ enabled: true \} \}\)/);
-  assert.ok(message.endsWith(`${BASE}#connections?conn=old_gh&forAgent=bot`), message);
+  assert.ok(message.endsWith(`${BASE}#home?app=old_gh&forAgent=bot`), message);
   assert.doesNotMatch(offMessage(off, agentAccess({ canManage: true, memberAgent: true })), /https?:/);
   assert.equal(offMessage(off, agentAccess()), '', 'a non-manager is not told about connections that are off');
 });
@@ -315,6 +315,40 @@ test('P1-3/P1-6 UI: the #connections link reads repair and forAgent, and drops a
   }
 });
 
+test('a sign-in that did not work goes to its own app: the app in the address, or the one that Loop names', async () => {
+  const run = async ({ pending = null, data = null, waits = () => false, link = '' }) => {
+    const went = [];
+    const told = [];
+    const { connectionsReturn } = fromApp(['connectionsReturn'], {
+      location: { pathname: '/' },
+      history: { replaceState() {} },
+      captureOAuthFromHash() {},
+      takePendingOAuth: () => pending,
+      someoneWaits: async (id) => waits(id),
+      tellWaiting: (answer) => told.push(answer),
+      api: async () => { throw Object.assign(new Error('expired'), { data }); },
+      problemCode: () => 'expired',
+      problemText: (code) => code,
+      returnToInvite: () => false,
+      signInCameFrom: () => null,
+      shell: { frame() {} }, sheet: () => '', empty: () => '', btn: () => '', $: () => ({}), window: {}, setTimeout() {},
+      go: (hash) => went.push(hash),
+    });
+    await connectionsReturn(new URLSearchParams(link));
+    return { went, told };
+  };
+  assert.deepEqual((await run({ pending: { error: 'denied', conn: 'mail' } })).went, ['#add/mail']);
+  const code = { code: 'c', state: 's' };
+  assert.deepEqual((await run({ pending: code, data: { connId: 'mail' } })).went, ['#add/mail']);
+
+  const { went, told } = await run({ pending: code, data: { connId: 'mail' }, waits: () => true });
+  assert.deepEqual(went, []);
+  assert.deepEqual(told.map((answer) => [answer.ok, answer.id, answer.code]), [[false, 'mail', 'expired']]);
+  // A window waits, but for another app: it does not get this answer.
+  const other = await run({ pending: code, data: { connId: 'mail' }, waits: (id) => id !== 'mail' });
+  assert.deepEqual([other.told, other.went], [[], ['#add/mail']]);
+});
+
 test('P1-5 UI: a link to one Vault item asks the owner, and only the click on Allow saves it', () => withDom(async ({ root }) => {
   const { default: vault } = await import('../public/ui/vault.js');
   const { readRoute, movedTo } = fromApp(['HOME', 'AGENTS', 'PAGES', 'MOVED', 'safeDecode', 'readRoute', 'movedTo']);
@@ -480,12 +514,12 @@ test('P1-3/P1-5/P1-6 live: off rows, Vault hint, and a non-manager that reads re
   const listed = bodyOf(await manager.call('loop__search', { type: 'connections' }));
   const off = (listed.off || []).find((c) => c.id === id);
   assert.ok(off, JSON.stringify(listed).slice(0, 400));
-  assert.equal(off.turnOnUrl, `${loop.base}#connections?conn=${id}&forAgent=${manager.id}`);
+  assert.equal(off.turnOnUrl, `${loop.base}#home?app=${id}&forAgent=${manager.id}`);
   assert.match(listed.hint, /turnOnUrl/);
 
   // A Vault item the viewer asked for by its key and does not see: the Access link points at that key.
   const vault = bodyOf(await viewer.call('loop__search', { type: 'vault', query: 'OPENAI_KEY' }));
-  assert.ok(vault.note.includes(`${loop.base}#agents?agent=${viewer.id}&tab=access&secret=OPENAI_KEY`), vault.note);
+  assert.ok(vault.note.includes(`${loop.base}#vault?key=OPENAI_KEY&agent=${viewer.id}`), vault.note);
   const words = bodyOf(await viewer.call('loop__search', { type: 'vault', query: 'my openai key' }));
-  assert.ok(words.note.endsWith(`${loop.base}#agents?agent=${viewer.id}&tab=access`), words.note);
+  assert.ok(words.note.endsWith(`${loop.base}#agents/${viewer.id}/more`), words.note);
 });

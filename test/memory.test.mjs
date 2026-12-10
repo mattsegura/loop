@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import http from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -141,7 +142,7 @@ test('G5-17: MemoryStore.update() keeps keys unique and blocks secrets in keys',
   assert.deepEqual(all.map((m) => m.key).sort(), ['alpha', 'gamma']);
 });
 
-test('Shared Memory end-to-end over MCP + REST: pinned turn-1 injection, per-agent memoryAccess, secret guard, and workspace isolation', async (t) => {
+test('Shared Memory end-to-end over MCP + REST: pinned turn-1 injection, per-agent memoryAccess, secret guard, and workspace isolation', { skip: !HAS_CLOUD_EXTENSION && 'requires cloud/ multi-user workspaces' }, async (t) => {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'loop-mem-e2e-'));
   const srv = await startServer({ port: 0, dataDir, detectLocalAgents: false, clerkApp });
   t.after(async () => {
@@ -262,7 +263,7 @@ test('Shared Memory end-to-end over MCP + REST: pinned turn-1 injection, per-age
   assert.equal((await userBMem.json()).total, 0);
 });
 
-test('First-principles modes (local / external / off): anti-split-brain, live routing with policy respect, and off suppression', async (t) => {
+test('First-principles modes (local / external / off): anti-split-brain, live routing with policy respect, and off suppression', { skip: !HAS_CLOUD_EXTENSION && 'requires cloud/ multi-user workspaces' }, async (t) => {
   // Spin up a tiny mock external Memory MCP server (Streamable HTTP JSON-RPC)
   let upstreamCalls = 0;
   const mockMemServer = http.createServer((req, res) => {

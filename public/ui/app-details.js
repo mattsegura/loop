@@ -3,6 +3,7 @@ import { spendOf } from './app-hub.js';
 import { ago } from './app-main.js';
 import { accountName, placeOf } from './facts.js';
 import { PRIVATE, busy, confirmIn, field, h, kv, lk, logo, note, plural, toggle } from './kit.js';
+import { withPin } from './pin.js';
 
 /** The accounts that have an address that a person can change. */
 const webAccounts = (app) => app.accounts.filter((a) => a.url && !a.lent && !a.computerAccount && a.transport !== 'hub' && a.transport !== 'stdio');
@@ -86,7 +87,8 @@ async function saveAddress(s, account, value) {
     // The key of this app is for its old address only: the person says yes before Loop sends it to another one.
     const host = new URL(url).hostname;
     if (!await confirmIn(s.box, { text: `${s.app.name} has a key that you saved for ${account.url ? new URL(account.url).hostname : 'another address'}. Send it to ${host}?`, yes: 'Send it', no: 'Cancel', red: false })) throw new Error('The address is the same as before.');
-    await s.ui.send('PATCH', s.path(account), { ...body, rebindSecrets: true });
+    const done = await withPin(s.box, s.ui, (pin) => s.ui.send('PATCH', s.path(account), { ...body, rebindSecrets: true, ...(pin ? { password: pin } : {}) }));
+    if (!done) throw new Error('The address is the same as before.');
   }
 }
 

@@ -1,5 +1,6 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { HAS_CLOUD_EXTENSION } from '../lib/cloud.mjs';
 import http from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -291,16 +292,18 @@ describe('Approval deep links & terminal MCP elicitation option selection', () =
     assert.equal(ownerGet.json.approval.id, body.approvalId);
     assert.equal(ownerGet.json.approval.status, 'pending');
 
-    // SMS bridge GET /api/sms-bridge/approvals/:id
-    const bridgeGet = await rawHttp(`${baseUrl}/api/sms-bridge/approvals/${body.approvalId}`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'X-Loop-Text-Secret': smsBridgeSecret,
-      },
-    });
-    assert.equal(bridgeGet.status, 200);
-    assert.equal(bridgeGet.json.approval.id, body.approvalId);
-    assert.equal(bridgeGet.json.approval.target, `${connId}__send_note`);
+    if (HAS_CLOUD_EXTENSION) {
+      // SMS bridge GET /api/sms-bridge/approvals/:id
+      const bridgeGet = await rawHttp(`${baseUrl}/api/sms-bridge/approvals/${body.approvalId}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Loop-Text-Secret': smsBridgeSecret,
+        },
+      });
+      assert.equal(bridgeGet.status, 200);
+      assert.equal(bridgeGet.json.approval.id, body.approvalId);
+      assert.equal(bridgeGet.json.approval.target, `${connId}__send_note`);
+    }
   });
 
   it('prompts terminal client with 2025-11-25 form option selection and executes tool immediately on approve', async () => {

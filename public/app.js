@@ -145,10 +145,11 @@ function captureOAuthFromHash() {
   const state = params.get('oauth_state');
   const iss = params.get('oauth_iss') ?? params.get('iss');
   const error = params.get('oauth_error');
-  if (code && state) pendingOAuthMemory = { code, state, ...(iss ? { iss } : {}), at: Date.now() };
+  const conn = params.get('conn') || ''; // the app that it was for
+  if (code && state) pendingOAuthMemory = { code, state, ...(iss ? { iss } : {}), ...(conn ? { conn } : {}), at: Date.now() };
   else if (error) {
     const key = String(error).trim().toLowerCase();
-    pendingOAuthMemory = { error: Object.hasOwn(PROBLEMS, key) ? key : 'oauth_failed', at: Date.now() };
+    pendingOAuthMemory = { error: Object.hasOwn(PROBLEMS, key) ? key : 'oauth_failed', ...(conn ? { conn } : {}), at: Date.now() };
   } else return;
   writeSessionValue(PENDING_OAUTH_KEY, pendingOAuthMemory);
   history.replaceState(null, '', '#connections');
@@ -226,10 +227,9 @@ window.addEventListener('storage', (e) => {
 });
 
 // The cookie of the session goes with each call by itself: no call needs a token.
-const { api, requestJson, streamFetch, prefetchPage, clearPrefetch, registerResetHook, runResetHooks } = createSessionClient({
+const { api, requestJson, streamFetch, registerResetHook, runResetHooks } = createSessionClient({
   getAuth: () => auth,
   getActiveSession: () => activeSession,
-  getShownSection: () => current?.route.section || '',
   onLockDashboard: () => lock(),
   onSessionExpired: () => signedOut(),
   onOAuthStart: () => writeSessionValue(INVITE_RETURN_KEY, null),
@@ -683,13 +683,13 @@ async function connectionsReturn(params) {
   const iss = pending?.iss || params.get('oauth_iss') || params.get('iss') || '';
   let error = pending?.error || params.get('oauth_error') || '';
   let connected = params.get('oauth_connected') || params.get('connected') || '';
-  const conn = params.get('conn') || '';
+  let conn = pending?.conn || params.get('conn') || '';
   const startId = params.get('signin') || '';
   history.replaceState(null, '', `${location.pathname || '/'}#home`);
 
   const isReturn = Boolean((code && state) || error || connected);
   // This can be the small window of a sign-in: then another window of Loop waits for the answer.
-  const small = isReturn && await someoneWaits(connected || conn);
+  let small = isReturn && await someoneWaits(connected || conn);
   let ready = true;
   let next = '';
   if (code && state && !error) {
@@ -700,6 +700,12 @@ async function connectionsReturn(params) {
       next = ready ? '' : String(res?.discoveryError || res?.readiness?.nextStep || '');
     } catch (err) {
       error = problemCode(err);
+      // Loop knows now which app it was for: only the window that waits for that app gets the answer.
+      const failed = err?.data?.connId;
+      if (!conn && typeof failed === 'string' && failed) {
+        conn = failed;
+        small = small && await someoneWaits(conn);
+      }
     }
   }
   if (small) {
@@ -713,7 +719,7 @@ async function connectionsReturn(params) {
 
   const from = signInCameFrom();
   if (error || connected) {
-    const id = connected || from?.id || '';
+    const id = connected || conn || from?.id || '';
     lastSignIn = { id, ok: !error, code: error, problem: error ? problemText(error) : '', ready, next };
     if (!id) {
       toast(problemText(error), { kind: 'err' });
@@ -753,7 +759,6 @@ const RETRY_MS = [2000, 5000, 15000];
 function happened(kind) {
   changed.add(kind);
   data.changed();
-  clearPrefetch();
   clearTimeout(changeTimer);
   changeTimer = setTimeout(flush, kind === 'approvals' ? 30 : 250);
 }
@@ -916,12 +921,6 @@ document.addEventListener('click', (e) => {
   viaLink = !link.matches('#top-back');
   if (link.getAttribute('href') === location.hash) { e.preventDefault(); window.scrollTo({ top: 0, behavior: calm?.matches ? 'auto' : 'smooth' }); viaLink = false; }
 });
-for (const type of ['pointerover', 'pointerdown', 'focusin']) {
-  document.addEventListener(type, (e) => {
-    const link = e.target instanceof Element ? e.target.closest('a[href^="#"]') : null;
-    if (link) prefetchPage(link);
-  }, { passive: true });
-}
 $('skip-link').addEventListener('click', (e) => { e.preventDefault(); $('main').focus(); });
 
 const status = startStatus({ data, shell, isSignedIn: () => auth.signedIn, section: () => current?.route.section || '' });

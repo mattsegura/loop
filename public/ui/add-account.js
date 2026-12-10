@@ -332,15 +332,15 @@ export default async function account(root, ui, route, tools) {
     },
   };
   /** Gives the app its key. The key is in the form and in this call, and nowhere else. */
-  async function keep(button, form, body) {
+  async function keep(button, form, body, rebind = false) {
     if (!body.token && !body.headersPatch) { form.querySelector('input')?.focus(); return; }
     s.error = '';
     work.hint = '';
     let end = '';
     try {
-      end = await busy(button, () => saveKey(ui, work, body));
+      end = await busy(button, () => saveKey(ui, work, body, { rebind, host: form }));
     } catch (err) {
-      if (err.status === 409 && /BINDING|SINK/.test(err.data?.code || '')) { otherSite(form, body, err.data); return; }
+      if (!rebind && err.status === 409 && /BINDING|SINK/.test(err.data?.code || '')) { otherSite(form, body, err.data); return; }
       if (err.status === 401) end = 'refused';
       else s.error = inWords(err.message);
     }
@@ -357,7 +357,7 @@ export default async function account(root, ui, route, tools) {
     ask.innerHTML = String(h`${tile('key')}<div class="T wr"><b>Send your ${name()} key to ${site(data.destination) || 'this site'}?</b><s>You saved it for ${site(data.website) || 'another site'}.</s><span class="BS">${btn('Keep it', { size: 'sm' })}${btn('Send it', { kind: 'rd', size: 'sm' })}</span></div>`);
     const [no, yes] = ask.querySelectorAll('button');
     no.addEventListener('click', () => ask.remove());
-    yes.addEventListener('click', () => { ask.remove(); keep(form.querySelector('[type=submit]'), form, { ...body, rebindSecrets: true }); });
+    yes.addEventListener('click', () => { ask.remove(); keep(form.querySelector('[type=submit]'), form, body, true).catch(sorry); });
     form.append(ask);
     no.focus();
   }

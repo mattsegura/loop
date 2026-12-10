@@ -65,7 +65,7 @@ test('P1-4: another agent does not see or read the resources and prompts of an a
   const read = await rpc(OTHER, 'resources/read', { uri: RESOURCE_URI });
   assert.equal(read.error?.code, -32602, JSON.stringify(read));
   assert.match(read.error.message, /Codex Helper added Context7, and the owner has not approved it yet\. resources\/read cannot wait for the owner/);
-  assert.match(read.error.message, /Give the owner this link to approve the app, then try again: http:\/\/127\.0\.0\.1:8799\/#connections\?conn=context7$/);
+  assert.match(read.error.message, /Give the owner this link to approve the app, then try again: http:\/\/127\.0\.0\.1:8799\/#home\?app=context7$/);
   const got = await rpc(OTHER, 'prompts/get', { name: 'context7__docs' });
   assert.match(got.error?.message || '', /prompts\/get cannot wait for the owner/);
   assert.equal(reads.length, 0, 'nothing went upstream for the other agent');

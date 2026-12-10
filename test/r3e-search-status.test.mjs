@@ -176,7 +176,7 @@ test('P2-9: a Vault search for words links to the access page without &secret=',
   const res = await handleSearch({ store, vault, access: { ...resolveAccess({}, { agent }), dashboardUrl: DASH }, args: { type: 'vault', query: 'acme' }, record() {} });
   const body = parse(res);
   assert.doesNotMatch(body.note || '', /secret=/, body.note);
-  assert.match(body.note || '', /#agents\?agent=/);
+  assert.match(body.note || '', /#agents\/[\w-]+\/more/);
 });
 
 test('P2-13: skill rows say profiles', () => {

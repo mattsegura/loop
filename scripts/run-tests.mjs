@@ -90,28 +90,31 @@ const KNOWN_WEIGHT_MS = new Map([
 // Static file-to-test mapping for non-JS assets, shell scripts, route modules, and spawned entrypoints
 // that tests exercise indirectly rather than via direct ES imports.
 const EXTRA_IMPACT_MAP = new Map([
-  ['Dockerfile', ['test/container-deploy-runtime.test.mjs']],
-  ['deploy/docker-entrypoint.sh', ['test/container-deploy-runtime.test.mjs']],
+  ['Dockerfile', ['test/container-deploy-runtime.test.mjs', 'test/deploy-and-sharding.test.mjs']],
+  ['deploy/docker-entrypoint.sh', ['test/deploy-and-sharding.test.mjs']],
+  ['deploy/fly.production.toml', ['test/deploy-and-sharding.test.mjs']],
+  ['deploy/fly.staging.toml', ['test/deploy-and-sharding.test.mjs']],
+  ['deploy/litestream.yml', ['test/deploy-and-sharding.test.mjs']],
   ['deploy/backup.sh', ['test/vault-kek-scripts.test.mjs']],
   ['deploy/restore.sh', ['test/vault-kek-scripts.test.mjs']],
   ['public/index.html', ['test/dashboard-ui-behavior.test.mjs']],
   ['scripts/check-data-copy.mjs', ['test/check-data-copy.test.mjs']],
   ['scripts/install.sh', ['test/release-and-update.test.mjs']],
-  ['scripts/loop.mjs', ['test/release-and-update.test.mjs', 'test/revamp-features.test.mjs']],
+  ['scripts/loop.mjs', ['test/release-and-update.test.mjs']],
   ['scripts/package-release.mjs', ['test/container-deploy-runtime.test.mjs', 'test/release-and-update.test.mjs']],
   ['scripts/vault-kek.mjs', ['test/vault-kek-scripts.test.mjs']],
   ['stdio.mjs', ['test/approval-elicitation.test.mjs', 'test/gateway.test.mjs']],
   ['test/fixtures/interrupted-write.mjs', ['test/hub-stores.test.mjs']],
   ['test/fixtures/refresh-lock-holder.mjs', ['test/refresh-lock.test.mjs']],
-  ['lib/data-dir.mjs', ['test/release-and-update.test.mjs', 'test/revamp-features.test.mjs']],
-  ['lib/profile-export.mjs', ['test/profiles.test.mjs', 'test/revamp-features.test.mjs']],
-  ['lib/profile-import.mjs', ['test/profiles.test.mjs', 'test/revamp-features.test.mjs']],
+  ['lib/data-dir.mjs', ['test/release-and-update.test.mjs']],
+  ['lib/profile-export.mjs', ['test/profiles.test.mjs']],
+  ['lib/profile-import.mjs', ['test/profiles.test.mjs']],
   // Route handlers (imported only by server.mjs; mapped directly so leaf route PRs avoid full server fan-out).
   ['lib/routes/agents.mjs', ['test/agents-import.test.mjs', 'test/agent-removal.test.mjs', 'test/gateway.test.mjs', 'test/security-regressions.test.mjs']],
   ['lib/routes/approvals-and-policies.mjs', ['test/guard-approvals.test.mjs', 'test/async-approvals.test.mjs', 'test/approval-elicitation.test.mjs', 'test/text-approval-codes.test.mjs', 'test/security-regressions.test.mjs']],
   ['cloud/routes/billing-and-invites.mjs', ['test/billing.test.mjs', 'test/loop-connect.test.mjs', 'test/people.test.mjs']],
   ['lib/routes/connections-and-skills.mjs', ['test/gateway.test.mjs', 'test/account-choice.test.mjs', 'test/vault-destination.test.mjs', 'test/rest-lifecycle.test.mjs', 'test/rest-and-openapi31.test.mjs', 'test/hub-extraction.test.mjs', 'test/mcp-skills.test.mjs', 'test/sync.test.mjs', 'test/security-regressions.test.mjs']],
-  ['lib/routes/memory-and-profiles.mjs', ['test/memory.test.mjs', 'test/profiles.test.mjs', 'test/revamp-features.test.mjs', 'test/security-regressions.test.mjs']],
+  ['lib/routes/memory-and-profiles.mjs', ['test/memory.test.mjs', 'test/profiles.test.mjs', 'test/security-regressions.test.mjs']],
   ['lib/routes/vault-and-settings.mjs', ['test/vault-capture.test.mjs', 'test/vault-destination.test.mjs', 'test/vault-kinds-ui.test.mjs', 'test/credential-modes.test.mjs', 'test/gateway.test.mjs', 'test/security-regressions.test.mjs']],
 ]);
 
@@ -242,8 +245,9 @@ function walkJsFiles(dir, out = []) {
   return out;
 }
 
+// The last form is how lib/cloud.mjs loads cloud/: `new URL('<module>', import.meta.url)`.
 const IMPORT_RE =
-  /(?:^|[^\w$])(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/gm;
+  /(?:^|[^\w$])(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)|new URL\(\s*['"]([^'"]+\.m?js)['"]\s*,\s*import\.meta\.url\s*\)/gm;
 
 function extractRelativeDeps(relFile) {
   const absFile = path.join(ROOT, relFile);
@@ -257,7 +261,7 @@ function extractRelativeDeps(relFile) {
   IMPORT_RE.lastIndex = 0;
   let match;
   while ((match = IMPORT_RE.exec(src)) !== null) {
-    const spec = match[1] || match[2];
+    const spec = match[1] || match[2] || match[3];
     if (!spec || !spec.startsWith('.')) continue;
     const candidate = path.resolve(path.dirname(absFile), spec);
     if (existsSync(candidate) && statSync(candidate).isFile()) {
@@ -356,6 +360,7 @@ function resolveImpactedTests(allTests, baseRef) {
     ...(existsSync(path.join(ROOT, 'server.mjs')) ? ['server.mjs'] : []),
     ...(existsSync(path.join(ROOT, 'stdio.mjs')) ? ['stdio.mjs'] : []),
     ...walkJsFiles(path.join(ROOT, 'lib')),
+    ...walkJsFiles(path.join(ROOT, 'cloud')),
     ...walkJsFiles(path.join(ROOT, 'public')),
     ...walkJsFiles(path.join(ROOT, 'scripts')),
     ...walkJsFiles(TEST_DIR),
@@ -379,7 +384,9 @@ function resolveImpactedTests(allTests, baseRef) {
     const allowServer = isCoreHubFile(file);
     let reached = traverseReverse([file], reverse, { crossServer: allowServer });
     let matched = [...reached].filter((f) => allTestSet.has(f));
-    if (!allowServer && matched.length === 0 && reverse.has(file)) {
+    // A test that a whole folder maps to (route marks) says nothing about this one file.
+    const byFolder = new Set(EXTRA_PREFIX_IMPACT.filter(([prefix]) => file.startsWith(prefix)).flatMap(([, targets]) => targets));
+    if (!allowServer && matched.every((f) => byFolder.has(f)) && reverse.has(file)) {
       reached = traverseReverse([file], reverse, { crossServer: true });
       matched = [...reached].filter((f) => allTestSet.has(f));
     }
