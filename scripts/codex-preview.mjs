@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Launches an isolated local Loop revamp preview server on a free localhost port
 // (using an APFS-cloned copy of local Loop data) and opens an interactive Codex CLI
-// session wired ONLY to that preview's MCP server, skill, and SessionStart hook.
+// session wired ONLY to that preview's MCP server and skill.
 // Never modifies ~/Library/Application Support/Loop Hub, port 8799, or ~/.codex/config.toml.
 
 import { execFileSync, spawn } from 'node:child_process';
@@ -186,7 +186,7 @@ const serverEnv = {
   LOOP_AUTH_MODE: 'local',
   LOOP_PREVIEW: '1',
   LOOP_PREVIEW_WORKTREE: worktreeName,
-  LOOP_NO_AGENT_HOOKS: '1',
+  LOOP_NO_SKILL_STUBS: '1',
   LOOP_SERVICES: 'gateway,web',
 };
 
@@ -246,23 +246,6 @@ const configToml = [
   '',
 ].join('\n');
 writeFileSync(path.join(codexHomeDir, 'config.toml'), configToml, { mode: 0o600 });
-
-const hooksJson = {
-  hooks: {
-    SessionStart: [
-      {
-        hooks: [
-          {
-            type: 'command',
-            command: `node ${JSON.stringify(path.join(worktreeDir, 'hooks', 'loop-hook.mjs'))} session-start --client codex`,
-            timeout: 5,
-          },
-        ],
-      },
-    ],
-  },
-};
-writeFileSync(path.join(codexHomeDir, 'hooks.json'), `${JSON.stringify(hooksJson, null, 2)}\n`, { mode: 0o600 });
 
 const surfaceTools = initResult?._meta?.loop?.surface?.tools || health?.surface?.tools || [];
 console.log('');

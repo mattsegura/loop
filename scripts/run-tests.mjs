@@ -34,7 +34,7 @@ const CORE_HUB_FILES = new Set([
   'lib/access-view.mjs',
   'lib/agents.mjs',
   'cloud/app-workspaces.mjs',
-  'cloud/clerk-app.mjs',
+  'cloud/better-auth.mjs',
   'lib/json-file-store.mjs',
   'lib/limits.mjs',
   'lib/mcp-client.mjs',
@@ -94,7 +94,6 @@ const EXTRA_IMPACT_MAP = new Map([
   ['deploy/docker-entrypoint.sh', ['test/container-deploy-runtime.test.mjs']],
   ['deploy/backup.sh', ['test/vault-kek-scripts.test.mjs']],
   ['deploy/restore.sh', ['test/vault-kek-scripts.test.mjs']],
-  ['public/app.css', ['test/dashboard-ui-behavior.test.mjs']],
   ['public/index.html', ['test/dashboard-ui-behavior.test.mjs']],
   ['scripts/check-data-copy.mjs', ['test/check-data-copy.test.mjs']],
   ['scripts/install.sh', ['test/release-and-update.test.mjs']],
@@ -118,8 +117,11 @@ const EXTRA_IMPACT_MAP = new Map([
 
 // Prefix-based impact rules for non-JS asset folders read dynamically at runtime.
 const EXTRA_PREFIX_IMPACT = [
-  ['hooks/', ['test/release-and-update.test.mjs']],
   ['skills/', ['test/skills.test.mjs', 'test/save-fields.test.mjs', 'test/mcp-skills.test.mjs']],
+  // scripts/route-marks.mjs reads the route files as text.
+  ['server.mjs', ['test/route-marks.test.mjs']],
+  ['lib/', ['test/route-marks.test.mjs']],
+  ['cloud/', ['test/route-marks.test.mjs']],
 ];
 
 function parseShardSpec(spec) {
@@ -356,7 +358,6 @@ function resolveImpactedTests(allTests, baseRef) {
     ...walkJsFiles(path.join(ROOT, 'lib')),
     ...walkJsFiles(path.join(ROOT, 'public')),
     ...walkJsFiles(path.join(ROOT, 'scripts')),
-    ...walkJsFiles(path.join(ROOT, 'hooks')),
     ...walkJsFiles(TEST_DIR),
   ];
 

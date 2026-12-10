@@ -19,7 +19,6 @@
   ],
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
-  "hooks": "./hooks/hooks-codex.json",
   "interface": {
     "displayName": "Loop",
     "shortDescription": "One shared gateway for the connected apps, Profiles, Skills, Memory, and Vault of your agents",

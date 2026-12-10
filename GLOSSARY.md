@@ -14,6 +14,12 @@ One signed-in identity behind a Connection, defined by four attributes:
 - **Label** — a role name that separates multiple accounts of the same service (such as `Personal`, `Work`, or `Prod`).
 - **Default** — the Account Loop uses when the user does not specify a label.
 
+**Catalog**:
+The list of apps that Loop can add (`lib/app-catalog.mjs`). The dashboard and agents use the same list: an agent reads it with `loop__search({ type: "catalog" })` and adds an app with `loop__save({ type: "connection", data: { catalogId } })`. An app of the Catalog is not a Connection before someone adds it. The word does not mean the tools inside a hub (see **Hub search**).
+
+**Hub search**:
+The search tool of a connected hub, such as `COMPOSIO_SEARCH_TOOLS` (Composio) or `catalog_search` (treg). It finds tools inside that hub. `loop__search` names it (in `catalogTools`) but does not call it; the agent runs it with `loop__run`.
+
 **Profile** (and **General**):
 A focused workspace bundle holding a chosen set of **Connections** (or selected tools), **Skills**, **Profile instructions**, and scoped **Memory** notes for one role, product, or repository. Profiles prevent context rot without blocking an agent's native host tools, and can be exported and installed across Loops as secret-free `loop.profile.v1` bundles. **General** is the default account-wide profile.
 
@@ -21,7 +27,7 @@ A focused workspace bundle holding a chosen set of **Connections** (or selected 
 Loop's workspace-wide index of the jobs your connected Accounts, hubs, and Skills can perform. `loop__search` uses the Capability Map to match a plain-language job to the right tool without dumping hundreds of schemas into agent context.
 
 **Job Default**:
-The owner's chosen default Connection or Account for a recurring job (for example, routing email to `Work Gmail` or issues to `Linear`) when multiple connected tools can fulfill the same job.
+The owner's chosen default Connection or Account for a recurring job (for example, routing email to `Work Gmail` or issues to `Linear`) when multiple connected tools can fulfill the same job. An agent can set one when the user asks (`loop__save({ type: "job_default" })`), for a Connection or a Skill that the owner knows.
 
 **Mount / Yield**:
 How Loop presents a Connection to a specific Agent:

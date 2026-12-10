@@ -61,6 +61,43 @@ test('a use that Loop cannot write is refused, and the approval stays approved',
   assert.equal(new ApprovalQueue({ dir }).get(approval.id).status, 'consumed');
 });
 
+test('after a no, or no answer, the owner can let exactly that call through: one time, for 10 minutes', async (t) => {
+  const dir = await tempDir(t);
+  let clock = Date.now();
+  const queue = new ApprovalQueue({ dir, now: () => clock });
+  const use = (fingerprint, agentId = 'agent-1') => {
+    const yes = queue.findActive({ agentId, fingerprint });
+    return yes?.status === 'approved' && queue.consume(yes.id, fingerprint, { agentId }).ok;
+  };
+  const no = ask(queue);
+  assert.equal(queue.letOnce(no.id).status, 409, 'it still waits');
+  queue.deny(no.id);
+  const first = queue.letOnce(no.id);
+  assert.equal(first.ok, true);
+  assert.equal(queue.letOnce(no.id).approval.id, first.approval.id, 'two clicks are one yes');
+  assert.equal(queue.get(no.id).status, 'denied', 'the question that is over stays over');
+  assert.equal(new ApprovalQueue({ dir, now: () => clock }).findActive({ agentId: 'agent-1', fingerprint: 'fp-1' })?.id, first.approval.id, 'it is on disk');
+  assert.equal(use('fp-2'), false, 'not another call');
+  assert.equal(use('fp-1', 'agent-2'), false, 'not another agent');
+  assert.equal(use('fp-1'), true);
+  assert.equal(use('fp-1'), false, 'one time');
+
+  const late = ask(queue, { fingerprint: 'fp-late' });
+  clock += 11 * 60_000;
+  assert.equal(queue.get(late.id).status, 'expired');
+  assert.equal(queue.letOnce(late.id).ok, true);
+  clock += 11 * 60_000;
+  assert.equal(use('fp-late'), false, 'ten minutes');
+
+  const guarded = queue.create({ agentId: 'agent-1', fingerprint: 'fp-guard', guard: true });
+  queue.deny(guarded.id);
+  assert.equal(queue.letOnce(guarded.id).status, 403);
+  const again = queue.create({ agentId: 'agent-1', fingerprint: 'fp-guard', guard: true });
+  assert.equal(queue.letOnce(guarded.id).status, 403, 'the agent asks again now');
+  assert.equal(queue.letOnce(guarded.id, { ownerConfirmed: true }).approval.id, again.id, 'the yes is for the question that is open');
+  assert.equal(use('fp-guard'), true);
+});
+
 test('approvals.json of an older Loop is imported once and kept as a backup', async (t) => {
   const dir = await tempDir(t);
   const now = Date.now();

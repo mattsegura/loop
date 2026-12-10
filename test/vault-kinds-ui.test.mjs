@@ -1,89 +1,81 @@
-// The dashboard controls for the use of a Vault item (arch-v2, the open part of step 1.7): the "Use"
-// choice (connection sign-in, tool argument, or automatic) and the "Allowed places" of an item for tool
-// arguments. The pure functions of public/views/vault-kinds.js, their HTML in a real DOM, and the
-// PATCH bodies that the page sends, against a real Loop server.
+// The use of a Vault item (arch-v2, the open part of step 1.7). On the dashboard: an item that an app signs in
+// with is not for agents, and the sites that an item may go to. On a real Loop server: the kind of an item and
+// its "allowed places" for tool arguments (the dashboard has no controls for these two now).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
 
-import {
-  bindingFormHtml,
-  bindingFromForm,
-  bindingLabel,
-  bindingsForSave,
-  effectiveKindOf,
-  kindRowsHtml,
-  toolNamesOf,
-} from '../public/views/vault-kinds.js';
+import { isOpen, lockVault, openVault, vaultPin } from '../public/ui/vault-lock.js';
+import { secretPanel } from '../public/ui/vault-secret.js';
+import { isOfApp, isSite, sinksFrom, sitesOf } from '../public/ui/vault-words.js';
 import { localLoop } from './fixtures/loop-test-server.mjs';
 
-const esc = (value) => String(value ?? '')
-  .replaceAll('&', '&amp;')
-  .replaceAll('<', '&lt;')
-  .replaceAll('>', '&gt;')
-  .replaceAll('"', '&quot;')
-  .replaceAll("'", '&#39;');
+test('the pure rules of the Vault page: what an app signs in with, and the sites of an item', () => {
+  assert.equal(isOfApp({ effectiveKind: 'connection_auth' }), true);
+  assert.equal(isOfApp({ effectiveKind: 'explicit_arg_secret' }), false);
+  assert.equal(isOfApp({}), false);
 
-const render = (html) => parseHTML(`<!doctype html><html><body><div id="root">${html}</div></body></html>`).document;
+  assert.deepEqual(sinksFrom('pay.example.com, http://localhost:3000'), ['https://pay.example.com', 'http://localhost:3000']);
+  assert.deepEqual(sinksFrom(' '), []);
+  for (const site of ['pay.example.com', 'pay.example.com:8443/v1', 'http://localhost:3000']) assert.equal(isSite(sinksFrom(site)[0]), true, site);
+  for (const text of ['charge', '/a~2b', 'https://']) assert.equal(isSite(sinksFrom(text)[0]), false, text);
 
-test('the pure rules of the Vault use controls', () => {
-  assert.equal(effectiveKindOf({ kind: 'connection_auth' }), 'connection_auth');
-  assert.equal(effectiveKindOf({ effectiveKind: 'connection_auth' }), 'connection_auth');
-  assert.equal(effectiveKindOf({}), 'explicit_arg_secret');
-
-  assert.deepEqual(bindingFromForm({ connectionId: 'pay', tool: 'charge', path: 'card/number' }), { connectionId: 'pay', tool: 'charge', path: '/card/number' });
-  assert.deepEqual(bindingFromForm({ connectionId: 'pay', tool: 'charge', path: '' }), { connectionId: 'pay', tool: 'charge', path: '' });
-  assert.match(bindingFromForm({ connectionId: '', tool: 'charge' }).error, /connection/);
-  assert.match(bindingFromForm({ connectionId: 'pay', tool: ' ' }).error, /tool/);
-  assert.match(bindingFromForm({ connectionId: 'pay', tool: 'charge', path: '/a~2b' }).error, /path/);
-
-  const kept = [{ sink: 'https://pay.example.com', connectionId: 'pay', tool: 'charge', path: '/card' }];
-  assert.deepEqual(bindingsForSave(kept), [{ connectionId: 'pay', tool: 'charge', path: '/card' }]);
-  assert.equal(bindingsForSave([{ sink: 'https://x.example.com', tool: 't', path: '' }]), null, 'a place without its connection is not sent again');
-
-  assert.equal(bindingLabel(kept[0], [{ id: 'pay', name: 'Payments' }]), 'Payments · charge · /card');
-  assert.equal(bindingLabel(kept[0]), 'pay · charge · /card');
-  assert.deepEqual(toolNamesOf({ tools: [{ name: 'charge' }, 'refund', { name: 'charge' }, {}] }), ['charge', 'refund']);
+  // A site shows once, without what only Loop reads.
+  assert.deepEqual(sitesOf({ allowedSinks: ['origin:https://pay.example.com', 'origin:https://pay.example.com|m=GET', 'api:https://shop.example.com/v1|q=0123456789abcdef'] }), ['pay.example.com', 'shop.example.com/v1']);
+  assert.deepEqual(sitesOf({}), []);
 });
 
-test('the Use rows in a real DOM', () => {
-  const auto = render(kindRowsHtml({ key: 'gh_token', effectiveKind: 'connection_auth', argBindings: [] }, esc, ''));
-  const select = auto.querySelector('[data-vault-kind="gh_token"]');
-  assert.equal(select.value, '');
-  assert.match(select.querySelector('option[value=""]').textContent, /Automatic \(Connection sign-in\)/);
-  assert.equal(auto.querySelector('[data-binds]'), null, 'a connection sign-in has no allowed places');
+test('the panel of a Vault item in a real DOM', async () => {
+  const { window, document } = parseHTML('<!doctype html><html><body></body></html>');
+  const before = ['window', 'document', 'Element'].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  Object.assign(globalThis, { window, document, Element: window.Element });
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    const sent = [];
+    const ui = { auth: {}, toast() {}, send: async (method, url, body) => { sent.push({ method, url, body }); return {}; } };
+    const panel = (secret, overview = {}) => {
+      const { el } = secretPanel(ui, secret.key, { facts: () => ({ secrets: [secret], overview, policies: {}, uses: new Map() }), changed: async () => {}, gone: async () => {} });
+      document.body.append(el);
+      return el;
+    };
 
-  const evil = '<img src=x onerror=alert(1)>';
-  const card = render(kindRowsHtml({
-    key: evil,
-    kind: 'explicit_arg_secret',
-    argBindings: [
-      { connectionId: 'pay', sink: 'https://pay.example.com', tool: 'charge', path: '/card/number' },
-      { connectionId: 'shop', sink: 'https://shop.example.com', tool: '<b>buy</b>', path: '/pan' },
-    ],
-  }, esc, '', [{ id: 'pay', name: 'Payments' }]));
-  assert.equal(card.querySelector('img'), null, 'the key is text, not HTML');
-  assert.equal(card.querySelector('b'), null, 'a tool name is text, not HTML');
-  assert.equal(card.querySelector('select').value, 'explicit_arg_secret');
-  const rows = [...card.querySelectorAll('.vd-bind-list li')];
-  assert.equal(rows.length, 2);
-  assert.match(rows[0].textContent, /Payments · charge · \/card\/number/);
-  assert.equal(rows[1].querySelector('[data-bind-remove]').dataset.bindIndex, '1');
-  assert.ok(card.querySelector('[data-bind-add]'));
+    const auto = panel({ key: 'gh_token', type: 'api_key', effectiveKind: 'connection_auth' });
+    assert.match(auto.textContent, /The app that it is for/);
+    assert.equal(auto.querySelector('[data-part="who"]'), null, 'a connection sign-in has no agents to choose');
+    assert.ok(!auto.textContent.includes('gh_token'), 'and no name that an agent can call it by');
 
-  const empty = render(kindRowsHtml({ key: 'api', kind: 'explicit_arg_secret', argBindings: [] }, esc, ''));
-  assert.match(empty.querySelector('[data-binds]').textContent, /each use asks you first/);
+    const evil = '<img src=x onerror=alert(1)>';
+    const item = panel(
+      { key: evil, type: 'api_key', effectiveKind: 'explicit_arg_secret', description: evil, allowedSinks: [`api:https://${evil}`] },
+      { agentKeys: [{ id: 'one', name: evil, kind: 'other', profile: 'all', secrets: [] }, { id: 'two', name: 'Two', profile: 'all', secrets: [evil] }] },
+    );
+    item.querySelector('[data-part="who"]').click();
+    item.querySelector('[data-form-name="rename"]').click();
+    assert.equal(item.querySelectorAll('[data-act="who"]').length, 3, 'every agent, and each of the two');
+    assert.equal(item.querySelector('img'), null, 'a key, a name and a site are text, not HTML');
 
-  const form = render(bindingFormHtml({ key: evil }, esc, '', [{ id: 'pay', name: '<i>Payments</i>' }, { id: 'shop' }]));
-  assert.equal(form.querySelector('img'), null);
-  assert.equal(form.querySelector('i'), null, 'a connection name is text, not HTML');
-  const options = [...form.querySelectorAll('select[name="connectionId"] option')].map((o) => [o.value, o.textContent]);
-  assert.deepEqual(options, [['', 'Choose…'], ['pay', '<i>Payments</i>'], ['shop', 'shop']]);
-  assert.ok(form.querySelector('input[name="tool"][required]'));
-  assert.ok(form.querySelector('input[name="path"]'));
+    // A new site: the place that was there stays as it is, with its limits.
+    const limited = 'origin:https://pay.example.com|m=GET|p=/v1/charges';
+    const pay = panel({ key: 'pay_key', type: 'api_key', effectiveKind: 'explicit_arg_secret', allowedSinks: [limited] });
+    const save = async (sites) => {
+      pay.querySelector('[data-form-name="sites"]')?.click();
+      pay.querySelector('input[name="sites"]').value = sites;
+      pay.querySelector('[data-form="sites"]').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    await save('pay.example.com, charge');
+    assert.deepEqual(sent, [], 'a word that is no site saves nothing');
+    await save('pay.example.com, shop.example.com');
+    assert.deepEqual(sent, [{ method: 'PATCH', url: '/api/vault/pay_key', body: { allowedSinks: [limited, 'https://shop.example.com'] } }]);
+  } finally {
+    for (const [name, descriptor] of before) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
 });
 
-test('the PATCH bodies of the page work against a real Loop', { timeout: 60_000 }, async (t) => {
+test('the kind and the allowed places of a Vault item work against a real Loop', { timeout: 60_000 }, async (t) => {
   const { owner } = await localLoop(t);
   const conn = await owner('/api/mcps', {
     method: 'POST',
@@ -95,8 +87,9 @@ test('the PATCH bodies of the page work against a real Loop', { timeout: 60_000 
   assert.ok(made.status === 200 || made.status === 201, made.text);
   const item = async () => (await owner('/api/vault')).json.secrets.find((s) => s.key === 'card_pan');
 
-  // "Add a place": the page sends the places that are there and the new one.
-  const place = bindingFromForm({ connectionId, tool: 'charge', path: 'card/number' });
+  // A change sends the places that are there, and the new one. A place is sent without its destination.
+  const bindingsForSave = (bindings) => (bindings || []).map((b) => ({ connectionId: b.connectionId, tool: b.tool, path: b.path }));
+  const place = { connectionId, tool: 'charge', path: '/card/number' };
   const added = await owner('/api/vault/card_pan', { method: 'PATCH', body: { kind: 'explicit_arg_secret', argBindings: [...bindingsForSave((await item()).argBindings), place] } });
   assert.equal(added.status, 200, added.text);
   let now = await item();
@@ -104,8 +97,8 @@ test('the PATCH bodies of the page work against a real Loop', { timeout: 60_000 
   assert.deepEqual(now.argBindings.map((b) => [b.connectionId, b.tool, b.path]), [[connectionId, 'charge', '/card/number']]);
   assert.ok(now.argBindings[0].sink, 'the server sets the destination from the connection');
 
-  // A second place, then "Remove" of the first one.
-  const second = bindingFromForm({ connectionId, tool: 'refund', path: '/card/number' });
+  // A second place, then the first one goes.
+  const second = { connectionId, tool: 'refund', path: '/card/number' };
   await owner('/api/vault/card_pan', { method: 'PATCH', body: { kind: 'explicit_arg_secret', argBindings: [...bindingsForSave(now.argBindings), second] } });
   now = await item();
   assert.equal(now.argBindings.length, 2);
@@ -113,7 +106,7 @@ test('the PATCH bodies of the page work against a real Loop', { timeout: 60_000 
   assert.equal(removed.status, 200, removed.text);
   assert.deepEqual((await item()).argBindings.map((b) => b.tool), ['refund']);
 
-  // "Use: Automatic": the kind and the places go, and the server says which use applies.
+  // No kind of its own: the kind and the places go, and the server says which use applies.
   const automatic = await owner('/api/vault/card_pan', { method: 'PATCH', body: { kind: null } });
   assert.equal(automatic.status, 200, automatic.text);
   now = await item();
@@ -125,4 +118,46 @@ test('the PATCH bodies of the page work against a real Loop', { timeout: 60_000 
   const bad = await owner('/api/vault/card_pan', { method: 'PATCH', body: { kind: 'explicit_arg_secret', argBindings: [{ connectionId: 'nope', tool: 'x', path: '' }] } });
   assert.equal(bad.status, 400);
   assert.deepEqual((await item()).argBindings, []);
+});
+
+test('vault-lock tracks no-PIN unlock as a boolean and omits password on reveal when unlocked without PIN', async () => {
+  const { window, document } = parseHTML('<!doctype html><html><body></body></html>');
+  const before = ['window', 'document', 'Element'].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  Object.assign(globalThis, { window, document, Element: window.Element });
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  let panel = null;
+  try {
+    const sent = [];
+    const ui = {
+      auth: { signedIn: true, vaultPinSet: false, vaultPinOff: true, vaultPinDigits: 4 },
+      vaultOpen() {},
+      toast() {},
+      send: async (method, url, body) => { sent.push({ method, url, body }); return { value: 'top-secret' }; },
+    };
+    openVault(ui);
+    assert.equal(isOpen(), true);
+    assert.equal(vaultPin(), '', 'no-PIN unlock must never return a sentinel string');
+
+    panel = secretPanel(ui, 'my_key', {
+      facts: () => ({ secrets: [{ key: 'my_key', type: 'api_key' }], overview: {}, policies: {}, uses: new Map() }),
+      changed: async () => {},
+      gone: async () => {},
+    });
+    document.body.append(panel.el);
+    panel.el.querySelector('[data-act="show"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(sent, [{ method: 'POST', url: '/api/vault/my_key/reveal', body: {} }]);
+    assert.equal('password' in sent[0].body, false);
+
+    panel.destroy();
+    lockVault();
+    assert.equal(isOpen(), false);
+  } finally {
+    panel?.destroy?.();
+    lockVault();
+    for (const [name, descriptor] of before) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
 });

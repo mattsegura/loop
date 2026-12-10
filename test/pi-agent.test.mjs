@@ -27,10 +27,24 @@ async function tempHome(t) {
   return home;
 }
 
-const DIRECT = { loop__search: 'direct', loop__inspect: 'direct', loop__run: 'direct', loop__save: 'direct' };
+const DIRECT = {
+  loop__search: 'direct',
+  loop__inspect: 'direct',
+  loop__run: 'direct',
+  loop__resume: 'direct',
+  loop__write: 'direct',
+  loop__handoff: 'direct',
+};
 
-test('the Pi entry of Loop: the four tools of Loop are direct, with a description of the server', () => {
-  assert.deepEqual([...PI_DIRECT_TOOLS], ['loop__search', 'loop__inspect', 'loop__run', 'loop__save']);
+test('the Pi entry of Loop: the six tools of Loop are direct, with a description of the server', () => {
+  assert.deepEqual([...PI_DIRECT_TOOLS], [
+    'loop__search',
+    'loop__inspect',
+    'loop__run',
+    'loop__resume',
+    'loop__write',
+    'loop__handoff',
+  ]);
   const entry = buildServerEntry('pi', { url: LOOP_URL, token: TOKEN });
   assert.deepEqual(entry, {
     url: LOOP_URL,
@@ -41,7 +55,7 @@ test('the Pi entry of Loop: the four tools of Loop are direct, with a descriptio
   // The description is one line that says what Loop is and names the tools; it holds no secret.
   assert.match(entry.description, /^Loop: /);
   for (const tool of PI_DIRECT_TOOLS) assert.ok(entry.description.includes(tool), tool);
-  assert.ok(!entry.description.includes('\n') && entry.description.length <= 300);
+  assert.ok(!entry.description.includes('\n') && entry.description.length <= 360);
   assert.doesNotMatch(JSON.stringify({ ...entry, headers: {} }), /loop_test_/);
   // Loop does not set the exposure of the server: the other tools of Loop keep the choice of the user.
   assert.equal('exposure' in entry, false);
@@ -95,7 +109,7 @@ test('a new install on Pi keeps the choices of the user and gives a new key', as
     exposure: 'deferred',
     timeout: 120,
     description: 'My own words',
-    toolExposure: { loop__save: 'codemode', 'loop__inspect*': 'direct', broken: 7 },
+    toolExposure: { loop__write: 'codemode', 'loop__inspect*': 'direct', broken: 7 },
     unknownField: 'dropped',
   };
   await writeFile(file, JSON.stringify(edited, null, 2));
@@ -109,7 +123,15 @@ test('a new install on Pi keeps the choices of the user and gives a new key', as
     enabled: false,
     exposure: 'deferred',
     timeout: 120,
-    toolExposure: { loop__search: 'direct', loop__inspect: 'direct', loop__run: 'direct', loop__save: 'codemode', 'loop__inspect*': 'direct' },
+    toolExposure: {
+      loop__search: 'direct',
+      loop__inspect: 'direct',
+      loop__run: 'direct',
+      loop__resume: 'direct',
+      loop__write: 'codemode',
+      loop__handoff: 'direct',
+      'loop__inspect*': 'direct',
+    },
   });
   assert.doesNotMatch(await readFile(file, 'utf8'), new RegExp(TOKEN), 'the earlier key is gone');
 });

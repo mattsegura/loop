@@ -4,13 +4,15 @@
 // pre-selects (the owner clicks to save), a guest's agent gets no dashboard link, a non-manager only reads the
 // readiness it already sees in search, and a new key is typed by the owner in Loop, never in chat.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
 
 import { startServer } from '../server.mjs';
+import { decorateMcp } from '../lib/app/helpers.mjs';
 import {
   agentAccessUrl,
   allowVaultItemHint,
@@ -69,7 +71,7 @@ test('P1-5 links: agentAccessUrl and allowVaultItemHint take an optional Vault k
 
   assert.equal(allowVaultItemHint(access), `the user can allow it here: ${plain}`);
   assert.equal(allowVaultItemHint(access, { secret: 'K' }), `the user can allow it here: ${plain}&secret=K`);
-  assert.equal(allowVaultItemHint({ ...access, memberAgent: true }, { secret: 'K' }), 'the user can allow it under Agents on Loop Home.');
+  assert.equal(allowVaultItemHint({ ...access, memberAgent: true }, { secret: 'K' }), 'the user can allow it in the Vault of Loop.');
 });
 
 test('P1-5: the Vault key in a search hint is only the word the agent asked for', () => {
@@ -126,7 +128,7 @@ test('P1-3: a non-manager may check readiness by itself, read only, and still ne
 test('P1-6: the "is off" message of a manager agent adds the one-click link, but not for a guest', () => {
   const off = { id: 'old_gh', name: 'Old GitHub', enabled: false, profiles: ['all'] };
   const message = offMessage(off, agentAccess({ canManage: true }));
-  assert.match(message, /loop__save\(\{ type: "connection", id: "old_gh", data: \{ enabled: true \} \}\)/);
+  assert.match(message, /loop__write\(\{ type: "connection", id: "old_gh", data: \{ enabled: true \} \}\)/);
   assert.ok(message.endsWith(`${BASE}#connections?conn=old_gh&forAgent=bot`), message);
   assert.doesNotMatch(offMessage(off, agentAccess({ canManage: true, memberAgent: true })), /https?:/);
   assert.equal(offMessage(off, agentAccess()), '', 'a non-manager is not told about connections that are off');
@@ -134,329 +136,228 @@ test('P1-6: the "is off" message of a manager agent adds the one-click link, but
 
 /* ---------- the dashboard (linkedom) ---------- */
 
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-
 async function withDom(fn) {
-  const { window, document } = parseHTML('<!doctype html><html><body><main id="app"><div class="ctl-scroll"></div></main></body></html>');
-  const names = ['window', 'document', 'location', 'history', 'Element', 'Node', 'HTMLElement', 'HTMLDialogElement', 'Event',
-    'CustomEvent', 'CSS', 'matchMedia', 'MutationObserver', 'requestAnimationFrame', 'sessionStorage', 'localStorage'];
-  const saved = Object.fromEntries(names.map((name) => [name, globalThis[name]]));
-  const store = { getItem: () => null, setItem() {}, removeItem() {} };
-  const values = {
+  const { window, document } = parseHTML('<!doctype html><html><body><main id="root"></main></body></html>');
+  const globals = {
     window,
     document,
+    Element: window.Element,
+    HTMLElement: window.HTMLElement,
+    MutationObserver: class { observe() {} disconnect() {} },
     location: { origin: 'http://127.0.0.1:8799', pathname: '/', hash: '#home' },
     history: { replaceState() {} },
-    Element: window.Element,
-    Node: window.Node,
-    HTMLElement: window.HTMLElement,
-    HTMLDialogElement: window.HTMLDialogElement || class HTMLDialogElement { showModal() {} show() {} close() {} },
-    Event: window.Event,
-    CustomEvent: window.CustomEvent,
-    CSS: { escape: (s) => String(s).replace(/([^\w-])/g, '\\$1') },
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
-    MutationObserver: class MutationObserver { observe() {} disconnect() {} },
-    requestAnimationFrame: (cb) => { cb(); return 1; },
-    sessionStorage: store,
-    localStorage: store,
   };
-  for (const [name, value] of Object.entries(values)) {
-    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-  }
-  // linkedom keeps no focus: note the element that the page asks to focus.
-  const focused = { el: null };
-  window.HTMLElement.prototype.focus = function focus() { focused.el = this; };
+  const before = Object.keys(globals).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  window.scrollTo = () => {};
+  window.HTMLElement.prototype.focus = () => {};
+  window.HTMLElement.prototype.scrollIntoView = () => {};
   try {
-    return await fn({ window, document, focused });
+    return await fn({ document, root: document.getElementById('root') });
   } finally {
-    for (const [name, value] of Object.entries(saved)) {
-      if (value === undefined) delete globalThis[name];
-      else Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+    for (const [name, descriptor] of before) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
     }
   }
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-function connApi({ mcps, agents = [], onPost = null }) {
-  const calls = [];
-  const api = async (route, opts = {}) => {
-    calls.push({ route, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
-    if (opts.method && opts.method !== 'GET') return onPost ? onPost(route, JSON.parse(opts.body || '{}')) : {};
-    if (route === '/api/mcps') return { mcps: typeof mcps === 'function' ? mcps() : mcps };
-    if (route === '/api/agents') return { agents: typeof agents === 'function' ? agents() : agents };
-    if (route === '/api/services') return { services: [] };
-    if (route === '/api/policies') return { policies: {} };
-    return {};
+/** What a page of the dashboard gets (makeUi of public/app.js). `answers` has a function for each address that it reads. */
+function dashboard(answers, onSend = () => ({})) {
+  const [sent, went, said, leave] = [[], [], [], []];
+  const get = (url) => answers[url]?.() ?? {};
+  const ui = {
+    auth: { signedIn: true, vaultPinSet: true, vaultPinDigits: 4 },
+    peek: (url) => answers[url]?.(),
+    load: async (url, fn = () => {}) => { fn(get(url)); return get(url); },
+    fresh: async (url) => get(url),
+    api: async (url) => get(url),
+    send: async (method, url, body) => { sent.push({ method, url, body }); return onSend(method, url, body); },
+    go: (hash) => went.push(hash),
+    toast: (text) => said.push(text),
+    title() {},
+    back() {},
+    isCurrent: () => true,
+    lastSignIn: () => null,
+    onLive: () => () => {},
+    onLeave: (fn) => leave.push(fn),
   };
-  return { api, calls, writes: () => calls.filter((c) => c.method !== 'GET') };
+  return { ui, sent, went, said, leave };
 }
 
-const httpConn = (extra) => ({
-  transport: 'http',
-  url: 'https://svc.example/mcp',
-  enabled: true,
-  profiles: ['all'],
-  tools: [],
-  ...extra,
-});
+// app.js starts the dashboard when it is loaded, so its functions run here alone.
+const APP = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+function fromApp(names, globals = {}) {
+  const source = names.map((name) => new RegExp(`^(?:async function|function|const) ${name}\\b(?:.*;$|[^]*?^\\};?$)`, 'm').exec(APP)[0]);
+  return vm.runInNewContext(`${source.join('\n')}\n({ ${names.join(', ')} })`, { URLSearchParams, ...globals });
+}
 
-test('P1-3 UI: a link to a rejected key opens one "Paste a new API key" form; other ways are one click away', async () => {
-  await withDom(async ({ document, focused }) => {
-    const { openConnectionPopup, closeConnectionPopup } = await import('../public/connection-popup.js');
-    const mcp = httpConn({
-      id: 'keyed', name: 'Keyed', authRequired: true, tokenRejected: true, headers: { Authorization: 'Bearer x' },
-      readiness: { ready: false, state: 'token_rejected', label: 'Token rejected', action: 'update_key' },
-    });
-    const { api, writes } = connApi({ mcps: [mcp] });
-    try {
-      await openConnectionPopup({ esc, api, toast() {}, renderConnLogo: () => '' }, 'keyed', { fromLink: true });
-      const card = document.querySelector('.cp-signin-card');
-      assert.ok(card, 'the key form shows at once');
-      assert.match(card.textContent, /Paste a new API key/);
-      assert.match(card.textContent, /agents never see it/);
-      assert.ok(card.querySelector('[data-cp-key-form] input[name="token"]'));
-      assert.equal(card.querySelector('[data-cp-cred-tab]'), null, 'one form, no three tabs');
-      assert.equal(focused.el?.getAttribute('name'), 'token', 'the cursor is in the key field');
-      document.querySelector('[data-cp-repair-more]').click();
-      assert.ok(document.querySelector('[data-cp-cred-tab="agent_login"]'), 'the other ways come back on one click');
-      assert.equal(writes().length, 0, 'nothing is saved by opening the link');
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
-    // Without a link the popup is as before: the three tabs.
-    try {
-      await openConnectionPopup({ esc, api, toast() {}, renderConnLogo: () => '' }, 'keyed');
-      assert.ok(document.querySelector('[data-cp-cred-tab="api_key"]'));
-      assert.doesNotMatch(document.querySelector('.cp-signin-card').textContent, /Paste a new API key/);
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
+const httpConn = (extra) => ({ transport: 'http', url: 'https://svc.example/mcp', enabled: true, profiles: ['all'], tools: [], ...extra });
+
+test('P1-3 UI: a link to a rejected key leads to one form for a new key; other ways are one click away', () => withDom(async ({ document, root }) => {
+  const { appPanel } = await import('../public/ui/app-panel.js');
+  const { default: addPage } = await import('../public/ui/add-account.js');
+  const { ui, sent, went } = dashboard({ '/api/overview': () => ({ mcps: [decorateMcp(httpConn(keyConn))], agentKeys: [] }) });
+
+  root.replaceChildren(await appPanel(ui, 'keyed', { repair: true }));
+  const line = root.querySelector('[data-key="key:keyed"]');
+  assert.match(line.textContent, /The key of Keyed does not work/);
+  line.querySelector('button').click();
+  assert.deepEqual(went, ['#add/keyed']);
+
+  const page = document.createElement('div');
+  root.replaceChildren(page);
+  const open = await addPage(page, ui, { sub: 'keyed', params: new URLSearchParams() }, { ready() {} });
+  try {
+    assert.equal(page.querySelectorAll('form').length, 1, 'one form');
+    const input = page.querySelector('form input');
+    assert.equal(input.getAttribute('name'), 'token');
+    assert.equal(input.getAttribute('type'), 'password');
+    assert.ok(input.hasAttribute('data-focus'), 'the cursor is in the key field');
+    assert.match(page.textContent, /Your agents use it by its name and never see it/);
+    assert.equal(page.querySelector('[data-act="way"]'), null, 'no choice of ways');
+    page.querySelector('[data-act="ways"]').click();
+    assert.ok(page.querySelector('[data-act="way"][data-value="login"]'), 'the other ways come on one click');
+    assert.deepEqual(sent, [], 'nothing is saved by opening the link');
+  } finally {
+    open.destroy();
+  }
+}));
+
+test('P1-3 UI: repair=1 on a broken sign-in offers a key and Remove; nothing is removed before a second click', () => withDom(async ({ document, root }) => {
+  const { appPanel } = await import('../public/ui/app-panel.js');
+  const { default: addPage } = await import('../public/ui/add-account.js');
+  const { ui, sent, went } = dashboard({ '/api/overview': () => ({ mcps: [decorateMcp(httpConn(brokenConn)), decorateMcp(httpConn({ id: 'healthy', name: 'Healthy', tools: [{ name: 'read' }] }))], agentKeys: [] }) });
+  const show = async (id, opts) => { const panel = await appPanel(ui, id, opts); root.replaceChildren(panel); return panel; };
+
+  let panel = await show('broken', { repair: true });
+  const line = panel.querySelector('[data-key="key:broken"]');
+  assert.match(line.textContent, /Loop cannot sign in to Broken/);
+  assert.equal(panel.querySelector('form'), null, 'no form until the owner picks a fix');
+  const key = line.querySelector('button');
+  assert.equal(key.textContent, 'Use a key');
+  key.click();
+  assert.deepEqual(went, ['#add/broken']);
+  const page = document.createElement('div');
+  root.replaceChildren(page);
+  const open = await addPage(page, ui, { sub: 'broken', params: new URLSearchParams() }, { ready() {} });
+  open.destroy();
+  assert.ok(page.querySelector('form input[name="token"][data-focus]'), 'the form for a key opens directly');
+
+  panel = await show('broken', { repair: true });
+  panel.querySelector('[data-act="remove"]').click();
+  assert.match(panel.querySelector('[role="alertdialog"]').textContent, /Remove Broken\?/);
+  assert.equal(panel.querySelectorAll('[data-yes]').length, 1, 'one question only');
+  assert.deepEqual(sent, [], 'nothing is removed before the owner confirms');
+
+  // It shows without repair=1 too. An app that works has no such line.
+  assert.ok((await show('broken')).querySelector('[data-key="key:broken"]'));
+  assert.equal((await show('healthy')).querySelector('[data-key="lines"]'), null);
+}));
+
+test('P1-6 UI: a link for an agent asks the owner, and one click on Allow makes one owner call', () => withDom(async ({ root }) => {
+  const { appPanel } = await import('../public/ui/app-panel.js');
+  const mail = httpConn({ id: 'mail', name: 'Mail', enabled: false, tools: [{ name: 'read' }] });
+  const bot = { id: 'bot', name: 'Mail bot', profile: 'all', allowedConnections: [] };
+  const free = { id: 'free', name: 'Free bot', profile: 'all', allowedConnections: null };
+  const { ui, sent, said } = dashboard({ '/api/overview': () => ({ mcps: [decorateMcp(mail)], agentKeys: [bot, free] }) }, () => {
+    mail.enabled = true;
+    bot.allowedConnections = ['mail'];
+    return { turnedOn: true, addedToAgent: true, agentCanUse: true };
   });
-});
+  const open = async (forAgent) => {
+    const panel = await appPanel(ui, 'mail', { forAgent });
+    root.replaceChildren(panel);
+    return panel.querySelector('[data-key="for"]');
+  };
 
-test('P1-3 UI: repair=1 on a broken sign-in offers "Use an API key instead" and "Remove connection"', async () => {
-  await withDom(async ({ document, focused }) => {
-    const { openConnectionPopup, closeConnectionPopup } = await import('../public/connection-popup.js');
-    const mcp = httpConn({
-      id: 'broken', name: 'Broken', authRequired: true, signInBroken: 'Could not discover OAuth metadata.',
-      readiness: { ready: false, state: 'setup_required', label: 'Setup required', action: 'repair' },
-    });
-    const { api, writes } = connApi({ mcps: [mcp] });
-    const ctx = { esc, api, toast() {}, renderConnLogo: () => '' };
-    try {
-      await openConnectionPopup(ctx, 'broken', { repair: true, fromLink: true });
-      const bar = document.querySelector('[data-cp-repair-bar]');
-      assert.ok(bar, 'the repair bar shows');
-      assert.match(bar.textContent, /Sign-in to Broken cannot start/);
-      assert.match(bar.textContent, /Could not discover OAuth metadata/);
-      assert.equal(bar.querySelector('[data-cp-repair-key]').textContent.trim(), 'Use an API key instead');
-      assert.equal(bar.querySelector('[data-cp-repair-remove]').textContent.trim(), 'Remove connection');
-      assert.equal(document.querySelector('[data-cp-key-form]'), null, 'no form until the owner picks a fix');
+  const line = await open('bot');
+  assert.match(line.textContent, /Mail bot wants to use Mail/);
+  assert.match(line.textContent, /It is off now/);
+  assert.deepEqual(sent, [], 'opening the link changes nothing');
+  line.querySelector('[data-act="allow"]').click();
+  await settle();
+  assert.deepEqual(sent, [{ method: 'POST', url: '/api/mcps/mail/enable-for-agent', body: { agentId: 'bot' } }], 'one call');
+  assert.equal(root.querySelector('[data-key="for"]'), null, 'the question goes away once done');
+  assert.deepEqual(said, ['Mail bot can use Mail now']);
 
-      bar.querySelector('[data-cp-repair-key]').click();
-      assert.equal(document.querySelector('[data-cp-repair-bar]'), null);
-      assert.ok(document.querySelector('[data-cp-key-form] input[name="token"]'), 'the API key form opens directly');
-      assert.equal(focused.el?.getAttribute('name'), 'token');
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
-    try {
-      await openConnectionPopup(ctx, 'broken', { repair: true });
-      document.querySelector('[data-cp-repair-remove]').click();
-      const bar = document.querySelector('[data-cp-repair-bar]');
-      assert.ok(bar.querySelector('[data-cp-remove-confirm]'), 'the remove question shows in the bar');
-      assert.equal(document.querySelectorAll('[data-cp-remove-confirm]').length, 1, 'one remove question only');
-      assert.equal(writes().length, 0, 'nothing is removed before the owner confirms');
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
-    // Even without repair=1, a broken sign-in still surfaces the repair bar; a healthy connection does not.
-    try {
-      await openConnectionPopup(ctx, 'broken');
-      assert.equal(Boolean(document.querySelector('[data-cp-repair-bar]')), true);
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
-    const healthy = httpConn({ id: 'healthy', name: 'Healthy', readiness: { ready: true, state: 'ready', label: 'Ready' } });
-    const healthyApi = connApi({ mcps: [healthy] }).api;
-    try {
-      await openConnectionPopup({ ...ctx, api: healthyApi }, 'healthy');
-      assert.equal(Boolean(document.querySelector('[data-cp-repair-bar]')), false);
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
-  });
-});
-
-test('P1-6 UI: forAgent shows "Turn on and allow <agent>"; one owner click makes one owner call', async () => {
-  await withDom(async ({ document }) => {
-    const { openConnectionPopup, closeConnectionPopup } = await import('../public/connection-popup.js');
-    let enabled = false;
-    let allowed = [];
-    const agents = () => [
-      { id: 'bot', name: 'Mail bot', profile: 'all', secrets: [], allowedConnections: [...allowed] },
-      { id: 'free', name: 'Free bot', profile: 'all', secrets: [], allowedConnections: null },
-    ];
-    const mcps = () => [httpConn({ id: 'mail', name: 'Mail', enabled, readiness: enabled ? { ready: true, state: 'ready', label: 'Ready' } : { ready: false, state: 'disabled', label: 'Off' } })];
-    const toasts = [];
-    const { api, writes } = connApi({
-      mcps,
-      agents,
-      onPost: (route, body) => {
-        assert.equal(route, '/api/mcps/mail/enable-for-agent');
-        assert.deepEqual(body, { agentId: 'bot' });
-        enabled = true;
-        allowed = ['mail'];
-        return { mcp: mcps()[0], turnedOn: true, addedToAgent: true, agentCanUse: true };
-      },
-    });
-    const ctx = { esc, api, toast: (msg, tone) => toasts.push({ msg, tone }), renderConnLogo: () => '' };
-    try {
-      await openConnectionPopup(ctx, 'mail', { forAgent: 'bot', fromLink: true });
-      const bar = document.querySelector('[data-cp-for-agent-bar]');
-      assert.ok(bar, 'the bar shows');
-      assert.match(bar.textContent, /Mail bot asked to use Mail/);
-      const btn = bar.querySelector('[data-cp-enable-for-agent]');
-      assert.equal(btn.textContent.trim(), 'Turn on and allow Mail bot');
-      assert.equal(writes().length, 0, 'opening the link changes nothing');
-      btn.click();
-      await settle();
-      assert.equal(writes().length, 1, 'one call');
-      assert.equal(document.querySelector('[data-cp-for-agent-bar]'), null, 'the bar goes away once done');
-      assert.deepEqual(toasts.at(-1), { msg: 'Mail bot can use Mail now.', tone: 'ok' });
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
-
-    // On already, and the agent is allowed (or has no list): nothing to do, no bar.
-    for (const id of ['bot', 'free']) {
-      try {
-        await openConnectionPopup(ctx, 'mail', { forAgent: id });
-        assert.equal(document.querySelector('[data-cp-for-agent-bar]'), null, id);
-      } finally {
-        closeConnectionPopup({ immediate: true, quiet: true });
-      }
-    }
-    // On, but not in the agent's list: "Allow <agent>".
-    allowed = [];
-    try {
-      await openConnectionPopup(ctx, 'mail', { forAgent: 'bot' });
-      assert.equal(document.querySelector('[data-cp-enable-for-agent]').textContent.trim(), 'Allow Mail bot');
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
-    // An agent that is not in this Loop: no bar.
-    try {
-      await openConnectionPopup(ctx, 'mail', { forAgent: 'someone_else' });
-      assert.equal(document.querySelector('[data-cp-for-agent-bar]'), null);
-    } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
-    }
-  });
-});
+  // On already, and the agent is allowed (or has no list): nothing to ask.
+  for (const id of ['bot', 'free']) assert.equal(await open(id), null, id);
+  // On, but not in the agent's list.
+  bot.allowedConnections = [];
+  assert.match((await open('bot')).textContent, /Its own list of apps does not have it/);
+  // An agent that is not in this Loop.
+  assert.equal(await open('someone_else'), null);
+}));
 
 test('P1-3/P1-6 UI: the #connections link reads repair and forAgent, and drops a forAgent that is not an id', async () => {
-  await withDom(async () => {
-    const { connectionDeepLinkOptions } = await import('../public/views/auth-screens.js');
-    assert.deepEqual(connectionDeepLinkOptions(new URLSearchParams('conn=x&repair=1&forAgent=mail_bot')), { repair: true, forAgent: 'mail_bot' });
-    assert.deepEqual(connectionDeepLinkOptions(new URLSearchParams('conn=x&repair=0')), {});
-    assert.deepEqual(connectionDeepLinkOptions(new URLSearchParams('conn=x&forAgent=%3Cscript%3E')), {});
-    assert.deepEqual(connectionDeepLinkOptions(new URLSearchParams(`conn=x&forAgent=${'a'.repeat(121)}`)), {});
-    assert.deepEqual(connectionDeepLinkOptions(null), {});
+  const went = [];
+  const { connectionsReturn } = fromApp(['connectionsReturn'], {
+    location: { pathname: '/' },
+    history: { replaceState() {} },
+    captureOAuthFromHash() {},
+    takePendingOAuth: () => null,
+    someoneWaits: async () => false,
+    returnToInvite: () => false,
+    signInCameFrom: () => null,
+    go: (hash) => went.push(hash),
   });
+  for (const [link, page] of [
+    ['conn=x&repair=1&forAgent=mail_bot', '#home?app=x&repair=1&forAgent=mail_bot'],
+    ['conn=x&repair=0', '#home?app=x'],
+    ['conn=x&forAgent=%3Cscript%3E', '#home?app=x'],
+    [`conn=x&forAgent=${'a'.repeat(121)}`, '#home?app=x'],
+  ]) {
+    await connectionsReturn(new URLSearchParams(link));
+    assert.equal(went.pop(), page, link);
+  }
 });
 
-test('P1-5 UI: a link to one Vault item pre-checks it, and only the owner\'s click on Allow saves it', async () => {
-  await withDom(async ({ document }) => {
-    const { openAgentPopup, closeAgentPopup, captureAgentAccessLink, takeAgentSecretLink } = await import('../public/agent-popup.js');
+test('P1-5 UI: a link to one Vault item asks the owner, and only the click on Allow saves it', () => withDom(async ({ root }) => {
+  const { default: vault } = await import('../public/ui/vault.js');
+  const { readRoute, movedTo } = fromApp(['HOME', 'AGENTS', 'PAGES', 'MOVED', 'safeDecode', 'readRoute', 'movedTo']);
+  const key = `capture_${'a'.repeat(32)}`;
+  assert.equal(movedTo(readRoute('#agents?agent=ag1&tab=access&secret=OPENAI_KEY')), '#vault?key=OPENAI_KEY&agent=ag1');
+  assert.equal(movedTo(readRoute('#agents?agent=ag1&tab=access')), '#agents/ag1/more', 'no key: the page of the agent');
 
-    // The key of the link is kept for the agent it names, once, for a short time.
-    assert.deepEqual(captureAgentAccessLink('#agents?agent=ag1&tab=access&secret=OPENAI_KEY', 1000), { agent: 'ag1', secret: 'OPENAI_KEY', at: 1000 });
-    assert.equal(takeAgentSecretLink('other', 1001), '');
-    assert.equal(takeAgentSecretLink('ag1', 1001), 'OPENAI_KEY');
-    assert.equal(takeAgentSecretLink('ag1', 1002), '', 'once only');
-    captureAgentAccessLink('#agents?agent=ag1&tab=access&secret=OPENAI_KEY', 0);
-    assert.equal(takeAgentSecretLink('ag1', 60_001), '', 'an old link is dropped');
-    assert.equal(captureAgentAccessLink('#agents?agent=ag1&tab=access', 0), null, 'no key, nothing kept');
-    assert.equal(captureAgentAccessLink('#vault?key=X', 0), null);
+  const agent = { id: 'ag1', name: 'Mail bot', profile: 'all', secrets: ['OTHER'] };
+  const { ui, sent, went, leave } = dashboard({
+    '/api/vault': () => ({ secrets: [{ key: 'OPENAI_KEY', type: 'api_key' }, { key: 'OTHER', type: 'api_key' }, { key, type: 'api_key', description: 'Stripe key' }] }),
+    '/api/overview': () => ({ mcps: [], agentKeys: [agent] }),
+    '/api/policies': () => ({ policies: {} }),
+  }, (method, url, body) => Object.assign(agent, body));
+  const open = async (secret, agentId = 'ag1') => {
+    root.replaceChildren();
+    root.hidden = true; // app.js shows the page when it is drawn
+    await vault(root, ui, readRoute(movedTo(readRoute(`#agents?agent=${agentId}&tab=access&secret=${secret}`))));
+    return root.querySelector('[data-key="allow"]');
+  };
+  try {
+    const bar = await open(key);
+    assert.match(bar.textContent, /Let Mail bot use the Stripe key\?/, 'the bar uses the name the owner knows');
+    assert.deepEqual(sent, [], 'nothing is saved by opening the link');
 
-    const agent = { id: 'ag1', name: 'Mail bot', kind: 'other', enabled: true, profile: 'all', canManage: false, memoryAccess: 'read', secrets: [] };
-    const patches = [];
-    const ctx = {
-      esc,
-      toast() {},
-      auth: { mode: 'local', workspace: 'local', hosted: false },
-      async api(url, opts = {}) {
-        if (opts.method === 'PATCH') {
-          const body = JSON.parse(opts.body);
-          patches.push(body);
-          return { agent: { ...agent, ...body } };
-        }
-        if (url === '/api/agents') {
-          return {
-            agents: [agent],
-            connected: [],
-            profiles: [{ id: 'all', label: 'All' }],
-            secrets: [{ key: 'OPENAI_KEY', type: 'api_key' }, { key: 'OTHER', type: 'api_key' }, { key: `capture_${'a'.repeat(32)}`, description: 'Stripe key' }],
-          };
-        }
-        if (url.startsWith('/api/activity')) return { entries: [], total: 0, hasMore: false };
-        if (url === '/api/services') return { services: [] };
-        if (url === '/api/access-sets') return { sets: [] };
-        return {};
-      },
-    };
-    try {
-      await openAgentPopup(ctx, 'ag1', '', { secret: `capture_${'a'.repeat(32)}` });
-      const bar = document.querySelector('[data-ap-secret-confirm]');
-      assert.ok(bar, 'the Access page opens with the confirm bar');
-      assert.equal(bar.getAttribute('aria-label'), 'Allow Stripe key for Mail bot', 'the bar uses the name the owner knows');
-      assert.match(bar.textContent, /Allow secret\?.*Stripe key/s);
-      const box = document.querySelector(`[data-ap-secret][value="capture_${'a'.repeat(32)}"]`);
-      assert.ok(box.hasAttribute('checked'), 'pre-checked in the page');
-      assert.ok(box.hasAttribute('data-ap-secret-pending'));
-      assert.ok(document.querySelector('[data-ap-secret-hl]'), 'the row is marked');
-      assert.equal(patches.length, 0, 'nothing is saved by opening the link');
+    // A click on another item, or on "Not now", saves nothing.
+    root.querySelector('[data-act="secret"][data-id="OPENAI_KEY"]').click();
+    assert.deepEqual(went.splice(0), ['#vault/OPENAI_KEY']);
+    assert.equal(bar.querySelector('a').getAttribute('href'), '#vault');
+    assert.deepEqual(sent, []);
 
-      // A click on another item saves that item only, not the pre-checked one.
-      const other = document.querySelector('[data-ap-secret][value="OTHER"]');
-      assert.equal(other.hasAttribute('checked'), false);
-      Object.defineProperty(other, 'checked', { configurable: true, value: true });
-      other.dispatchEvent(new Event('change', { bubbles: true }));
-      assert.deepEqual(patches, [{ secrets: ['OTHER'] }]);
-      assert.ok(document.querySelector('[data-ap-secret-confirm]'), 'the linked item still waits for the owner');
+    bar.querySelector('[data-act="allow"]').click();
+    await settle();
+    assert.deepEqual(sent.splice(0), [{ method: 'PATCH', url: '/api/agents/ag1', body: { secrets: ['OTHER', key] } }]);
+    assert.equal(root.querySelector('[data-key="allow"]'), null, 'the bar goes away once saved');
 
-      document.querySelector('[data-ap-secret-allow]').click();
-      assert.deepEqual(patches.at(-1), { secrets: ['OTHER', `capture_${'a'.repeat(32)}`] });
-      assert.equal(document.querySelector('[data-ap-secret-confirm]'), null, 'the bar goes away once saved');
-    } finally {
-      closeAgentPopup({ immediate: true, quiet: true });
+    // An agent that has it already, a key that the Vault does not have, an agent that is not in this Loop: nothing to ask.
+    for (const [secret, id] of [[key, 'ag1'], ['NOT_IN_VAULT', 'ag1'], ['OPENAI_KEY', 'nobody']]) {
+      assert.equal(await open(secret, id), null, `${secret} for ${id}`);
     }
-
-    // Taking the pre-check off saves nothing. A key that the Vault does not have shows nothing.
-    agent.secrets = [];
-    patches.length = 0;
-    try {
-      await openAgentPopup(ctx, 'ag1', 'access', { secret: 'OPENAI_KEY' });
-      const box = document.querySelector('[data-ap-secret][value="OPENAI_KEY"]');
-      assert.ok(box.hasAttribute('checked'));
-      Object.defineProperty(box, 'checked', { configurable: true, value: false });
-      box.dispatchEvent(new Event('change', { bubbles: true }));
-      assert.equal(patches.length, 0);
-      assert.equal(document.querySelector('[data-ap-secret-confirm]'), null);
-    } finally {
-      closeAgentPopup({ immediate: true, quiet: true });
-    }
-    try {
-      await openAgentPopup(ctx, 'ag1', 'access', { secret: 'NOT_IN_VAULT' });
-      assert.equal(document.querySelector('[data-ap-secret-confirm]'), null);
-      assert.equal(document.querySelector('[data-ap-secret-pending]'), null);
-    } finally {
-      closeAgentPopup({ immediate: true, quiet: true });
-    }
-  });
-});
+  } finally {
+    for (const fn of leave) fn();
+  }
+}));
 
 /* ---------- a live Loop ---------- */
 

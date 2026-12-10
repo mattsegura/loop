@@ -752,7 +752,7 @@ describe('Approval deep links & terminal MCP elicitation option selection', () =
     assert.equal(seenSchema.properties.canManage.type, 'boolean');
     const out = JSON.parse(sseRes.final.result.content[0].text);
     assert.equal(out.invited, true);
-    assert.equal(out.project, 'work');
+    assert.equal(out.profile, 'work');
     assert.equal(out.canManage, false);
     assert.equal(out.memoryAccess, 'read');
   });
@@ -822,7 +822,7 @@ describe('Approval deep links & terminal MCP elicitation option selection', () =
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
-        params: { name: 'loop__save', arguments: { type: 'agent', action: 'invite', data: { name: 'FastBot' } } },
+        params: { name: 'loop__save', arguments: { type: 'agent', action: 'invite', data: { name: 'FastBot', profile: 'all' } } },
       }),
     });
     const reader = res.body.getReader();
@@ -881,7 +881,7 @@ describe('Approval deep links & terminal MCP elicitation option selection', () =
         jsonrpc: '2.0',
         id: 3,
         method: 'tools/call',
-        params: { name: 'loop__save', arguments: { type: 'agent', action: 'invite', data: { name: 'FastBot2' } } },
+        params: { name: 'loop__save', arguments: { type: 'agent', action: 'invite', data: { name: 'FastBot2', profile: 'all' } } },
       },
       onMessage: async (msg) => {
         if (msg.method === 'elicitation/create') {

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { connectionAvailability, connectionReadiness } from '../lib/connection-readiness.mjs';
+import { resolveAccess } from '../lib/mcp/access-control.mjs';
 import { startServer } from '../server.mjs';
 import { addStubConnection, startStubTools } from './fixtures/stub-tools.mjs';
 
@@ -150,7 +151,14 @@ test('Phase 3: per-agent modules switches shrink schemas, hide uiCards, and enfo
   assert.equal(badRes.status, 400);
 });
 
-test('Phase 3: connectionAvailability and readiness classify cloud_24x7, paired_mac_online/offline, and local_only', () => {
+test('an agent that gets only the notes keeps its notes and cannot change Loop', () => {
+  const agent = { id: 'a', name: 'A', profile: 'all', canManage: true, memoryAccess: 'read_write' };
+  const only = resolveAccess({}, { agent: { ...agent, modules: { connections: false, skills: false, vault: false } } });
+  assert.deepEqual([only.canManage, only.memoryAccess, only.memoryEnabled], [false, 'read_write', true]);
+  assert.equal(resolveAccess({}, { agent: { ...agent, modules: { vault: false } } }).canManage, true);
+});
+
+test('Phase 3: connectionAvailability and readiness classify cloud_24x7, paired_computer_online/offline, and local_only', () => {
   const cloudConn = { id: 'gh', transport: 'http', url: 'https://api.github.com/mcp', enabled: true, tools: [{ name: 'list' }] };
   const localConn = { id: 'fs', transport: 'stdio', command: 'npx', args: ['-y', 'fs-mcp'], enabled: true, tools: [{ name: 'read' }] };
   const relayConnOnline = {
@@ -176,8 +184,8 @@ test('Phase 3: connectionAvailability and readiness classify cloud_24x7, paired_
   assert.equal(connectionReadiness(localConn).availability, 'local_only');
   assert.equal(connectionReadiness(localConn, { personal: true }).availability, 'local_only');
 
-  assert.equal(connectionAvailability(relayConnOnline), 'paired_mac_online');
-  assert.equal(connectionAvailability(relayConnOnline, { relayOnline: false }), 'paired_mac_offline');
-  assert.equal(connectionAvailability(relayConnOffline), 'paired_mac_offline');
-  assert.equal(connectionReadiness(relayConnOffline).availability, 'paired_mac_offline');
+  assert.equal(connectionAvailability(relayConnOnline), 'paired_computer_online');
+  assert.equal(connectionAvailability(relayConnOnline, { relayOnline: false }), 'paired_computer_offline');
+  assert.equal(connectionAvailability(relayConnOffline), 'paired_computer_offline');
+  assert.equal(connectionReadiness(relayConnOffline).availability, 'paired_computer_offline');
 });

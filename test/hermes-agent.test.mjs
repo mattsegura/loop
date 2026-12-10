@@ -28,7 +28,7 @@ import { discoverSources, importCandidates, sourceDefinitions } from '../lib/imp
 import { inferAgentKind } from '../lib/mcp-oauth.mjs';
 import { AGENT_KINDS, LoopStore } from '../lib/store.mjs';
 import { Vault } from '../lib/vault.mjs';
-import { INSTALL_KINDS, kindLabel } from '../public/agent-mark.js';
+import { kindOf } from '../public/ui/agents-kinds.js';
 
 const LOOP_URL = 'http://127.0.0.1:8799/mcp';
 const TOKEN = `loop_test_${'x'.repeat(20)}`;
@@ -80,8 +80,7 @@ test('Hermes is a harness of Loop: the manifest, the kinds and the labels', () =
   assert.equal(resolveAgentConfigDir('hermes', { home: '/h', env: { HERMES_HOME: '/data/hermes' } }), '/data/hermes');
   assert.ok(INSTALLABLE_HARNESSES.includes('hermes'));
   assert.ok(AGENT_KINDS.includes('hermes'));
-  assert.ok(INSTALL_KINDS.includes('hermes'));
-  assert.equal(kindLabel('hermes'), 'Hermes');
+  assert.equal(kindOf('hermes').name, 'Hermes');
   for (const name of ['Hermes', 'hermes-agent', 'Hermes Agent']) assert.equal(inferAgentKind(name), 'hermes');
   assert.equal(normalizeAgentKind('hermes'), 'hermes');
   assert.equal(normalizeAgentKind('', 'My Hermes Agent'), 'hermes');

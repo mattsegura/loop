@@ -29,21 +29,32 @@ for (let i = 0; i < 3; i += 1) {
 const command = process.argv[2] || 'help';
 // `loop status` on an old Node.js still tries to run and says what is wrong, and `help` and `version` change
 // nothing. Each other command stops here.
-if (!supported && !['status', 'help', 'version', '--help', '-h'].includes(command)) {
+if (!supported && !['status', 'help', 'version', '--help', '-h', '--version', '-v'].includes(command)) {
   console.error(
     `Error: Loop needs Node.js ${minimum} or newer. This "node" is ${process.versions.node} (${process.execPath}). Install a newer Node.js, or put it first in PATH, then run the command again.`,
   );
   process.exit(1);
 }
 
+// This file is what the `loop` command runs, so the exit status is decided here. A command can fail without a
+// thrown error: it returns a result with `ok: false` (a restart that did not occur, a child program that
+// stopped with a code or by a signal, an install with a failed agent). Each of them must exit non-zero, or a
+// script and an agent read a failed command as done.
+// With --json, stdout must be JSON in each case, so a thrown error is a JSON result there too. stderr always
+// has the line for a person.
+let jsonOutput = false;
 try {
-  const { runLoopCli } = await import('./loop-cli.mjs');
-  await runLoopCli();
+  const { runLoopCli, exitCodeForCliResult, parseLoopCliArgs } = await import('./loop-cli.mjs');
+  jsonOutput = parseLoopCliArgs(process.argv.slice(2)).json === true;
+  const result = await runLoopCli();
+  const code = exitCodeForCliResult(result);
+  // `exitCode`, not `exit()`: the output that is still on its way to a pipe gets written first.
+  if (code !== 0 && !process.exitCode) process.exitCode = code;
 } catch (err) {
-  if (!supported) {
-    console.error(`Error: Loop needs Node.js ${minimum} or newer. This "node" is ${process.versions.node} (${process.execPath}).`);
-  } else {
-    console.error(`Error: ${err?.message || err}`);
-  }
-  process.exit(1);
+  const message = supported
+    ? String(err?.message || err)
+    : `Loop needs Node.js ${minimum} or newer. This "node" is ${process.versions.node} (${process.execPath}).`;
+  console.error(`Error: ${message}`);
+  if (!jsonOutput) process.exit(1);
+  process.stdout.write(`${JSON.stringify({ ok: false, error: message }, null, 2)}\n`, () => process.exit(1));
 }

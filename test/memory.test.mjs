@@ -11,6 +11,7 @@ import {
   MemoryStore,
   pickExternalMemoryTools,
 } from '../lib/memory.mjs';
+import { moveWaitingNotes, setMemoryProvider } from '../lib/memory-provider.mjs';
 import { startServer } from '../server.mjs';
 
 const frontendApi = 'https://loop-memory-test.clerk.accounts.dev';
@@ -201,7 +202,10 @@ test('Shared Memory end-to-end over MCP + REST: pinned turn-1 injection, per-age
   assert.match(secretAttempt.result.content[0].text, /Vault/i);
 
   // 3a. Unapproved agent-pinned memory must not enter startup instructions as a pinned note before owner approval
-  assert.equal(savedPayload.memory.pinnedBy, 'agent');
+  // An agent's pin is a request: the answer says it waits for the owner (P2-3).
+  assert.equal(savedPayload.pinned, false);
+  assert.equal(savedPayload.pinRequested, true);
+  assert.equal(savedPayload.memory.pinned, false);
   const initPending = await mcpCall(reader.token, 'initialize', {
     protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'reader', version: '1' },
   });
@@ -565,4 +569,48 @@ test('First-principles modes (local / external / off): anti-split-brain, live ro
   });
   assert.equal(saveOff.result.isError, true);
   assert.match(saveOff.result.content[0].text, /turned off/i);
+});
+
+test('notes go with the place of a scope: each one once, and never one that Loop keeps always in mind', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'loop-mem-move-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const memoryStore = new MemoryStore(dir);
+  const string = { type: 'string' };
+  const conn = {
+    id: 'hindsight',
+    tools: [
+      { name: 'recall', inputSchema: { properties: { query: string }, required: ['query'] } },
+      { name: 'retain', inputSchema: { properties: { text: string }, required: ['text'] } },
+    ],
+  };
+  const store = { get: async () => conn, update: async () => {} };
+  await memoryStore.save({ content: 'Always answer in short sentences, without long lists.', pinned: true, pinnedBy: 'owner' });
+  await memoryStore.save({ content: 'A note of the Sales profile that stays where it is now.', profile: 'sales' });
+  await memoryStore.save({ content: 'The "weekly" report goes out on Monday morning, before the call at nine.' });
+  await memoryStore.save({ content: 'Invoices go out on the first Monday of each month, never on a holiday.' });
+
+  const { body } = await setMemoryProvider({ store, memoryStore, scope: 'all', connectionId: 'hindsight' });
+  assert.equal(body.waiting, 2);
+  const there = [];
+  let answers = false;
+  const call = async (tool, args) => {
+    if (tool === 'recall') return { content: [{ type: 'text', text: JSON.stringify({ asked: args.query, found: there }) }] };
+    there.push(args.text);
+    if (!answers) throw new Error('timed out'); // it saved the note, and Loop does not know
+    return { content: [] };
+  };
+  const move = async () => (await moveWaitingNotes({ memoryStore, conn, call })).body;
+  assert.equal((await move()).left, 2);
+  answers = true;
+  assert.equal((await move()).moved, 2);
+  assert.equal(new Set(there).size, 2);
+  assert.equal(there.length, 2);
+  assert.equal((await memoryStore.list()).length, 2);
+
+  // A search that only says the question again is no proof that the note is there.
+  await memoryStore.save({ content: 'The office closes at six on Fridays, and the alarm goes on by itself at seven.', waitingFor: 'hindsight' });
+  await memoryStore.setMoving((await memoryStore.list({ query: 'office' }))[0].id, true);
+  there.length = 0;
+  assert.equal((await move()).moved, 1);
+  assert.equal(there.length, 1);
 });

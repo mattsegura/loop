@@ -144,6 +144,33 @@ test('without Retry-After each 429 in a row doubles the pause up to 60 s; a call
   assert.equal(gate.notePause('svc-b', 30_000), 30_000, 'a Retry-After sets the pause');
 });
 
+test('calls refused together count as one 429: a burst pauses as long as one call, the next 429 in a row doubles', async () => {
+  let now = 1_000_000;
+  const gate = new UpstreamGate({ now: () => now });
+  // Three calls are sent at the same moment; their 429s come back one after another.
+  const sentAt = now;
+  now += 150;
+  assert.equal(gate.notePause('svc-a', null, { sentAt }), 2_000);
+  now += 5;
+  assert.equal(gate.notePause('svc-a', null, { sentAt }), 1_995, 'a 429 of the same burst does not double the pause');
+  now += 5;
+  assert.equal(gate.notePause('svc-a', null, { sentAt }), 1_990);
+  // A call sent after the pause ended is a new 429 in a row.
+  now += 2_000;
+  assert.equal(gate.notePause('svc-a', null, { sentAt: now - 10 }), 4_000);
+
+  // Through run(): concurrent calls that all get a 429 result leave the first pause (2 s), not 8 s.
+  let t = 5_000_000;
+  const runGate = new UpstreamGate({ now: () => t });
+  const refused = { [UPSTREAM_HTTP_STATUS]: 429 };
+  const calls = [deferred(), deferred(), deferred()];
+  const running = calls.map((d) => runGate.run(KEYS, () => d.promise));
+  t += 150;
+  for (const d of calls) d.resolve(refused);
+  await Promise.all(running);
+  assert.equal(runGate.pausedForMs('svc-a'), 2_000);
+});
+
 test('an API result with HTTP 429 and Retry-After starts the pause of its key', async () => {
   const gate = new UpstreamGate();
   const limited = { content: [{ type: 'text', text: 'rate limited' }], isError: true };

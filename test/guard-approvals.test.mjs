@@ -18,7 +18,7 @@ import {
 import { startServer } from '../server.mjs';
 
 const PASSWORD = 'only-for-local-regression';
-const PIN = '246810';
+const PIN = '2468';
 const cleanups = [];
 afterEach(async () => {
   while (cleanups.length) {
@@ -384,6 +384,26 @@ async function setup({ elicitation = null } = {}) {
   return { base, api, bridge, call, send, connId, stub };
 }
 
+describe('An agent that repeats itself', () => {
+  it('is stopped at 200 same calls in one minute, until the owner lets it go on', async () => {
+    const { base, api, send, stub } = await setup();
+    for (let i = 0; i < 10; i += 1) await Promise.all(Array.from({ length: 20 }, () => send('again')));
+    assert.equal(stub.calls.length, 199);
+    const other = await send('something else');
+    assert.equal(other.isError, true);
+    assert.match(other.text, /Loop stopped you/);
+    assert.equal(stub.calls.length, 199);
+
+    const { stoppedAgents: [stopped] } = (await api('/api/approvals')).json;
+    assert.equal(stopped.agentName, 'Claude Code');
+    const route = `/api/approvals/needs/${stopped.id}`;
+    assert.equal((await request(`${base}${route}`, { method: 'DELETE' })).status, 401);
+    assert.equal((await api(route, 'DELETE')).status, 200);
+    assert.equal((await send('again')).isError, false);
+    assert.deepEqual((await api('/api/approvals')).json.stoppedAgents, []);
+  });
+});
+
 describe('Guard end to end', () => {
   it('runs a tool on Guard only after the Vault PIN, one time, and never from a text', async () => {
     const { base, api, bridge, send, connId, stub } = await setup();
@@ -413,7 +433,7 @@ describe('Guard end to end', () => {
       [`/api/approvals/${id}/approve`, undefined],
       [`/api/approvals/${id}/decide`, { decision: 'approve' }],
       [`/api/approvals/${id}/approve`, { password: PASSWORD }],
-      [`/api/approvals/${id}/approve`, { password: '999999' }],
+      [`/api/approvals/${id}/approve`, { password: '9999' }],
       [`/api/approvals/${id}/decide`, { decision: 'approve', alwaysAllow: 'tool', password: '' }],
     ]) {
       const res = await api(pathname, 'POST', body);
@@ -436,6 +456,37 @@ describe('Guard end to end', () => {
     assert.equal(next.json.status, 'approval_required');
     assert.notEqual(next.json.approvalId, id);
     assert.equal((await api('/api/policies')).json.policies.connections[connId], 'guard');
+    assert.equal(stub.calls.length, 1);
+  });
+
+  it('lets a call through after a no only with the PIN, and runs nothing by itself', async () => {
+    const { api, send, connId, stub } = await setup();
+    await api('/api/policies', 'PATCH', { connections: { [connId]: 'guard' } });
+    const id = (await send('one')).json.approvalId;
+    await api(`/api/approvals/${id}/deny`, 'POST');
+    assert.equal((await api(`/api/approvals/${id}/let`, 'POST')).json.code, 'guard_password');
+    assert.equal((await api(`/api/approvals/${id}/let`, 'POST', { password: PASSWORD })).json.code, 'guard_password');
+    assert.equal((await send('one', { approvalId: id })).json.status, 'approval_denied');
+    const yes = await api(`/api/approvals/${id}/let`, 'POST', { password: PIN });
+    assert.deepEqual([yes.status, yes.json.approval.status], [200, 'approved']);
+    assert.equal(stub.calls.length, 0);
+    assert.equal((await send('two')).json.status, 'approval_required');
+    assert.match((await send('one', { approvalId: id })).text, /sent one/, 'also with the id of the question that is over');
+    assert.equal((await send('one')).json.status, 'approval_required');
+    assert.equal(stub.calls.length, 1);
+  });
+
+  it('"always" for one agent never takes Guard off', async () => {
+    const { api, send, connId, stub } = await setup();
+    const key = `${connId}__send_note`;
+    await api('/api/policies', 'PATCH', { tools: { [key]: 'always_ask' } });
+    const { approvalId } = (await send('one')).json;
+    const yes = await api(`/api/approvals/${approvalId}/approve`, 'POST', { alwaysAllow: 'agent' });
+    assert.equal(yes.json.scope, 'agent');
+    assert.deepEqual((await api('/api/policies')).json.policies.tools, { [key]: 'always_ask' }, 'the other agents still ask');
+    assert.match((await send('two')).text, /sent two/);
+    await api('/api/policies', 'PATCH', { connections: { [connId]: 'guard' }, tools: { [key]: null } });
+    assert.equal((await send('three')).json.guard, true);
     assert.equal(stub.calls.length, 1);
   });
 
@@ -485,7 +536,7 @@ describe('Guard end to end', () => {
       const none = await api('/api/policies', 'PATCH', patch);
       assert.equal(none.status, 403);
       assert.equal(none.json.code, 'guard_password');
-      const wrong = await api('/api/policies', 'PATCH', { ...patch, password: '999999' });
+      const wrong = await api('/api/policies', 'PATCH', { ...patch, password: '9999' });
       assert.equal(wrong.status, 403);
       assert.equal(wrong.json.error, 'Wrong PIN.');
     }
@@ -493,7 +544,7 @@ describe('Guard end to end', () => {
     const saved = await api('/api/policies', 'PATCH', { connections: { [connId]: 'always_ask' }, password: PIN });
     assert.equal(saved.status, 200);
     assert.equal(saved.json.policies.connections[connId], 'always_ask');
-    assert.equal(JSON.stringify(saved.json).includes(PIN), false);
+    assert.equal(JSON.stringify(saved.json).includes(`"${PIN}"`), false);
 
     await api('/api/vault', 'POST', { key: 'NOTE_A', value: 'a private line', type: 'note', approval: 'guard' });
     for (const body of [{ approval: 'auto' }, { approval: 'inherit' }]) {
@@ -519,7 +570,7 @@ describe('Guard end to end', () => {
     const { approvalId } = (await send('one')).json;
     let last = null;
     for (let i = 0; i < 12 && last?.status !== 429; i += 1) {
-      last = await api(`/api/approvals/${approvalId}/approve`, 'POST', { password: String(100000 + i) });
+      last = await api(`/api/approvals/${approvalId}/approve`, 'POST', { password: String(1000 + i) });
     }
     assert.equal(last.status, 429);
     assert.equal((await api(`/api/approvals/${approvalId}`)).json.approval.status, 'pending');

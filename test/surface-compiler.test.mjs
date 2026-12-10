@@ -236,7 +236,7 @@ async function surfaceOf(bot) {
     extensions: hello.capabilities?.extensions || {},
     names: tools.map((tool) => tool.name),
     searchTypes: typesOf('loop__search'),
-    saveTypes: typesOf('loop__save'),
+    saveTypes: typesOf('loop__write'),
   };
 }
 
@@ -346,7 +346,7 @@ test('what an app sees of Loop', { timeout: 120_000 }, async (t) => {
     const LINES = {
       services: /Echo service/,
       skills: /weekly-report/,
-      memory: /Memory is the user’s source of truth/,
+      memory: /Memory holds the user’s facts and preferences/,
       pinned: /Always answer in short lines/,
       capture: /Vault capture action/,
     };
@@ -420,7 +420,7 @@ test('what an app sees of Loop', { timeout: 120_000 }, async (t) => {
         const s = await surfaceOf(await loop.agent({ name: `Role ${label}`, ...role, modules }));
         checkNamedTools(label, s);
         const canReadMemory = role.memoryAccess !== 'none' && modules.memory !== false;
-        assert.equal(/Memory is the user’s source of truth/.test(s.text), canReadMemory, `${label}\n${s.text}`);
+        assert.equal(/Memory holds the user’s facts and preferences/.test(s.text), canReadMemory, `${label}\n${s.text}`);
         const expectedRead = canReadMemory ? MEMORY_READ : [];
         assert.deepEqual(MEMORY_READ.filter((type) => s.searchTypes.includes(type)), expectedRead, `${label}: search`);
         const writes = canReadMemory && role.memoryAccess === 'read_write' ? MEMORY_WRITE : [];

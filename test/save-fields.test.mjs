@@ -11,11 +11,11 @@ import { fileURLToPath } from 'node:url';
 
 import { startServer } from '../server.mjs';
 import { addStubConnection, startStubTools } from './fixtures/stub-tools.mjs';
-import { projectNames } from '../lib/profiles.mjs';
+import { profileNames } from '../lib/profiles.mjs';
 import { checkedActions, saveDataText, shownFields, unknownSaveFields } from '../lib/save-fields.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const SHOWN_TYPES = ['connection', 'skill', 'profile', 'agent', 'memory', 'api_key', 'invite'];
+const SHOWN_TYPES = ['connection', 'skill', 'profile', 'agent', 'memory', 'api_key', 'invite', 'job_default'];
 
 /* ---------------- the table ---------------- */
 
@@ -131,15 +131,17 @@ function balanced(text, open) {
   return null;
 }
 
-test('every loop__save example in the skills and in the answers of Loop uses fields that Loop keeps', async () => {
+test('every loop__write/loop__save example in the skills and in the answers of Loop uses fields that Loop keeps', async () => {
   const files = [];
   for (const dir of await readdir(path.join(ROOT, 'skills'))) files.push(path.join('skills', dir, 'SKILL.md'));
   for (const name of await readdir(path.join(ROOT, 'lib'))) if (name.endsWith('.mjs')) files.push(path.join('lib', name));
+  for (const name of await readdir(path.join(ROOT, 'lib', 'mcp'))) if (name.endsWith('.mjs')) files.push(path.join('lib', 'mcp', name));
+  for (const name of await readdir(path.join(ROOT, 'lib', 'mcp', 'handlers'))) if (name.endsWith('.mjs')) files.push(path.join('lib', 'mcp', 'handlers', name));
   let seen = 0;
   for (const file of files) {
     const text = await readFile(path.join(ROOT, file), 'utf8').catch(() => '');
-    for (const call of text.matchAll(/loop__save\(\{/g)) {
-      const literal = balanced(text, call.index + 'loop__save('.length);
+    for (const call of text.matchAll(/loop__(?:write|save)\(\{/g)) {
+      const literal = balanced(text, call.index + call[0].length - 1);
       if (!literal) continue;
       const dataAt = literal.search(/["']?data["']?\s*:\s*\{/);
       const data = dataAt === -1 ? null : balanced(literal, literal.indexOf('{', dataAt));
@@ -217,32 +219,35 @@ async function localLoop(t, { withStub = false, ...options } = {}) {
   return { srv, home, api, agent, utilsId };
 }
 
-test('the tool says "profile" and shows the shape of every nested field', async (t) => {
+test('the tool says "profile" and exposes compact schemas with on-demand loop__inspect({ type: "schema" })', async (t) => {
   const loop = await localLoop(t);
   const agent = await loop.agent();
   const tools = await agent.tools();
-  const save = tools.find((tool) => tool.name === 'loop__save');
+  const write = tools.find((tool) => tool.name === 'loop__write');
+  const handoff = tools.find((tool) => tool.name === 'loop__handoff');
   const search = tools.find((tool) => tool.name === 'loop__search');
-  assert.ok(save.inputSchema.properties.type.enum.includes('profile'));
-  assert.ok(save.inputSchema.properties.items);
+  assert.ok(write.inputSchema.properties.type.enum.includes('profile'));
+  assert.ok(write.inputSchema.properties.items);
+  assert.ok(handoff.inputSchema.properties.action.enum.includes('preview_profile_install'));
   assert.ok(search.inputSchema.properties.type.enum.includes('profiles'));
 
-  const data = save.inputSchema.properties.data.description;
+  const data = write.inputSchema.properties.data.description;
   for (const shape of [
-    'repositoryUrl?',
-    'tools?: [{ connectionId, toolName? }]',
-    'action install takes { bundle?, link? }',
-    'memory { content, title?, key?, profile?, pinned?',
-    'one Markdown note: a fact, a preference or a decision, never a secret',
-    'skill { name, description, content, projects?, needs?, pinned?',
-    'invite { inviterName?, slug?',
+    'memory { content, title?, key?, profile?, kind?, tags?, append? }',
+    'skill { name, description, content, profiles? }',
+    'profile { name, description? }',
+    'loop__inspect({ type: "schema", id: "<type>" })',
   ]) assert.ok(data.includes(shape), shape);
-  assert.match(save.inputSchema.properties.action.description, /data\.connections: \["<connection_id>"\]/);
+
+  // Full nested field shapes are inspectable on demand via loop__inspect({ type: "schema" }).
+  const profileSchema = await agent.call('loop__inspect', { type: 'schema', id: 'profile' });
+  assert.equal(profileSchema.isError, false);
+  assert.ok(profileSchema.json.schema.fields.includes('repositoryUrl'));
 
   // An agent that can only use memory gets the memory shape.
   const memoryOnly = await loop.agent({ name: 'Notes only', canManage: false });
-  const memorySave = (await memoryOnly.tools()).find((tool) => tool.name === 'loop__save');
-  assert.ok(memorySave.inputSchema.properties.data.description.includes('memory { content, title?, key?, profile?, pinned?'));
+  const memoryWrite = (await memoryOnly.tools()).find((tool) => tool.name === 'loop__write');
+  assert.ok(memoryWrite.inputSchema.properties.data.description.includes('content'));
 });
 
 test('a refused save writes nothing, and the answer names what to change', async (t) => {
@@ -287,24 +292,24 @@ test('"projects" puts a skill and a memory in a profile, and add_tools says what
 
   const skill = await agent.call('loop__save', { type: 'skill', data: { name: 'deploy-steps', description: 'How to deploy the site', content: '# Deploy\n\n1. Run the check.', projects: ['work'] } });
   assert.equal(skill.isError, false, skill.text);
-  assert.deepEqual(skill.json.skill.projects, ['work']);
+  assert.deepEqual(skill.json.skill.profiles, ['work']);
   const memory = await agent.call('loop__save', { type: 'memory', data: { content: 'The work site deploys on Fridays.', profile: 'work' } });
   assert.equal(memory.isError, false, memory.text);
-  assert.equal(memory.json.memory.project, 'work');
+  assert.equal(memory.json.memory.profile, 'work');
 
   // Legacy "project" alias still targets that profile.
   const labelled = await agent.call('loop__save', { type: 'memory', data: { content: 'The work site uses a green theme.', project: 'Work' } });
   assert.equal(labelled.json.saved, true, labelled.text);
-  assert.equal(labelled.json.memory.project, 'work');
+  assert.equal(labelled.json.memory.profile, 'work');
   assert.equal((await agent.call('loop__search', { type: 'memory', profile: 'work', query: 'green theme' })).json.total, 1);
 
   // Updating a global memory with an explicit "profile" moves it, and profile: "all" moves it back to global.
   const global = await agent.call('loop__save', { type: 'memory', data: { content: 'The office closes at six.', profile: 'all' } });
-  assert.equal(global.json.memory.project, '');
+  assert.equal(global.json.memory.profile, '');
   const moved = await agent.call('loop__save', { type: 'memory', id: global.json.memory.id, data: { content: 'The office closes at six.', profile: 'work' } });
-  assert.equal(moved.json.memory.project, 'work');
+  assert.equal(moved.json.memory.profile, 'work');
   const backGlobal = await agent.call('loop__save', { type: 'memory', id: global.json.memory.id, data: { content: 'The office closes at six.', profile: 'all' } });
-  assert.equal(backGlobal.json.memory.project, '');
+  assert.equal(backGlobal.json.memory.profile, '');
 
   const noProject = await agent.call('loop__save', { type: 'profile', action: 'add_tools', data: { connections: [utilsId] } });
   assert.equal(noProject.isError, true);
@@ -313,7 +318,7 @@ test('"projects" puts a skill and a memory in a profile, and add_tools says what
   const wrongKey = await agent.call('loop__save', { type: 'profile', action: 'add_tools', id: 'work', data: { tools: [{ connection: utilsId, tool: 'calc' }] } });
   assert.equal(wrongKey.isError, true);
   assert.match(wrongKey.text, /It takes \{ connectionId, toolName\? \}/);
-  assert.deepEqual((await agent.call('loop__inspect', { type: 'profile', id: 'work' })).json.project.connections, []);
+  assert.deepEqual((await agent.call('loop__inspect', { type: 'profile', id: 'work' })).json.profile.connections, []);
 
   const whole = await agent.call('loop__save', { type: 'profile', action: 'add_tools', id: 'work', data: { connections: [utilsId] } });
   assert.equal(whole.isError, false, whole.text);
@@ -324,34 +329,21 @@ test('"projects" puts a skill and a memory in a profile, and add_tools says what
 
 test('an item for an agent has the new names only', () => {
   // The old name moves to the new name.
-  assert.deepEqual(projectNames({ id: 'm1', profiles: ['work'] }), { id: 'm1', projects: ['work'] });
-  assert.deepEqual(Object.keys(projectNames({ id: 'a1', profile: 'work', kind: 'other' })), ['id', 'project', 'kind']);
+  assert.deepEqual(profileNames({ id: 'm1', projects: ['work'] }), { id: 'm1', profiles: ['work'] });
+  assert.deepEqual(Object.keys(profileNames({ id: 'a1', project: 'work', kind: 'other' })), ['id', 'profile', 'kind']);
   // A store that gives both names keeps the value of the new name.
-  assert.deepEqual(projectNames({ id: 't1', profile: 'all', project: null }), { id: 't1', project: null });
-  assert.deepEqual(projectNames({ id: 's1', projects: ['work'], profiles: ['work'] }), { id: 's1', projects: ['work'] });
-  // A memory keeps its own "project" label beside the projects it is in.
-  assert.deepEqual(projectNames({ id: 'm2', project: 'site', profiles: ['work'] }), { id: 'm2', project: 'site', projects: ['work'] });
+  assert.deepEqual(profileNames({ id: 't1', project: 'all', profile: null }), { id: 't1', profile: null });
+  assert.deepEqual(profileNames({ id: 's1', projects: ['work'], profiles: ['work'] }), { id: 's1', profiles: ['work'] });
+  // The new names pass as they are.
+  assert.deepEqual(profileNames({ id: 'm2', profile: 'site', profiles: ['work'] }), { id: 'm2', profile: 'site', profiles: ['work'] });
   // Only the item itself: what the user or another server wrote inside stays as it is.
-  assert.deepEqual(projectNames({ id: 'c1', ui: { elements: { profile: { type: 'Card' } } } }), { id: 'c1', ui: { elements: { profile: { type: 'Card' } } } });
-  for (const other of [null, undefined, 'text', 3, ['profiles']]) assert.equal(projectNames(other), other);
+  assert.deepEqual(profileNames({ id: 'c1', ui: { elements: { project: { type: 'Card' } } } }), { id: 'c1', ui: { elements: { project: { type: 'Card' } } } });
+  for (const other of [null, undefined, 'text', 3, ['projects']]) assert.equal(profileNames(other), other);
   // A field with the name of a built-in property is a field like any other.
-  const odd = projectNames(JSON.parse('{"constructor":1,"toString":2,"__proto__":3,"profiles":["work"]}'));
-  assert.deepEqual(Object.keys(odd), ['constructor', 'toString', '__proto__', 'projects']);
+  const odd = profileNames(JSON.parse('{"constructor":1,"toString":2,"__proto__":3,"projects":["work"]}'));
+  assert.deepEqual(Object.keys(odd), ['constructor', 'toString', '__proto__', 'profiles']);
   assert.equal(Object.getPrototypeOf(odd), Object.prototype);
 });
-
-// The keys of an answer that hold the old word. A tool schema of another server is not Loop's text.
-function oldWordKeys(value, at = '', found = []) {
-  if (Array.isArray(value)) value.forEach((entry) => oldWordKeys(entry, `${at}[]`, found));
-  else if (value && typeof value === 'object') {
-    for (const [key, entry] of Object.entries(value)) {
-      if (key === 'inputSchema') continue;
-      if (/profile/i.test(key)) found.push(`${at}.${key}`);
-      oldWordKeys(entry, `${at}.${key}`, found);
-    }
-  }
-  return found;
-}
 
 test('profile save, enter, search, and inspect work across the 4-tool surface', async (t) => {
   const loop = await localLoop(t, { withStub: true });
@@ -376,28 +368,28 @@ test('profile save, enter, search, and inspect work across the 4-tool surface', 
   await saved('enter', { type: 'profile', action: 'enter', id: 'atlas' });
   await saved('add_tools', { type: 'profile', action: 'add_tools', data: { connections: [utilsId] } });
   const memory = await saved('memory', { type: 'memory', data: { content: 'Atlas deploys on Fridays.', key: 'atlas-deploy' } });
-  assert.equal(memory.memory.project, 'atlas');
+  assert.equal(memory.memory.profile, 'atlas');
   const skill = await saved('skill', { type: 'skill', data: { name: 'atlas-deploy', description: 'How to deploy Atlas safely', content: '# Deploy\n\n1. Check.\n2. Deploy.' } });
-  assert.deepEqual(skill.skill.projects, ['atlas']);
+  assert.deepEqual(skill.skill.profiles, ['atlas']);
   const note = await saved('vault note', { type: 'note', data: { key: 'atlas-note', value: 'not a secret', description: 'Atlas note' } });
-  assert.deepEqual(note.projects, ['atlas']);
+  assert.deepEqual(note.profiles, ['atlas']);
   const invited = await saved('agent invite', { type: 'agent', action: 'invite', data: { name: 'Helper', kind: 'other', project: 'atlas' } });
-  assert.equal(invited.project, 'atlas');
+  assert.equal(invited.profile, 'atlas');
   const shared = await saved('profile invite', { type: 'profile', action: 'invite', id: 'atlas', data: { name: 'Helper two' } });
-  assert.equal(shared.createdProject, false);
-  assert.equal(shared.project.id, 'atlas');
+  assert.equal(shared.createdProfile, false);
+  assert.equal(shared.profile.id, 'atlas');
   await saved('connection off', { type: 'connection', id: utilsId, data: { enabled: false } });
   await saved('connection on', { type: 'connection', id: utilsId, data: { enabled: true } });
 
-  for (const type of ['all', 'tools', 'connections', 'skills', 'memory', 'vault', 'profiles']) {
+  for (const type of ['all', 'tools', 'connections', 'catalog', 'skills', 'memory', 'vault', 'profiles', 'status']) {
     const plain = await call('loop__search', { type });
     assert.equal(plain.isError, false, `search ${type}: ${plain.text}`);
     const queried = await call('loop__search', { type, query: 'atlas deploy' });
     assert.equal(queried.isError, false, `search ${type} query: ${queried.text}`);
   }
   const found = (await agent.call('loop__search', { type: 'connections' })).json;
-  assert.equal(found.project, 'atlas');
-  assert.ok(found.connections.find((row) => row.id === utilsId).projects.includes('atlas'));
+  assert.equal(found.profile, 'atlas');
+  assert.ok(found.connections.find((row) => row.id === utilsId).profiles.includes('atlas'));
 
   for (const [type, id] of [['profile', undefined], ['profile', 'atlas'], ['connection', utilsId], ['skill', 'atlas-deploy'], ['memory', 'atlas-deploy']]) {
     const answer = await call('loop__inspect', { type, ...(id ? { id } : {}) });
@@ -419,7 +411,7 @@ test('profiles search and legacy projects alias both report active profile and p
   const alias = (await agent.call('loop__search', { type: 'projects' })).json;
   assert.equal(alias.activeProfile, 'atlas');
   assert.deepEqual(alias.profiles.map((row) => row.id), ['atlas']);
-  assert.equal((await agent.call('loop__inspect', { type: 'profile' })).json.activeProject, 'atlas');
+  assert.equal((await agent.call('loop__inspect', { type: 'profile' })).json.activeProfile, 'atlas');
 });
 
 async function catalogServer(t, toolName = 'search_tools') {
@@ -450,31 +442,35 @@ test('for an app that is not connected, Loop names a connected catalog before a 
   const loop = await localLoop(t);
   const agent = await loop.agent();
 
-  const before = await agent.call('loop__search', { type: 'connections', query: 'gmail' });
+  const before = await agent.call('loop__search', { type: 'connections', query: 'clickup' });
   assert.match(before.json.hint, /that app is not connected\. Prefer an app’s official hosted OAuth MCP server/);
 
   const added = await loop.api('/api/mcps', { body: { name: 'App hub', transport: 'http', url: await catalogServer(t) } });
   assert.equal(added.status, 201, added.text);
   const tool = `${added.json.mcp.id}__search_tools`;
 
-  const after = await agent.call('loop__search', { type: 'connections', query: 'gmail' });
+  const after = await agent.call('loop__search', { type: 'connections', query: 'clickup' });
   assert.equal(after.json.noNameMatch, true, after.text);
   assert.ok(after.json.hint.includes('that app is not connected'), after.json.hint);
   assert.ok(after.json.hint.includes(`App hub is connected and reaches many apps: look for the app there first with loop__run({ tool: "${tool}" }).`), after.json.hint);
   assert.ok(after.json.hint.includes('Prefer an app’s official hosted OAuth MCP server'), after.json.hint);
 
-  const several = await agent.call('loop__search', { type: 'connections', queries: ['gmail', 'notion'] });
+  const several = await agent.call('loop__search', { type: 'connections', queries: ['clickup', 'monday'] });
   assert.ok(several.json.hint.includes(`loop__run({ tool: "${tool}" })`), several.json.hint);
+
+  // For an app that Loop can add by its name, the catalog comes first too.
+  const listed = (await agent.call('loop__search', { type: 'connections', query: 'gmail' })).json.hint;
+  assert.match(listed, /App hub is connected and reaches many apps.+ Loop can add Gmail.+Add Composio first/);
 
   // An agent that cannot add a Connection still hears about the catalog.
   const reader = await loop.agent({ name: 'Reader', canManage: false, memoryAccess: 'none' });
-  const readerHint = (await reader.call('loop__search', { type: 'connections', query: 'gmail' })).json.hint;
+  const readerHint = (await reader.call('loop__search', { type: 'connections', query: 'clickup' })).json.hint;
   assert.ok(readerHint.includes(`loop__run({ tool: "${tool}" })`), readerHint);
 
   // Loop cannot know which catalog has the app, so it names each one.
   const second = await loop.api('/api/mcps', { body: { name: 'Data market', transport: 'http', url: await catalogServer(t, 'find_tools') } });
   assert.equal(second.status, 201, second.text);
-  const both = (await agent.call('loop__search', { type: 'connections', query: 'gmail' })).json.hint;
+  const both = (await agent.call('loop__search', { type: 'connections', query: 'clickup' })).json.hint;
   assert.ok(both.includes('App hub and Data market are connected and reach many apps: look for the app in each of them first with loop__run'), both);
   assert.ok(both.includes(`"${tool}"`) && both.includes(`"${second.json.mcp.id}__find_tools"`), both);
 });
@@ -538,21 +534,21 @@ test('projects support repositoryUrl, ?project= URLs, and batch loop__save items
   assert.equal(batch.json.batch, true);
   assert.equal(batch.json.completed, 3);
   assert.equal(batch.json.failed, 0);
-  assert.equal(batch.json.results[0].result.project.repositoryUrl, 'git@github.com:acme/lumadial.git');
+  assert.equal(batch.json.results[0].result.profile.repositoryUrl, 'git@github.com:acme/lumadial.git');
   assert.match(batch.json.results[0].result.mcpUrl, /\?project=lumadial$/);
   assert.match(batch.json.results[0].result.dashboardUrl, /\?project=lumadial$/);
 
-  // Legacy type "project" also returns the normalized `project` key.
+  // Legacy type "project" also returns the one name of the tools: `profile`.
   const legacySave = await agent.call('loop__save', { type: 'project', id: 'lumadial', data: { description: 'Voice platform' } });
   assert.equal(legacySave.isError, false, legacySave.text);
-  assert.equal(legacySave.json.project.description, 'Voice platform');
-  assert.equal('profile' in legacySave.json, false);
+  assert.equal(legacySave.json.profile.description, 'Voice platform');
+  assert.equal('project' in legacySave.json, false);
 
   // inspect, enter, profiles search, and REST /api/memory?project= all expose repositoryUrl and profile scoping.
   const inspected = await agent.call('loop__inspect', { type: 'profile', id: 'lumadial' });
-  assert.equal(inspected.json.project.repositoryUrl, 'git@github.com:acme/lumadial.git');
+  assert.equal(inspected.json.profile.repositoryUrl, 'git@github.com:acme/lumadial.git');
   const entered = await agent.call('loop__save', { type: 'profile', action: 'enter', id: 'lumadial' });
-  assert.equal(entered.json.project.repositoryUrl, 'git@github.com:acme/lumadial.git');
+  assert.equal(entered.json.profile.repositoryUrl, 'git@github.com:acme/lumadial.git');
   const listed = await agent.call('loop__search', { type: 'profiles', query: 'github.com:acme' });
   assert.equal(listed.json.profiles.length, 1);
   assert.equal(listed.json.profiles[0].repositoryUrl, 'git@github.com:acme/lumadial.git');

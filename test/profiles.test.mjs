@@ -18,9 +18,12 @@ import {
   normalizeProfileTag,
   stripProfileFromItemProfiles,
 } from '../lib/profiles.mjs';
+import { buildProfileBundle, scanBundleLeaks } from '../lib/profile-export.mjs';
+import { applyProfileInstall, olderCopyOf, parseBundle, scanBundleText } from '../lib/profile-import.mjs';
+import { historyOf, undoChange } from '../lib/profile-undo.mjs';
 import { LoopStore } from '../lib/store.mjs';
 import { Vault } from '../lib/vault.mjs';
-import { MemoryStore } from '../lib/memory.mjs';
+import { MemoryStore, PEM_END_PRIVATE_KEY_RE, PEM_PRIVATE_KEY_RE } from '../lib/memory.mjs';
 import { SkillStore, hashSkillTree } from '../lib/skills.mjs';
 import { McpOAuthServer } from '../lib/mcp-oauth.mjs';
 import { startServer } from '../server.mjs';
@@ -174,6 +177,52 @@ describe('Profiles helpers (unit)', () => {
     assert.equal(itemEditableInProfile({ profiles: ['client-a'] }, 'work'), false);
     assert.equal(itemEditableInProfile({ profiles: ['client-a', 'work'] }, 'work'), false);
     assert.equal(itemEditableInProfile({}, 'work'), false);
+  });
+
+  it('scrubs and detects multi-line PEM private keys across profile export, leak scan, and bundle import', async () => {
+    const pemBody = 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtestBodyLine';
+    const pem = [
+      '-----BEGIN RSA PRIVATE KEY-----',
+      pemBody,
+      'SECONDLINEOFPRIVATEKEYMATERIAL1234567890',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+
+    assert.equal(new RegExp(PEM_PRIVATE_KEY_RE.source).test(pem), true);
+    assert.equal(PEM_END_PRIVATE_KEY_RE.test('-----END RSA PRIVATE KEY-----'), true);
+
+    const { bundle, receipt } = await buildProfileBundle({
+      profile: {
+        id: 'ops',
+        name: 'Ops',
+        description: 'Ops profile',
+        instructions: `Before\n${pem}\nAfter`,
+      },
+      skills: [{
+        id: 'deploy',
+        name: 'Deploy',
+        description: 'Deploy app',
+        profiles: ['ops'],
+        content: `---\nname: Deploy\n---\nKey:\n${pem}\nDone.`,
+      }],
+    });
+
+    const serialized = JSON.stringify(bundle);
+    assert.equal(serialized.includes(pemBody), false);
+    assert.equal(serialized.includes('SECONDLINEOFPRIVATEKEYMATERIAL1234567890'), false);
+    assert.equal(serialized.includes('END RSA PRIVATE KEY'), false);
+    assert.ok(receipt.scrubbed.secretLines >= 2);
+    assert.equal(bundle.instructions.includes('[removed: looks like a secret]'), true);
+
+    assert.ok(scanBundleLeaks({ instructions: pem }).secrets >= 1);
+    assert.ok(scanBundleLeaks({ instructions: `${pemBody}\n-----END PRIVATE KEY-----` }).secrets >= 1);
+
+    const scanned = scanBundleText(`Header\n${pem}\nFooter`);
+    assert.equal(scanned.text.includes(pemBody), false);
+    assert.equal(scanned.text.includes('SECONDLINEOFPRIVATEKEYMATERIAL1234567890'), false);
+    assert.equal(scanned.text.includes('END RSA PRIVATE KEY'), false);
+    assert.equal(scanned.text, 'Header\n[removed: looks like a secret]\nFooter');
+    assert.ok(scanned.flags.some((f) => f.code === 'secret_shape' && f.level === 'red'));
   });
 });
 
@@ -410,6 +459,60 @@ describe('LoopStore Profiles CRUD (unit)', () => {
       () => store.updateSettings({ defaultProfile: 'unknown-profile' }, { knownProfilesOnly: true }),
       (err) => err.status === 400 && /unknown profile/i.test(err.message),
     );
+  });
+
+  it('Undo of a change turns back only what is as the change left it, and no text is lost', async () => {
+    const loop = { store, skillStore: new SkillStore(dir, { bundledDir: null }) };
+    await store.createProfile({ name: 'Sales' });
+    await store.updateProfile('sales', { instructions: 'First' });
+    await store.updateProfile('sales', { instructions: 'Second' });
+    const [change] = await historyOf(loop, 'sales');
+    assert.equal(change.undo, true);
+
+    await undoChange(loop, 'sales', change.id);
+    assert.equal((await store.getProfile('sales')).instructions, undefined); // both edits were one change
+    const [back] = await historyOf(loop, 'sales');
+    await undoChange(loop, 'sales', back.id);
+    assert.equal((await store.getProfile('sales')).instructions, 'Second');
+    await assert.rejects(() => undoChange(loop, 'sales', back.id), { status: 409 });
+
+    const app = await store.add({ name: 'Mail', transport: 'http', url: 'https://mail.example.com/mcp', profiles: ['sales', 'ops'] });
+    const [added] = await historyOf(loop, 'sales');
+    await undoChange(loop, 'sales', added.id);
+    assert.deepEqual((await store.get(app.id)).profiles, ['all', 'ops']);
+  });
+
+  it('An update from a link brings what its author changed, keeps what the owner did, and Undo turns it back', async () => {
+    const skillStore = new SkillStore(dir, { bundledDir: null });
+    const loop = { store, skillStore, vault: { list: async () => [] }, readinessOf: () => ({ ready: true }), confirm: { reviewed: true } };
+    const apps = [];
+    for (const name of ['mail', 'chat']) apps.push(await store.add({ name, transport: 'http', url: `https://${name}.example.com/mcp` }));
+    const copyWith = (app, greeting) => parseBundle({
+      schema: 'loop.profile.v1',
+      share: 'a'.repeat(32),
+      profile: { name: 'Sales' },
+      connections: [{ ref: 'c1', kind: 'remote', name: app, remote: { transport: 'http', url: `https://${app}.example.com/mcp` } }],
+      skills: [['greet', greeting], ['part', 'Bye']].map(([id, content]) => ({ id, name: id, content })),
+    });
+    const now = async () => ({
+      apps: (await store.list()).filter((app) => app.profiles.includes('sales')).map((app) => app.name),
+      greet: /Hello/.test((await skillStore.get('greet')).content),
+      part: /Cheers/.test((await skillStore.get('part')).content),
+    });
+    await applyProfileInstall({ bundle: copyWith('mail', 'Hi'), ...loop });
+    await skillStore.saveSkillMarkdown('part', { name: 'part', content: 'Cheers' });
+    const mine = await now();
+    assert.deepEqual(mine, { apps: ['mail'], greet: false, part: true });
+
+    const bundle = copyWith('chat', 'Hello');
+    const into = olderCopyOf(bundle, await store.listProfileRecords());
+    const { id } = await store.history.asOne(into, 'took the new version', () => applyProfileInstall({ bundle, into, ...loop }));
+    assert.deepEqual(await now(), { apps: ['chat'], greet: true, part: true });
+    assert.equal(olderCopyOf(bundle, await store.listProfileRecords()), '');
+
+    await undoChange(loop, into, id);
+    assert.deepEqual(await now(), mine);
+    assert.equal(olderCopyOf(bundle, await store.listProfileRecords()), 'sales');
   });
 });
 
@@ -1050,7 +1153,7 @@ describe('Profiles end-to-end (HTTP + MCP + OAuth)', () => {
       },
     });
     assert.equal(savedWorkSkill.isError, false);
-    assert.deepEqual(savedWorkSkill.parsed.skill.projects, ['work']);
+    assert.deepEqual(savedWorkSkill.parsed.skill.profiles, ['work']);
 
     const savedClientSkill = await callTool(defaultAgent.token, 'loop__save', {
       type: 'skill',
@@ -1127,12 +1230,12 @@ describe('Profiles end-to-end (HTTP + MCP + OAuth)', () => {
 
     // 7. Strict MCP visibility for workAgent (even if ?profile=all or ?profile=client-a is passed!)
     const workTools = (await rpc(workAgent.token, 'tools/list')).json.result.tools.map((t) => t.name);
-    assert.deepEqual(workTools, ['loop__search', 'loop__inspect', 'loop__run', 'loop__save']);
+    assert.deepEqual(workTools, ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__write', 'loop__handoff']);
 
     for (const query of ['', '?profile=all', '?profile=client-a']) {
       const conns = await callTool(workAgent.token, 'loop__search', { type: 'connections' }, query);
       assert.equal(conns.isError, false);
-      assert.equal(conns.parsed.project, 'work');
+      assert.equal(conns.parsed.profile, 'work');
       assert.deepEqual(
         conns.parsed.connections.map((c) => c.id),
         [workConn.id],
@@ -1346,7 +1449,7 @@ describe('Profiles end-to-end (HTTP + MCP + OAuth)', () => {
       },
     });
     assert.equal(autoMem.isError, false);
-    assert.equal(autoMem.parsed.memory.project, 'work');
+    assert.equal(autoMem.parsed.memory.profile, 'work');
 
     const autoSkill = await callTool(workAgent.token, 'loop__save', {
       type: 'skill',
@@ -1359,7 +1462,7 @@ describe('Profiles end-to-end (HTTP + MCP + OAuth)', () => {
       },
     });
     assert.equal(autoSkill.isError, false);
-    assert.deepEqual(autoSkill.parsed.skill.projects, ['work']);
+    assert.deepEqual(autoSkill.parsed.skill.profiles, ['work']);
 
     const autoSecret = await callTool(workAgent.token, 'loop__save', {
       type: 'api_key',
@@ -1371,7 +1474,7 @@ describe('Profiles end-to-end (HTTP + MCP + OAuth)', () => {
       },
     });
     assert.equal(autoSecret.isError, false);
-    assert.deepEqual(autoSecret.parsed.projects, ['work']);
+    assert.deepEqual(autoSecret.parsed.profiles, ['work']);
 
     // Verify complete invisibility to clientAgent & client-a REST filters
     const clientMems = await callTool(clientAgent.token, 'loop__search', { type: 'memory' });
@@ -1508,14 +1611,14 @@ describe('Profiles end-to-end (HTTP + MCP + OAuth)', () => {
       '?profile=all',
     );
     assert.equal(oauthConns.isError, false);
-    assert.equal(oauthConns.parsed.project, 'work');
+    assert.equal(oauthConns.parsed.profile, 'work');
     assert.deepEqual(
       oauthConns.parsed.connections.map((c) => c.id),
       [workConn.id],
     );
 
     const oauthMems = await callTool(tokenJson.access_token, 'loop__search', { type: 'memory' });
-    assert.ok(oauthMems.parsed.memories.every((m) => m.project === 'work'));
+    assert.ok(oauthMems.parsed.memories.every((m) => m.profile === 'work'));
     assert.ok(!oauthMems.parsed.memories.some((m) => m.key === 'client-mem'));
     assert.equal(
       (await callTool(tokenJson.access_token, 'loop__inspect', { type: 'connection', id: clientConn.id })).isError,
@@ -1628,12 +1731,15 @@ describe('Profiles end-to-end (HTTP + MCP + OAuth)', () => {
     assert.deepEqual(deleted.json, {
       deleted: true,
       id: 'sandbox-team',
+      undo: deleted.json.undo,
       disabledAgents: [bound.agent.id],
       updatedConnections: 1,
       updatedSkills: 1,
       updatedMemories: 0,
       updatedSecrets: 1,
     });
+
+    assert.match(deleted.json.undo, /^rem_[0-9a-f]{24}$/);
 
     // defaultProfile reset to 'all'
     const afterProfiles = await api('/api/profiles');

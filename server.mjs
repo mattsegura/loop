@@ -1,22 +1,25 @@
 #!/usr/bin/env node
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
 import { connectionReadiness } from './lib/connection-readiness.mjs';
+import { vaultCover } from './lib/mcp/handlers/shared.mjs';
 import { listNamedActionsForConnection, publicNamedAction } from './lib/named-actions.mjs';
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, watch } from 'node:fs';
 import { access, constants as fsConstants } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { LOOP, YOU, runAs } from './lib/actor.mjs';
 import { parseLoopHost, parseLoopPort } from './lib/json-file-store.mjs';
 import { Vault, defaultDataDir, requireHostedVaultKek } from './lib/vault.mjs';
+import { CAPTURE_KEY_RE } from './lib/vault-intake.mjs';
 import { readBackupStatus } from './lib/backup-status.mjs';
 import { AGENT_KINDS, LoopStore, isToolEnabled } from './lib/store.mjs';
 import { ConnectionPool } from './lib/mcp-client.mjs';
 import { executeApiTransportTool } from './lib/api-transports.mjs';
 import { createCredentialRefreshService } from './lib/credential-refresh.mjs';
 import { runLentTool, isTokenRejected, rpcError } from './lib/mcp-server.mjs';
-import { approvedAddedBy, isNamePending } from './lib/context-names.mjs';
+import { approvedAddedBy, isNamePending, memoryPinnedBy } from './lib/context-names.mjs';
 import { InspectorTraceStore } from './lib/mcp-inspector.mjs';
 import { finishOAuthFlow, startOAuthFlow } from './lib/oauth.mjs';
 import { inferAgentKind, McpOAuthServer } from './lib/mcp-oauth.mjs';
@@ -30,6 +33,7 @@ import { ActivityLog } from './lib/activity.mjs';
 import { ClientRegistry } from './lib/clients.mjs';
 import {
   agentTokenVaultKey,
+  computerNameOf,
   extractBearerToken,
   findAgentByToken,
   generateAgentToken,
@@ -38,7 +42,6 @@ import {
   issueAgentToken,
   publicAgent,
 } from './lib/agents.mjs';
-import { agentHookStatus } from './lib/agent-hooks.mjs';
 import {
   guardRequest,
   hasExplicitBearerHeader,
@@ -59,7 +62,8 @@ import { SearchIndex } from './lib/search-index.mjs';
 import { assertPersonalStoredConnection } from './lib/personal-upstreams.mjs';
 import { buildSelfIdentity, createOutboundPolicy } from './lib/outbound-policy.mjs';
 import { admitConnectionWrite } from './lib/connection-admission.mjs';
-import { LogoStore } from './lib/logos.mjs';
+import { nameAccount } from './lib/connection-whose.mjs';
+import { AppPictures, LogoStore } from './lib/logos.mjs';
 import { credentialChangeNeeds } from './lib/credential-modes.mjs';
 import { discoverConnectedLocalAgents } from './lib/importers.mjs';
 import { SkillStore } from './lib/skills.mjs';
@@ -85,7 +89,11 @@ import {
   readRawBody,
   resolveLoopPublicOrigin,
   sendJson,
+  sendJsonPacked,
+  wantsMarkdown,
 } from './lib/http/transport.mjs';
+import { serverFaultBody, serverFaultOf } from './lib/server-faults.mjs';
+import { hostPlaceOf, withHostPlace } from './lib/host-place.mjs';
 import { logger } from './lib/http/logger.mjs';
 import {
   currentLoopVersion,
@@ -103,8 +111,19 @@ import { handleMemoryAndProfilesRoute } from './lib/routes/memory-and-profiles.m
 import { createResultSpill } from './lib/mcp/result-spill.mjs';
 import { SpillStore } from './lib/mcp/spill-store.mjs';
 import { handleConnectionsAndSkillsRoute } from './lib/routes/connections-and-skills.mjs';
-import { handleVaultAndSettingsRoute } from './lib/routes/vault-and-settings.mjs';
+import { handleVaultAndSettingsRoute, isProtectedVaultItem } from './lib/routes/vault-and-settings.mjs';
+import { handleCardMakerRoute } from './lib/routes/card-maker.mjs';
+import { handleOnePasswordRoute, onePasswordState } from './lib/routes/one-password.mjs';
+import { OnePassword, sourceError } from './lib/one-password.mjs';
 import { handleInspectorRoute } from './lib/routes/inspector.mjs';
+import { handleRemovedRoute } from './lib/routes/removed.mjs';
+import { handlePublicShare, handleShareLinksRoute } from './lib/routes/share-links.mjs';
+import { handleOnThisMacRoute } from './lib/routes/on-this-mac.mjs';
+import { handleSignInPlacesRoute } from './lib/routes/sign-in-places.mjs';
+import { handleDeleteLoopRoute } from './lib/routes/delete-loop.mjs';
+import { bringLoopBack, deletedLoop, staysOpen } from './lib/deleted-loop.mjs';
+import { ShareLinks, copyOf } from './lib/share-links.mjs';
+import { Undo } from './lib/undo.mjs';
 import {
   handleMcpOAuthPublicRoutes,
   handleOAuthClientAndCallbackRoutes,
@@ -166,11 +185,22 @@ import {
   handleWorkspaceMcpHttp,
   handleWorkspaceMcpWhoami,
 } from './lib/app/mcp-http.mjs';
+import { isMainModule } from './lib/main-module.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(here, 'public');
 
 // A workspace is a handler and its own stores, never another listening server.
+// What a page of Loop changes shows at once on each page that is open: the name of the live change, or null. The
+// routes of the agents, the skills, the notes and the profiles say it themselves.
+const LIVE_OF = { mcps: 'connections', vault: 'vault', policies: 'policies', settings: 'settings' };
+const ONLY_LOOKS = /\/(?:probe|test|start|reveal|code|capture)$/;
+function changedIn(method, pathname) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(method) || !pathname.startsWith('/api/') || ONLY_LOOKS.test(pathname)) return null;
+  const part = pathname.split('/')[2];
+  return Object.hasOwn(LIVE_OF, part) ? LIVE_OF[part] : null;
+}
+
 function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPort = null, sharedSearch = null) {
   let closed = false;
   const personal = !!id;
@@ -179,6 +209,11 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   // On a hosted Loop that is not public, the workspace of the person whose computer this is: it runs
   // local programs for work that the computer itself asks for (lib/owner-computer.mjs).
   const localPrograms = personal && sharedSearch?.ownerWorkspace?.() === id;
+  // The skill stub files of the agents on this computer, under the home folder that this server writes
+  // (opts.installerHome: an explicit `home` of startServer, else the account that runs Loop; lib/host-place.mjs).
+  const syncSkillStubs = () => import('./lib/skill-stubs.mjs')
+    .then(({ syncLocalSkillStubs }) => syncLocalSkillStubs(skillStore, hostPlaceOf(opts)))
+    .catch(() => {});
   const deploymentCapabilities =
     sharedSearch?.capabilities ||
     createDeploymentCapabilities({
@@ -206,7 +241,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   const getSelfIdentity = (activePort = null) =>
     buildSelfIdentity({ port: resolvePort(activePort), stdioPath: selfStdioPath });
   const getOutboundPolicy = (activePort = null) =>
-    createOutboundPolicy({ personal, localPrograms, selfIdentity: getSelfIdentity(activePort) });
+    createOutboundPolicy({ personal, hosted: Boolean(sharedSearch?.hosted), localPrograms, selfIdentity: getSelfIdentity(activePort) });
   const dynamicSelfIdentity = {
     get port() {
       return resolvePort();
@@ -219,6 +254,18 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     hosted: Boolean(sharedSearch?.hosted),
     ...(sharedSearch?.vaultKek !== undefined ? { kek: sharedSearch.vaultKek } : {}),
   });
+  const isHostedWorkspace = Boolean(personal || sharedSearch?.hosted);
+  // 1Password is a program on the computer of the owner: only that computer can ask it, as with every local program.
+  const onePassword = new OnePassword();
+  const onePasswordHere = () => !isHostedWorkspace || localProgramsAllowed(localPrograms);
+  vault.sources = {
+    async read(_source, ref) {
+      if (!onePasswordHere()) throw sourceError('elsewhere');
+      if ((await onePasswordState(vault)).off === true) throw sourceError('off');
+      return onePassword.read(ref);
+    },
+    known: (_source, ref) => onePassword.known(ref),
+  };
   const inNodeTest = process.execArgv.includes('--test');
   const store = new LoopStore(dataDir);
   // A deleted profile leaves no session inside it.
@@ -227,13 +274,13 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     await clients.leaveProject(project);
   };
   const skillStore = new SkillStore(dataDir, {
+    coverVersionSecrets: () => vaultCover(vault),
     ...(opts.bundledSkillsDir !== undefined ? { bundledDir: opts.bundledSkillsDir } : {}),
     personal,
     hosted: sharedSearch?.hosted,
     stripPaths: personal || sharedSearch?.hosted,
   });
   const memoryStore = new MemoryStore(dataDir);
-  const isHostedWorkspace = Boolean(personal || sharedSearch?.hosted);
   const activeMcpRequests = new Map(); // `${sessionId || '__stateless'}::${requestId}` -> { ac, agentId, cancelledByClient }
   // A running call of an Agent that the owner can stop (stopAgentsNow). A call by REST, by the legacy stream
   // or in a batch has no id that the client can cancel, so it gets a key of its own. Returns the release.
@@ -262,6 +309,10 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       });
     },
   });
+  store.beforeAgentGoes = (agentId) => {
+    approvalQueue.needsYou?.clear('agent_stuck', agentId, agentId);
+    return policyStore.deleteAgent(agentId);
+  };
   const agentPictures = new AgentPictureStore(dataDir);
   const approvalQueue = new ApprovalQueue({
     dir: dataDir,
@@ -338,11 +389,14 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     syncBroadcastTimer.unref?.();
   };
   // Connection logos are found in the background and cached here; a new one refreshes open dashboards.
-  const logos = new LogoStore(dataDir, { allowNetwork: !personal, allowLocalApps: !personal && process.platform === 'darwin' });
+  const logos = new LogoStore(dataDir, { hosted: Boolean(personal), allowLocalApps: !personal && process.platform === 'darwin' });
   const refreshLogos = (conns) => {
     const list = (Array.isArray(conns) ? conns : [conns]).filter(Boolean);
     if (!list.length) return;
     track(logos.resolveAll(list, { onChange: () => { if (!closed) scheduleConnectionsBroadcast(); } }).catch(() => {}));
+  };
+  const findWhose = (conn) => {
+    track(nameAccount(conn, { store, pool, vault }).then((name) => { if (name && !closed) scheduleConnectionsBroadcast(); }, () => {}));
   };
   const toolSetupStore = new ToolSetupStore(dataDir);
   const localInstallStore = new LocalInstallStore(dataDir);
@@ -379,6 +433,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       // Each account that runs on this computer is in the catalog that Loop gets (lib/loop-connect.mjs).
       if (updated) localConnect?.scheduleCatalog();
       refreshLogos(updated);
+      findWhose(updated);
       scheduleSearchReindex();
       if (posthog?.enabled && updated) {
         const failed = Boolean(updated.lastError || (Number(updated.syncFailures) || 0) > 0);
@@ -433,7 +488,10 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   // loop__inspect type "result" pages (lib/mcp/spill-store.mjs).
   const spillStore = new SpillStore(dataDir);
   pool.resultSpill = createResultSpill({ spillStore, env: opts.storageEnv || process.env });
-  vault.onWrite = () => pool.clearReadEvidence();
+  vault.onWrite = (before, after) => {
+    pool.clearReadEvidence();
+    store.history.secretsSaved(before, after);
+  };
   // Background token refresh and credential health (lib/credential-refresh.mjs): it renews OAuth tokens
   // before their end and writes what it finds to the connection record, so readiness reads the record
   // and Home calls no provider. It runs while this workspace is loaded.
@@ -483,6 +541,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   };
   const activity = new ActivityLog(dataDir, {
     writeMirror: !isHostedWorkspace,
+    keepsFacts: async () => (await store.getSettings()).activityFacts === true,
     onFirstToolCall: ({ agent, toolName }) => {
       posthog?.capture('mcp_agent_first_call', {
         workspaceId: wsAnalyticsKey,
@@ -560,6 +619,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   );
   const pendingInspectorElicitations = new Map(); // elicitId -> { resolve, timer }
   const owner = new OwnerAuth(dataDir);
+  const codeShownAt = new Map(); // the key of a login → when its one-time code was shown
   const background = new Set();
   const track = (promise) => {
     background.add(promise);
@@ -788,11 +848,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
 
   async function agentsPayload(activePort, endpoint) {
     let vaultError = false;
-    const hookEnvOpts = {
-      ...(opts.installerHome ? { home: opts.installerHome } : {}),
-      ...(opts.installerEnv ? { env: opts.installerEnv } : {}),
-    };
-    const [agents, connected, secrets, hookStatuses] = await Promise.all([
+    const [agents, connected, secrets] = await Promise.all([
       store.listAgents(),
       listConnectedApps(activePort),
       vault.list().catch((err) => {
@@ -800,9 +856,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
         vaultError = true;
         return [];
       }),
-      personal ? [] : agentHookStatus(hookEnvOpts).catch(() => []),
     ]);
-    const hookById = new Map(hookStatuses.map((h) => [h.id, h]));
     const profileData = await buildProfileRecords({
       store,
       skillStore,
@@ -815,12 +869,10 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     const nowMs = Date.now();
     for (const a of agents) {
       if (a.ephemeral && a.expiresAt && Date.parse(a.expiresAt) <= nowMs) continue;
-      const hook = hookById.get(a.kind) || null;
       list.push(
         publicAgent(a, {
           pictureUrl: await agentPictures.url(a),
           lastSeenAt: await activity.lastSeenFor(a.id),
-          ...(hook ? { hookInstalled: Boolean(hook.agentInstalled) } : {}),
         }),
       );
     }
@@ -1053,6 +1105,16 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     return existed;
   }
 
+  // The owner deleted this Loop (lib/deleted-loop.mjs): what runs, waits or is open in it ends now.
+  async function endEverything() {
+    stopAgentsNow((await store.listAgents()).map((agent) => agent.id), { reason: 'The owner deleted this Loop.' });
+    for (const approval of approvalQueue.listPending()) {
+      try { approvalQueue.deny(approval.id); } catch { /* it was decided meanwhile */ }
+    }
+    broadcastSse('settings', { at: Date.now() }); // the pages of who is signed out end with it
+    if (id) sharedSearch?.shutWorkspace?.(id);
+  }
+
   // The Agent of the key of a call, or null.
   const findAgentByKey = (token) => findAgentByToken(store, token);
 
@@ -1078,6 +1140,25 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
         });
       }
     : null;
+
+  // What was removed can come back for 30 days: each remove of the person or of an agent goes through it.
+  store.undo = new Undo({
+    store, memoryStore, skillStore, vault, policyStore, toolSetupStore, agentPictures, logos,
+    relayOf: (conn) => parseRelayUrl(conn?.url),
+    // An account of a computer: the next catalog of the computer keeps it again. False when the computer is gone.
+    relayBack: async (conn) => {
+      const parsed = relayAccountRemoved && parseRelayUrl(conn?.url);
+      return !parsed || sharedSearch.loopConnectServer.markRelayAccountRemoved(dataDir, parsed.deviceId, parsed.connId, { removed: false });
+    },
+    shareLinkGone: (kind, itemId, isGone) => sharedSearch?.shareLinks?.links.gone(id || 'local', kind, itemId, isGone),
+  });
+  const appIsBack = async (connId) => {
+    const conn = await store.get(connId);
+    const parsed = relayAccountRemoved && parseRelayUrl(conn?.url);
+    if (parsed) track(sharedSearch.loopConnectServer.requestDeviceCatalog(parsed.deviceId));
+    else if (conn && !conn.authRequired) track(syncInBackground(pool, [connId]));
+    localConnect?.scheduleCatalog?.();
+  };
 
   const notifyCatalogChange = (change = null) => {
     if (closed) return;
@@ -1106,10 +1187,8 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     if (toolsChanged) broadcastMcpNotification('notifications/tools/list_changed');
     if (resourcesChanged) broadcastMcpNotification('notifications/resources/list_changed');
     if (promptsChanged) broadcastMcpNotification('notifications/prompts/list_changed');
-    if (change.skillId && (!isHostedWorkspace || localPrograms) && process.env.LOOP_NO_AGENT_HOOKS !== '1') {
-      import('./lib/skill-stubs.mjs')
-        .then(({ syncLocalSkillStubs }) => syncLocalSkillStubs(skillStore))
-        .catch(() => {});
+    if (change.skillId && (!isHostedWorkspace || localPrograms) && process.env.LOOP_NO_SKILL_STUBS !== '1') {
+      syncSkillStubs();
     }
     if (
       toolsChanged === undefined &&
@@ -1132,7 +1211,8 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   const unsubscribeActivity = activity.subscribe((entry) => {
     broadcastSse('activity', { agentId: entry?.agentId || null, at: entry?.at || new Date().toISOString() });
   });
-  const unsubscribeMemory = memoryStore.subscribe(() => {
+  const unsubscribeMemory = memoryStore.subscribe(({ was, now }) => {
+    if (was || now) store.history.noteSaved(was, now);
     broadcastSse('memory', { at: Date.now() });
     scheduleSearchReindex();
   });
@@ -1185,8 +1265,10 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   // Each of these answers null to go on, or what to send back.
   async function guardSetupRefusal() {
     if (await owner.hasPin()) return null;
-    return { status: 409, body: { code: 'guard_no_password', error: 'Guard needs a Vault PIN. Set one up in Settings, under Security.' } };
+    return { status: 409, body: { code: 'guard_no_password', error: 'Guard needs a Vault PIN. Set one up in Settings, under Vault PIN.' } };
   }
+
+  const wrongPin = async () => ({ code: 'guard_password', error: 'Wrong PIN.', triesLeft: await owner.pinTriesLeft() });
 
   async function guardPasswordRefusal(body, target) {
     const refusal = await guardSetupRefusal();
@@ -1195,7 +1277,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     if (!password) return { status: 403, body: { code: 'guard_password', error: 'Enter your Vault PIN.' } };
     if (await owner.verifyVault(password)) return null;
     activity.record({ agentId: null, agentName: 'Owner (dashboard)', method: 'approval/approve', target, ok: false, error: 'wrong PIN' });
-    return { status: 403, body: { code: 'guard_password', error: 'Wrong PIN.' } };
+    return { status: 403, body: await wrongPin() };
   }
 
   /**
@@ -1233,22 +1315,24 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     const before = await vault.getMeta(key);
     const stepUpRefusal = await credentialGuardRefusal(before?.credential, body);
     if (stepUpRefusal) return stepUpRefusal;
-    const beforeMode = before ? vaultItemMode(await policyStore.get(), before) : null;
-    const protectedBefore = before && (
-      beforeMode === 'guard' ||
-      before.credential?.mode === 'delegated_step_up' ||
-      before.credential?.unreadable === true
-    );
+    const protectedBefore = isProtectedVaultItem(await policyStore.get(), before);
     const touchesSensitive =
       body.value !== undefined ||
+      body.otp !== undefined ||
       body.allowedSinks !== undefined ||
       body.kind !== undefined ||
       body.argBindings !== undefined ||
+      body.dayLimit !== undefined ||
       body.profiles !== undefined ||
       body.projects !== undefined;
     if (protectedBefore && touchesSensitive) {
       return guardPasswordRefusal(body, `vault:${key}`);
     }
+    // The PIN keeps every secret: without it, nobody replaces one, sends it to another place or lets it pay more.
+    const replaces = body.value === undefined
+      ? ['otp', 'allowedSinks', 'kind', 'argBindings', 'dayLimit'].some((field) => body[field] !== undefined)
+      : body.overwrite === true;
+    if (before && replaces && (await owner.hasPin())) return guardPasswordRefusal(body, `vault:${key}`);
     if (body.approval === 'guard') return guardSetupRefusal();
     if (body.approval === undefined && body.type === undefined) return null;
     if (!before) return null;
@@ -1297,12 +1381,12 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           : url.pathname;
       const method = req.method;
 
-      // Import from the agents on this computer (/api/import/sources) reads their settings files here. A hosted
-      // workspace may do it only when it may already start programs on this computer: the three checks of
+      // Import from the agents on this computer (/api/import/sources, /api/on-this-mac) reads their files here. A
+      // hosted workspace may do it only when it may already start programs on this computer: the three checks of
       // lib/owner-computer.mjs (server not public, the workspace that restored this computer's Loop, and a
       // request this computer sent straight to itself). Every other hosted request keeps the refusal.
-      const agentImportHere = pathname === '/api/import/sources' && localProgramsAllowed(localPrograms === true);
-      if (personal && ((pathname === '/api/import/sources' && !agentImportHere) || pathname === '/api/memory/import/sources' ||
+      const agentImport = pathname === '/api/import/sources' || /^\/api\/on-this-mac(?:\/|$)/.test(pathname);
+      if (isHostedWorkspace && ((agentImport && !localProgramsAllowed(localPrograms === true)) || pathname === '/api/memory/import/sources' ||
           /\/tools\/test$/.test(pathname))) {
         return sendJson(res, 403, { error: 'This operation is only available in the local device workspace.' });
       }
@@ -1310,15 +1394,19 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       if (legacy) {
       // Owner sign-in. Everything under /api/ except these needs a signed-in session.
       if (pathname === '/api/auth/status' && method === 'GET') {
-        const signedIn = owner.isSignedIn(req);
+        const mine = owner.isSignedIn(req);
+        const gone = mine ? deletedLoop(dataDir) : null;
+        const signedIn = mine && !gone;
         const ownerName = signedIn ? ((await store.getSettings().catch(() => null))?.ownerName || '') : '';
         return sendJson(res, 200, {
           setUp: await owner.isSetUp(),
           signedIn,
+          ...(gone ? { deleted: { until: gone.until } } : {}),
           ...(signedIn ? {
             name: ownerName,
             vaultPinSet: await owner.hasPin(),
             vaultPinDigits: await owner.pinDigits(),
+            vaultPinOff: await owner.pinOff(),
             ...(posthog?.enabled ? { analyticsId: posthog.analyticsId(wsAnalyticsKey) } : {}),
           } : {}),
         });
@@ -1341,8 +1429,16 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       }
 
       if (pathname === '/api/auth/logout' && method === 'POST') {
-        owner.logout(req);
-        return sendJson(res, 200, { signedIn: false }, { 'Set-Cookie': owner.clearCookie() });
+        const saved = owner.logout(req);
+        const headers = { 'Set-Cookie': owner.clearCookie() };
+        if (!saved) {
+          return sendJson(res, 500, {
+            code: 'sign_out_not_saved',
+            signedIn: false,
+            error: 'Loop could not save the sign-out to disk. Try again.',
+          }, headers);
+        }
+        return sendJson(res, 200, { signedIn: false }, headers);
       }
 
       if ((pathname.startsWith('/api/') || pathname === '/events' || pathname === '/oauth/callback') && !owner.isSignedIn(req)) {
@@ -1350,9 +1446,21 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       }
       if (pathname === '/api/auth/password' && method === 'POST') {
         const body = await readJsonBody(req);
-        const token = await owner.changePassword(String(body.current ?? ''), String(body.next ?? ''));
-        return sendJson(res, 200, { changed: true }, { 'Set-Cookie': owner.cookie(token) });
+        try {
+          const token = await owner.changePassword(String(body.current ?? ''), String(body.next ?? ''));
+          return sendJson(res, 200, { changed: true }, { 'Set-Cookie': owner.cookie(token) });
+        } catch (err) {
+          if (err?.code === 'sign_out_not_saved') {
+            return sendJson(res, 500, { code: 'sign_out_not_saved', error: err.message }, { 'Set-Cookie': owner.clearCookie() });
+          }
+          throw err;
+        }
       }
+      if (pathname === '/api/auth/bring-back' && method === 'POST') {
+        await bringLoopBack(dataDir);
+        return sendJson(res, 200, { signedIn: true });
+      }
+      if (pathname.startsWith('/api/auth/places') && handleSignInPlacesRoute(req, res, { pathname, method, owner, broadcastSse })) return;
 
       // A forgotten Vault PIN: the sign-in password, typed again now, is the fresh sign-in.
       if (pathname === '/api/auth/vault-pin/reset' && method === 'POST') {
@@ -1371,6 +1479,13 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       // The owner is using the dashboard.
       if (pathname.startsWith('/api/') || pathname === '/events') sweepIfDue();
 
+      if (pathname === '/api/auth/delete-loop') {
+        return await handleDeleteLoopRoute(req, res, {
+          method, id, legacy, identity, paired, dataDir, owner, store, skillStore, memoryStore, vault, activity,
+          guardPasswordRefusal, sharedSearch, stopHere: endEverything,
+        });
+      }
+
       if (!legacy && pathname === '/api/auth/vault-password' && method === 'POST') {
         const body = await readJsonBody(req);
         await owner.setVaultPassword(String(body.current ?? ''), String(body.next ?? ''));
@@ -1381,12 +1496,25 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       // Never emit analytics for Vault PIN or Vault secret reveal operations.
       if (pathname === '/api/auth/vault-pin' && method === 'POST') {
         const body = await readJsonBody(req);
-        await owner.setPin(String(body.current ?? ''), String(body.next ?? ''));
+        try {
+          await owner.setPin(String(body.current ?? ''), String(body.next ?? ''));
+        } catch (err) {
+          if (err?.code === 'fresh_sign_in') return sendJson(res, 403, { code: 'fresh_sign_in', error: err.message });
+          if (err?.status !== 401) throw err;
+          return sendJson(res, 401, { error: err.message, triesLeft: await owner.pinTriesLeft() });
+        }
         return sendJson(res, 200, { changed: true, vaultPinSet: true });
       }
+      if (pathname === '/api/auth/vault-pin/off' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const done = await owner.turnPinOff(String(body.password ?? ''));
+        activity.record({ agentId: null, agentName: 'Owner (dashboard)', method: 'vault/pin-off', target: 'vault-pin', ok: done, ...(done ? {} : { error: 'wrong PIN' }) });
+        return done ? sendJson(res, 200, { changed: true, vaultPinSet: false, vaultPinOff: true }) : sendJson(res, 403, await wrongPin());
+      }
 
-      // Showing a secret value always needs the owner's Vault PIN again (never the sign-in password).
-      const revealMatch = pathname.match(/^\/api\/vault\/([^/]+)\/reveal$/);
+      // Showing a secret value, or the one-time code of a login, always needs the owner's Vault PIN again (never the
+      // sign-in password). An owner who turned the PIN off sees what is not on Guard without it.
+      const revealMatch = pathname.match(/^\/api\/vault\/([^/]+)\/(reveal|code)$/);
       if (revealMatch && method === 'POST') {
         let key;
         try {
@@ -1395,15 +1523,33 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           return sendJson(res, 400, { error: 'Invalid secret key encoding.' });
         }
         const body = await readJsonBody(req);
-        if (!(await owner.hasPin())) {
-          return sendJson(res, 409, { code: 'guard_no_password', error: 'Set up a Vault PIN in Settings, under Security.' });
+        const open = (await owner.pinOff()) && !isProtectedVaultItem(await policyStore.get(), await vault.getMeta(key));
+        if (!open && !(await owner.hasPin())) {
+          return sendJson(res, 409, { code: 'guard_no_password', error: 'Set up a PIN in Settings, under Vault PIN.' });
         }
-        const ok = await owner.verifyVault(String(body.password ?? ''));
+        const ok = open || (await owner.verifyVault(String(body.password ?? '')));
         if (!ok || key.startsWith('__')) {
           activity.record({ agentId: null, agentName: 'Owner (dashboard)', method: 'secret/reveal', target: key, ok: false, error: ok ? 'reserved' : 'wrong PIN' });
-          return sendJson(res, ok ? 400 : 401, { code: ok ? undefined : 'guard_password', error: ok ? 'This secret is managed by Loop.' : 'Wrong PIN.' });
+          return ok ? sendJson(res, 400, { error: 'This secret is managed by Loop.' }) : sendJson(res, 401, await wrongPin());
         }
-        const value = await vault.get(key);
+        let value;
+        let now;
+        try {
+          if (revealMatch[2] === 'code') now = await vault.code(key);
+          else value = await vault.get(key);
+        } catch (err) {
+          if (err?.code !== 'VAULT_SOURCE') throw err;
+          return sendJson(res, 409, { code: 'vault_source', error: err.message });
+        }
+        if (revealMatch[2] === 'code') {
+          if (!now) return sendJson(res, 404, { error: 'There is no one-time code for this login.' });
+          // An open page asks again for each new code: one line in the activity is enough.
+          if (Date.now() - (codeShownAt.get(key) || 0) > 15 * 60 * 1000) {
+            codeShownAt.set(key, Date.now());
+            activity.record({ agentId: null, agentName: 'Owner (dashboard)', method: 'secret/reveal', target: key, ok: true });
+          }
+          return sendJson(res, 200, now);
+        }
         if (value === null) return sendJson(res, 404, { error: 'Secret not found.' });
         activity.record({ agentId: null, agentName: 'Owner (dashboard)', method: 'secret/reveal', target: key, ok: true });
         return sendJson(res, 200, { key, value });
@@ -1431,13 +1577,15 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       }
 
       if (paired && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-        const shared = /^\/api\/(?:memory|skills|tasks|vault|profiles|defaults|agents|policies|setup)(?:\/|$)/.test(pathname);
+        const shared = /^\/api\/(?:memory|skills|tasks|vault|profiles|defaults|agents|policies|setup|shares?|on-this-mac)(?:\/|$)/.test(pathname);
         const deviceAction = pathname === '/api/agents/install';
         if (shared && !deviceAction) {
           return sendJson(res, 409, { code: 'USE_CLOUD_WORKSPACE', cloudUrl: paired.cloudUrl,
             error: 'Open ' + paired.cloudUrl + ' to edit the shared workspace.' });
         }
       }
+      const what = changedIn(method, pathname);
+      if (what) res.once('finish', () => { if (res.statusCode < 400) broadcastSse(what, { at: Date.now() }); });
       // Agent self-inspection endpoint: returns caller identity and scope without any secret values.
       if (pathname === '/mcp/whoami' && method === 'GET') {
         return await handleWorkspaceMcpWhoami(req, res, {
@@ -1543,8 +1691,8 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
         pathname === '/api/policies/check'
       ) {
         if (await handleApprovalsAndPoliciesRoute(req, res, {
-          pathname, method, store, skillStore, policyStore, vault,
-          approvalQueue, activity, guardSetupRefusal, guardPasswordRefusal, alwaysAllowRule,
+          pathname, method, store, skillStore, policyStore, vault, memoryStore,
+          approvalQueue, activity, guardSetupRefusal, guardPasswordRefusal, vaultGuardRefusal, alwaysAllowRule,
           // "Always allow" on a call that waits because "Other computers" of a computer account is Ask
           // (lib/loop-connect.mjs): only the Loop that keeps the records of the computers can set the level.
           allowOtherComputers: sharedSearch?.hosted && sharedSearch?.loopConnectServer
@@ -1579,10 +1727,29 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           buildProfileRecords, parseProfileQueryParam, projectGone,
           broadcastSse, broadcastMcpNotification, pool, personal, localPrograms, accessView,
           policyStore, outboundPolicy: getOutboundPolicy(activePort), selfIdentity: getSelfIdentity(activePort),
-          scheduleSearchReindex, syncInBackground,
+          scheduleSearchReindex, syncInBackground, track,
           listPlaces: sharedSearch?.hosted && sharedSearch?.loopConnectServer
             ? () => sharedSearch.loopConnectServer.getDevicesInfo(dataDir)
             : null,
+        })) return;
+      }
+
+      if (pathname === '/api/removed' || pathname.startsWith('/api/removed/')) {
+        if (await handleRemovedRoute(req, res, {
+          pathname, method, undo: store.undo, policyStore, guardPasswordRefusal, broadcastSse, notifyCatalogChange, appIsBack,
+        })) return;
+      }
+
+      if (pathname === '/api/on-this-mac' || pathname === '/api/on-this-mac/add') {
+        if (await handleOnThisMacRoute(req, res, {
+          pathname, method, searchIndex, broadcastSse, broadcastMcpNotification,
+          here: { dir: dataDir, skillStore, memoryStore, home: opts.installerHome || opts.home, env: opts.installerEnv },
+        })) return;
+      }
+
+      if (pathname === '/api/shares' || pathname.startsWith('/api/shares/') || pathname.startsWith('/api/share/')) {
+        if (await handleShareLinksRoute(req, res, {
+          pathname, url, method, origin, workspaceId: id || 'local', shareLinks: sharedSearch?.shareLinks || null, copyHere,
         })) return;
       }
 
@@ -1654,6 +1821,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           workspaceId: wsAnalyticsKey,
           // "Someone else signs in" for a new app from the Catalog (POST /api/catalog/:id/connect-link).
           connectLinks: sharedSearch?.connectLinks || null,
+          appPictures: sharedSearch?.appPictures || null,
           linkWorkspaceId: id || 'local',
           ownerName: (await store.getSettings().catch(() => null))?.ownerName || identity?.name || 'Owner',
           // The Services view: where each account runs.
@@ -1748,7 +1916,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           decoratedMcps.push({ ...decorateMcp(virtualConn, policies, placeOptions), logo: logoMap[r.id] || null });
         }
 
-        return sendJson(res, 200, {
+        return await sendJsonPacked(req, res, 200, {
           endpoint,
           port: activePort,
           stdioPath,
@@ -1772,7 +1940,9 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
             toolsEnabled,
             skillsTotal: skills.length,
             memoryTotal: memories.length,
-            memoryPinned: memories.filter((m) => m.pinned).length,
+            // Only the owner's pins put a note in the startup context; an agent's pin is a request that waits for them.
+            memoryPinned: memories.filter((m) => memoryPinnedBy(m) === 'owner').length,
+            memoryPinRequests: memories.filter((m) => memoryPinnedBy(m) === 'agent').length,
             vaultSecrets: secrets.length,
             agentsTotal: apps.length,
             agentsActive: apps.filter((a) => a.sessionsActive > 0).length,
@@ -1780,7 +1950,10 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
             agentKeysEnabled: agents.filter((a) => a.enabled).length,
             pendingApprovals,
           },
-          mcps: decoratedMcps,
+          // ?schemas=0: no input schemas of the tools, which are most of this answer and which only "Try it" needs.
+          mcps: url.searchParams.get('schemas') === '0'
+            ? decoratedMcps.map((m) => (Array.isArray(m.tools) ? { ...m, tools: m.tools.map(({ inputSchema, ...tool }) => tool) } : m))
+            : decoratedMcps,
           agents: apps,
           agentKeys: await Promise.all(
             agents.map(async (a) => ({
@@ -1826,8 +1999,8 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           refreshLogos, sanitizeMcp, getOutboundPolicy, getSelfIdentity, signInOptions,
           isSafeAuthorizeUrl, mapOAuthCallbackErrorCode, finishSignIn,
           getToolsBroadcastSeq: () => toolsBroadcastSeq, scheduleSearchReindex,
-          scheduleConnectionsBroadcast, track, broadcastSse, broadcastMcpNotification, credentialGuardRefusal,
-          posthog, workspaceId: wsAnalyticsKey,
+          scheduleConnectionsBroadcast, track, broadcastSse, broadcastMcpNotification, credentialGuardRefusal, approvalQueue,
+          posthog, workspaceId: wsAnalyticsKey, syncSkillStubs,
           // The owner removed a connection from Loop (see relayAccountRemoved above).
           relayAccountRemoved,
           listPlaceDevices: sharedSearch?.hosted && sharedSearch?.loopConnectServer
@@ -1842,6 +2015,13 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
         posthog,
       })) return;
 
+      if (pathname.startsWith('/api/vault/sources/privacy')) {
+        if (await handleCardMakerRoute(req, res, { pathname, method, url, vault, owner, guardPasswordRefusal, broadcastSse })) return;
+      }
+      if (pathname.startsWith('/api/vault/sources/1password')) {
+        if (await handleOnePasswordRoute(req, res, { pathname, method, vault, store, policyStore, onePassword, onePasswordHere, guardPasswordRefusal, broadcastSse })) return;
+      }
+
       if (
         pathname === '/api/vault' ||
         pathname.startsWith('/api/vault/') ||
@@ -1853,7 +2033,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       ) {
         if (await handleVaultAndSettingsRoute(req, res, {
           pathname, url, method, id, endpoint, activePort, stdioPath, personal, legacy,
-          sharedSearch, store, vault, pool, skillStore, memoryStore, policyStore, searchIndex,
+          sharedSearch, store, activity, vault, pool, skillStore, memoryStore, policyStore, searchIndex,
           parseProfileQueryParam, buildProfileRecords, vaultGuardRefusal, guardSetupRefusal, guardPasswordRefusal,
           runSearchReindex, buildExportPayload, stripRedactedRecord, getOutboundPolicy,
           syncInBackground, sanitizeMcp, track, broadcastSse, broadcastMcpNotification,
@@ -1893,6 +2073,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   async function close({ isCurrentOwner = () => true, dbGeneration = null } = {}) {
     if (closed) return;
     closed = true;
+    owner.close();
     mcpTasks.close();
     await localConnect?.close().catch(() => {});
     unsubscribeApprovals();
@@ -2018,6 +2199,9 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       profile: requestedProfile, access: requestedAccess,
       newAgentDefaults: newOAuthAgentDefaults(agentKind),
       ...(options?.accessTtlMs !== undefined ? { accessTtlMs: options.accessTtlMs } : {}),
+      ...(options?.computer ? { computer: options.computer } : {}),
+      // The Owner chose on the consent page to reconnect this agent (store.bindOAuthAgent checks it again).
+      ...(typeof options?.existingAgentId === 'string' && options.existingAgentId ? { existingAgentId: options.existingAgentId } : {}),
       tokenHash: hashAgentToken(token), tokenHint: tokenHint(token),
       appSignIns: (conn) => pool.signIns.list(conn),
     }, (agentId) => vault.set(agentTokenVaultKey(agentId), token, 'Loop agent token'));
@@ -2061,17 +2245,17 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       canManage: agent.canManage === true,
       memoryAccess: agent.memoryAccess,
       vault: secrets.filter((s) => agent.secrets.includes(s.key)).map((s) => ({
-        name: /^capture_[0-9a-f]{32}$/.test(s.key) && s.description ? s.description : s.key,
+        name: CAPTURE_KEY_RE.test(s.key) && s.description ? s.description : s.key,
         mode: vaultItemMode(policies, s),
       })),
     };
   }
 
   // The key for the agent that a link is for. The link itself is already used up.
-  async function claimAgentLink(agentId, kind) {
+  async function claimAgentLink(agentId, kind, computer = '') {
     const agent = await store.getAgent(agentId);
     if (!agent || agent.enabled === false) return null;
-    const issued = await issueAgentToken(store, vault, agent.id);
+    const issued = await issueAgentToken(store, vault, agent.id, { computer });
     if (id) sharedSearch.tokenRouter?.remember(issued.token, id);
     if (kind && kind !== agent.kind) issued.agent = (await store.updateAgent(agent.id, { kind })) || issued.agent;
     broadcastSse('agents', { at: Date.now() });
@@ -2198,6 +2382,11 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
       return out;
     },
   };
+  // What a share link of this Loop shows.
+  const copyHere = (shared) => peopleContext.hold(() => copyOf({
+    store, vault, skillStore, memoryStore, policyStore, outboundPolicy: getOutboundPolicy(), logosFor: peopleContext.logosFor,
+    listPlaces: sharedSearch?.hosted && sharedSearch?.loopConnectServer ? () => sharedSearch.loopConnectServer.getDevicesInfo(dataDir) : null,
+  }, shared));
   const connectContext = {
     dataDir,
     personal,
@@ -2208,6 +2397,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     policyStore,
     pool,
     activity,
+    oauth: mcpOAuth,
     toolSetupStore,
     localInstallStore,
     approvalQueue,
@@ -2370,6 +2560,8 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
         runMcp: (rpcMsg) => runBridgeRpc(rpcMsg, bridgeOpts),
       });
     } catch (err) {
+      const fault = serverFaultOf(err);
+      if (fault) return sendJson(res, fault.status, serverFaultBody(fault));
       return sendJson(res, err?.status || 500, { error: err?.message || 'REST bridge error.' });
     } finally {
       releaseCall();
@@ -2377,13 +2569,15 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   }
 
   return {
-    handle,
+    // What a page of Loop changes, the person changes (lib/actor.mjs).
+    handle: (req, ...rest) => runAs(req.url.startsWith('/api/') ? YOU : LOOP, store.dir, () => handle(req, ...rest)),
     handleSmsBridgeRequest,
     handleLegacySseRequest,
     handleRestApiRequest,
     close,
     owner,
     resetVaultPin,
+    vaultHealth: () => vault.keyHealth(),
     id,
     capabilities: workspaceCapabilities,
     issueOAuthAgentToken,
@@ -2400,6 +2594,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
     setPort,
     shareContext,
     peopleContext,
+    copyHere,
     activity,
     broadcast: broadcastSse,
     broadcastMcpNotification,
@@ -2440,7 +2635,8 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
 }
 
 export async function startServer(options = {}) {
-  const opts = typeof options === 'number' ? { port: options } : options || {};
+  // An explicit `home` is honored by everything that Loop writes outside its data folder (lib/host-place.mjs).
+  const opts = withHostPlace(typeof options === 'number' ? { port: options } : options || {});
   const requestedPort = parseLoopPort(opts.port ?? process.env.LOOP_HUB_PORT, {
     fallback: 8799,
     allowZero: opts.port === 0,
@@ -2458,31 +2654,51 @@ export async function startServer(options = {}) {
   const vaultKek = hosted
     ? requireHostedVaultKek({ hosted: true, env: opts.vaultEnv || process.env, kek: opts.vaultKek })
     : opts.vaultKek;
-  // Local installs run standalone on 127.0.0.1 with OwnerAuth (no Clerk or Loop Cloud connection
-  // required). Clerk is used on hosted deployments (`LOOP_HOSTED=1`) or when explicitly requested.
+  // Local installs run standalone on 127.0.0.1 with OwnerAuth (no account and no Loop Cloud connection
+  // required). An account (Better Auth) is used on hosted deployments (`LOOP_HOSTED=1`) or when explicitly
+  // requested. `clerk` is the old name of that mode, and `opts.clerkApp` the old name of `opts.authApp`.
   const authMode = opts.authMode ?? process.env.LOOP_AUTH_MODE;
   const explicitLocal = authMode === 'local' || authMode === 'local-test';
-  const explicitClerk = Boolean(opts.clerkApp) || authMode === 'clerk';
-  const legacy = explicitLocal || (!hosted && !explicitClerk);
+  const explicitAccount = Boolean(opts.authApp || opts.clerkApp) || authMode === 'better-auth' || authMode === 'account' || authMode === 'clerk';
+  const legacy = explicitLocal || (!hosted && !explicitAccount);
   const enabledServices = parseEnabledServices(
     opts.services !== undefined ? opts.services : process.env.LOOP_SERVICES,
   );
   const loadedServices = await loadEnabledServices(enabledServices);
   const gatewayEnabled = loadedServices.has('gateway');
   const webEnabled = loadedServices.has('web');
-  let clerkApp = null;
+  // The data folder is known before the sign-in loads: auth.sqlite of Better Auth is in it.
+  const dataDir = opts.dataDir || defaultDataDir();
+  let authApp = null;
   if (!legacy) {
-    if (!opts.clerkApp && !cloud?.clerkApp?.loadClerkApp) {
-      throw new Error('Clerk auth mode requires the private cloud/ extension.');
-    }
-    try { clerkApp = opts.clerkApp || cloud.clerkApp.loadClerkApp(); }
-    catch (err) {
-      if (err.code !== 'CLERK_APP_NOT_CONFIGURED') throw err;
-      console.warn('Loop sign-in is unavailable: configure the app publishable key on this server.');
-      clerkApp = { frontendApi: null, publishableKey: null, verifyRequest: async () => null };
+    // A test gives its own sign-in ({ frontendApi, publishableKey, verifyRequest } is the old shape).
+    authApp = opts.authApp || opts.clerkApp || null;
+    if (!authApp) {
+      if (!cloud?.betterAuth?.loadBetterAuthApp) {
+        throw new Error('Account sign-in (Better Auth) requires the private cloud/ extension.');
+      }
+      try {
+        authApp = await cloud.betterAuth.loadBetterAuthApp({
+          dataDir,
+          baseURL: opts.publicOrigin || process.env.BETTER_AUTH_URL || process.env.LOOP_PUBLIC_ORIGIN
+            || (requestedPort ? `http://127.0.0.1:${requestedPort}` : undefined),
+          hosted,
+          env: process.env,
+          sendEmail: opts.sendEmail,
+        });
+      } catch (err) {
+        if (err?.code !== 'AUTH_NOT_CONFIGURED') throw err;
+        // Agents keep their access. Nobody can sign in until the server has its settings.
+        console.warn(`Loop sign-in is unavailable: ${err.message}`);
+        authApp = {
+          mode: 'better-auth',
+          origin: null,
+          verifyRequest: async () => null,
+          handleRequest: async (_req, res) => sendJson(res, 503, { error: 'Loop sign-in is not configured on this server.', code: 'AUTH_NOT_CONFIGURED' }),
+        };
+      }
     }
   }
-  const dataDir = opts.dataDir || defaultDataDir();
   useApprovalFingerprintKey(dataDir);
   const appRootDir = path.dirname(fileURLToPath(import.meta.url));
   const serverVersion = currentLoopVersion(appRootDir);
@@ -2586,6 +2802,14 @@ export async function startServer(options = {}) {
     ...(opts.agentLinkTtlMs !== undefined ? { linkTtlMs: opts.agentLinkTtlMs } : {}),
   });
   const connectLinks = cloud?.connectLinks?.ConnectLinkStore ? new cloud.connectLinks.ConnectLinkStore(dataDir) : null;
+  const shareLinks = cloud?.shareLinks?.ShareLinkStore
+    ? new ShareLinks({
+        links: new cloud.shareLinks.ShareLinkStore(dataDir),
+        copyFrom: (link) => (link.workspaceId === 'local' ? workspaces.local : workspaces.personal(link.workspaceId, false))?.copyHere(link) ?? null,
+        isHere: (link) => !deletedLoop(link.workspaceId === 'local' ? dataDir : path.join(workspaces.usersDir, link.workspaceId)),
+        page: hosted && process.env.LOOP_PUBLIC_PROFILES === '1', // the operator can take a link off it: cloud/public-list.mjs
+      })
+    : null;
   const configuredPublicOrigin = (() => {
     const raw = String(process.env.LOOP_PUBLIC_ORIGIN || '').trim();
     if (!raw) return null;
@@ -2599,6 +2823,8 @@ export async function startServer(options = {}) {
   const sharedSearch = {
     posthog,
     connectLinks,
+    shareLinks,
+    appPictures: new AppPictures(dataDir),
     // One OpenTelemetry span for each MCP call, when an OTLP endpoint is set (lib/otel.mjs, docs/observability.md).
     tracer: opts.otelTracer || createOtelTracerFromEnv(process.env, {
       version: currentLoopVersion(here),
@@ -2718,7 +2944,7 @@ export async function startServer(options = {}) {
           onWorkspaceEvicted: null,
           personal: () => null,
           forUser: () => null,
-          claim: async () => { throw new Error('Hosted Clerk mode requires Loop Cloud.'); },
+          claim: async () => { throw new Error('Hosted account mode requires Loop Cloud.'); },
           close: async () => { await local.close(); },
         };
       })();
@@ -2731,6 +2957,23 @@ export async function startServer(options = {}) {
   sharedSearch.openWorkspace = (wsId) => workspaces.personal(wsId, false);
   // Has this account Loop Connect? Without a check of plans, everybody has.
   sharedSearch.hasPlan = async (wsId) => !billing?.enabled || Boolean(wsId && (await checkHostedLoopConnect(wsId)).active);
+  // For "Delete your Loop" (lib/routes/delete-loop.mjs). A plan that goes on would cost money for nothing.
+  sharedSearch.planRuns = async (wsId) => {
+    const plan = billing?.enabled ? await billing.getWorkspaceStatus(wsId) : null;
+    return Boolean(plan) && (plan.plan !== 'free' || plan.pastDue) && !plan.cancelAtPeriodEnd;
+  };
+  sharedSearch.shutWorkspace = (wsId) => workspaces.shut?.(wsId);
+  // The person signed in to the account a short time ago: what Loop asks for when there is no PIN to ask for.
+  sharedSearch.freshSignIn = async (identity) => {
+    // The session answers with no network call (cloud/better-auth.mjs reads its own SQLite file).
+    if (typeof authApp?.isFreshSession === 'function') {
+      try { return (await authApp.isFreshSession(identity, PIN_RESET_WINDOW_MS)) === true; } catch { return false; }
+    }
+    const signedInAt = typeof authApp?.sessionSignedInAt === 'function'
+      ? await authApp.sessionSignedInAt(identity?.sessionId, identity?.userId).catch(() => null)
+      : null;
+    return Boolean(signedInAt) && Date.now() - signedInAt <= PIN_RESET_WINDOW_MS;
+  };
   const cleanDisplayName = (raw) =>
     typeof raw === 'string'
       ? raw.replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 80)
@@ -2769,7 +3012,7 @@ export async function startServer(options = {}) {
   const dispatchOAuthConsentApi = (req, res, pathname, workspace, identity, device) =>
     handleOAuthConsentApi(req, res, { pathname, workspace, identity, device, legacy, hosted, workspaces, mcpOAuth, posthog });
   const dispatchDeviceAuthApi = (req, res, pathname, workspace, identity, clientIp) =>
-    handleDeviceAuthApi(req, res, { pathname, workspace, identity, clientIp, deviceAuth, posthog });
+    handleDeviceAuthApi(req, res, { pathname, workspace, identity, clientIp, hosted, deviceAuth, loopConnectServer, resolveConnectWorkspace, posthog });
 
   const metricsToken = String(opts.metricsToken ?? process.env.LOOP_METRICS_TOKEN ?? '').trim();
   const collectWorkspaceGauges = () => {
@@ -2871,6 +3114,10 @@ export async function startServer(options = {}) {
       res.setHeader('Cache-Control', 'no-store');
       const blocked = guardRequest(req, pathname, port);
       if (blocked) return sendJson(res, blocked.status, { error: blocked.error });
+      // A Loop with a password that its owner deleted. (One of an account: AppWorkspaces opens it for nobody.)
+      if (legacy && !staysOpen(req.method, pathname) && deletedLoop(dataDir)) {
+        return sendJson(res, 401, { error: 'The owner deleted this Loop.', auth: 'required' });
+      }
 
       // G4a-18: Cookie-less public MCP OAuth 2.1 metadata, registration, and token endpoints
       // allow cross-origin browser MCP clients via CORS.
@@ -2948,10 +3195,18 @@ export async function startServer(options = {}) {
           // probeLocalLoop). `app` is the same statement for a CLI of an earlier release. Keep `app` and
           // `ok` first and in this order: the restart script of each installed release looks for the text
           // "app":"loop-hub","ok":true in the answer.
-          const payload = url.searchParams.get('detail') === '1'
+          const detail = url.searchParams.get('detail') === '1';
+          // A Vault that cannot open its key (a wrong or missing LOOP_VAULT_KEK) makes the detail answer not ok.
+          // It names the state and the code and what to do, never a key, a key id or a path.
+          const vaultKey = detail ? await workspaces?.local?.vaultHealth?.().catch(() => null) : null;
+          const vaultFault = vaultKey?.state === 'locked' ? serverFaultOf({ code: vaultKey.code }) : null;
+          const vaultStatus = vaultKey
+            ? { state: vaultKey.state, ...(vaultKey.state === 'locked' ? { code: vaultKey.code, error: vaultFault?.message || 'The Vault is locked: its key does not open. Nothing can be read or saved in it until the owner fixes the Vault key and restarts Loop.' } : {}) }
+            : undefined;
+          const payload = detail
             ? {
                 app: 'loop-hub',
-                ok: true,
+                ok: vaultKey?.state !== 'locked',
                 service: 'loop',
                 version: serverVersion,
                 mode: serverBuildInfo.mode,
@@ -2970,9 +3225,10 @@ export async function startServer(options = {}) {
                   env: opts.backupEnv || process.env,
                   filePath: opts.backupStatusFile || null,
                 }),
+                ...(vaultStatus ? { vault: vaultStatus } : {}),
               }
             : { app: 'loop-hub', ok: true, service: 'loop', version: serverVersion };
-          return sendJson(res, 200, payload);
+          return sendJson(res, payload.ok ? 200 : 503, payload);
         } catch {
           return sendJson(res, 503, { app: 'loop-hub', ok: false, service: 'loop', error: 'Data directory unavailable.' });
         }
@@ -3050,9 +3306,10 @@ export async function startServer(options = {}) {
         if (!hosted) {
           if (legacy) {
             localOwnerOk = workspaces.local.owner.isSignedIn(req);
-          } else if (clerkApp) {
-            const idRes = await clerkApp.verifyRequest(req, port).catch(() => null);
-            localOwnerOk = Boolean(idRes?.userId && idRes?.sessionId && idRes.issuer === clerkApp.frontendApi && idRes.expiresAt > Date.now());
+          } else if (authApp) {
+            const idRes = await authApp.verifyRequest(req, port).catch(() => null);
+            const metricsIssuer = authApp.origin || authApp.frontendApi;
+            localOwnerOk = Boolean(metricsIssuer && idRes?.userId && idRes?.sessionId && idRes.issuer === metricsIssuer && idRes.expiresAt > Date.now());
           }
         }
         const loopbackNoTokenOk = !hosted && !metricsToken && isLocalDeviceRequest(req, port, { hosted });
@@ -3085,12 +3342,12 @@ export async function startServer(options = {}) {
 
       // MCP OAuth 2.1 Discovery, Dynamic Client Registration, Authorize, Revoke, and Token endpoints
       if (await handleMcpOAuthPublicRoutes(req, res, {
-        pathname, url, origin, clientIp, hosted, mcpOAuth, workspaces, tokenRouter, inFlightRefreshes, posthog,
+        pathname, url, origin, clientIp, hosted, legacy, mcpOAuth, deviceAuth, loopConnectServer, resolveConnectWorkspace, workspaces, tokenRouter, inFlightRefreshes, posthog,
       })) return;
 
       // RFC 8628 Device Authorization Grant public endpoints (/oauth/device/code, /oauth/device/token)
       if (await handleDeviceAuthPublicRoutes(req, res, {
-        pathname, origin, clientIp, hosted, deviceAuth, loopConnectServer, resolveConnectWorkspace, workspaces, tokenRouter, posthog,
+        pathname, origin, clientIp, hosted, legacy, deviceAuth, loopConnectServer, resolveConnectWorkspace, workspaces, tokenRouter, posthog,
       })) return;
 
       // CLI/release/agent-file download routes (/connect.mjs, /release.json, /install.sh, /agent-files/*, /downloads/*)
@@ -3103,7 +3360,7 @@ export async function startServer(options = {}) {
         if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET, HEAD' });
         // A person gets a page with one button; an agent that fetches the same link gets the steps.
         // Non-agentId CLI setupUrl tickets carry no #claimCode hash, so render their setup instructions directly in HTML too.
-        if (/\btext\/html\b/i.test(String(req.headers.accept || ''))) {
+        if (/\btext\/html\b/i.test(String(req.headers.accept || '')) && !wantsMarkdown(req)) {
           if (agentHandoffs.isCliSetupTicket(handoffSetupMatch[1])) {
             const md = agentHandoffs.renderSetupMarkdown(handoffSetupMatch[1], origin);
             if (!md) {
@@ -3115,7 +3372,7 @@ export async function startServer(options = {}) {
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
             return res.end(req.method === 'HEAD' ? '' : html);
           }
-          return await servePublic(req, res, '/agent-link.html', clerkApp, { posthogMeta: posthog.browserMetaContent() });
+          return await servePublic(req, res, '/agent-link.html', authApp, { posthogMeta: posthog.browserMetaContent() });
         }
         const md = agentHandoffs.renderSetupMarkdown(handoffSetupMatch[1], origin);
         if (!md) {
@@ -3177,10 +3434,12 @@ export async function startServer(options = {}) {
             return sendJson(res, 404, { error: 'Workspace not found.' }, { Pragma: 'no-cache' });
           }
           const clientTag = ticket.agentKind && ticket.agentKind !== 'other' ? `handoff:${ticket.id}:${ticket.agentKind}` : null;
+          const computer = computerNameOf(params?.computer);
           const issued = ticket.agentId
-            ? await ws.claimAgentLink(ticket.agentId, ticket.agentKind)
+            ? await ws.claimAgentLink(ticket.agentId, ticket.agentKind, computer)
             : await ws.issueOAuthAgentToken(ticket.name, clientTag, {
               byOwner: true,
+              computer,
               profile: ticket.profile || 'all',
               // One-prompt handoff writes a static Bearer key with no refresh_token.
               accessTtlMs: null,
@@ -3262,12 +3521,6 @@ export async function startServer(options = {}) {
       const isBrowserReq = (r) => (cloud?.smsBridge?.isBrowserRequest
         ? cloud.smsBridge.isBrowserRequest(r)
         : Boolean(r.headers?.origin || r.headers?.['sec-fetch-mode'] || r.headers?.['sec-fetch-site']));
-      // Turn recall and turn capture were removed in Stage 1. A hook that an older Loop installed can still call
-      // them: it gets an empty answer, so it adds nothing to the turn and shows no error.
-      if (/^(?:\/w\/[a-f0-9]{64})?\/api\/turn-(?:recall|capture)$/.test(pathname)) {
-        if (isBrowserReq(req)) return sendJson(res, 403, { error: 'forbidden' });
-        return sendJson(res, 200, { ok: true, ignored: true });
-      }
       // loop-text's bridge: the agent's key, routed exactly as /mcp routes it, plus the shared
       // secret. No owner session, and never from a browser.
       if (cloud?.smsBridge?.isSmsBridgePath?.(pathname)) {
@@ -3288,13 +3541,30 @@ export async function startServer(options = {}) {
       if (!webEnabled) {
         return sendJson(res, 404, { error: 'Not found.' });
       }
+      // The sign-in of an account (Better Auth, cloud/better-auth.mjs): its own routes, before the gate
+      // that asks who is signed in. guardRequest above refused each request from another site already.
+      const authBasePath = authApp?.basePath || '/api/ba';
+      if (!legacy && typeof authApp?.handleRequest === 'function' && (pathname === authBasePath || pathname.startsWith(`${authBasePath}/`))) {
+        await authApp.handleRequest(req, res, pathname, { clientIp });
+        return;
+      }
       const apiRoute = pathname.startsWith('/api/') || pathname === '/events' || pathname.startsWith('/auth/clerk/');
       if (!apiRoute) {
+        // One Loop for each person: a Loop on this computer that is paired with a Loop shows the way there at
+        // "/". LOOP_SHOW_LOCAL_DASHBOARD=1 (and "/?local=1") keep the local dashboard.
+        let pairedCloud = null;
+        if (!hosted && pathname === '/' && !url.search && process.env.LOOP_SHOW_LOCAL_DASHBOARD !== '1' && workspaces.local?.localConnect) {
+          const paired = await workspaces.local.localConnect.pairing().catch(() => null);
+          if (paired?.cloudUrl) pairedCloud = { cloudUrl: paired.cloudUrl, deviceName: paired.deviceName || '' };
+        }
         return await handlePublicWebPages(req, res, {
-          pathname, url, legacy, hosted, clerkApp, people, inviteStore, blobConnectOrigin,
-          posthogMeta: posthog.browserMetaContent(),
+          pathname, url, publicOrigin: configuredPublicOrigin || '', legacy, hosted, authApp, people, inviteStore, shareLinks, blobConnectOrigin,
+          posthogMeta: posthog.browserMetaContent(), pairedCloud,
         });
       }
+      if (await handlePublicShare(req, res, {
+        pathname, shareLinks, mayLook: () => consumeInviteLookupRateLimit(`share:${clientIp}`),
+      })) return;
       if (pathname === '/api/invites/lookup') {
         if (!inviteStore) return sendJson(res, 404, { error: 'Not found.' });
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' }, { Allow: 'GET' });
@@ -3397,41 +3667,55 @@ export async function startServer(options = {}) {
         return await workspaces.local.handle(req, res, port);
       }
       if (retiredAuth.has(pathname) || pathname.startsWith('/auth/clerk/') || pathname.startsWith('/api/auth/clerk/')) return sendJson(res, 404, { error: 'Not found.' });
-      const identity = await clerkApp.verifyRequest(req, port, {
+      const identity = await authApp.verifyRequest(req, port, {
         onFailure: (reason, transport) => {
           const pathGroup = `/${pathname.split('/').filter(Boolean).slice(0, 2).join('/')}`;
-          posthog.captureThrottled(`clerk_verify:${reason}:${pathGroup}`, 30_000, 'auth_clerk_verify_failed', {
+          posthog.captureThrottled(`auth_verify:${reason}:${pathGroup}`, 30_000, 'auth_session_verify_failed', {
             processPersonProfile: false,
             props: { reason, transport, pathname_group: pathGroup },
           });
         },
       });
-      const verified = identity?.userId && identity?.sessionId && identity.issuer === clerkApp.frontendApi && identity.expiresAt > Date.now();
+      // Better Auth names the public address of Loop as the issuer; a sign-in of a test names `frontendApi`.
+      const expectedIssuer = authApp.origin || authApp.frontendApi;
+      const verified = Boolean(expectedIssuer) && identity?.userId && identity?.sessionId && identity.issuer === expectedIssuer && identity.expiresAt > Date.now();
       const workspace = verified ? workspaces.forUser(identity, device) : null;
+      const gone = verified && !workspace ? workspaces.deleted?.(identity) : null;
+      if (gone && pathname === '/api/auth/bring-back' && req.method === 'POST') {
+        await workspaces.bringBack(identity);
+        return sendJson(res, 200, { signedIn: true });
+      }
       if (pathname === '/api/auth/status' && req.method === 'GET') {
         // A workspace keeps its settings store in shareContext (createWorkspace returns no `store`).
         const settingsStore = workspace ? (workspace.store || workspace.shareContext?.store || null) : null;
         const ownerName = workspace ? ((settingsStore ? await settingsStore.getSettings().catch(() => null) : null)?.ownerName || identity?.name || '') : '';
         const analyticsWsKey = workspace ? (workspace.id || deriveIdentityWorkspaceId(identity)) : '';
         return sendJson(res, 200, {
-          mode: 'clerk', publishableKey: clerkApp.publishableKey, frontendApi: clerkApp.frontendApi, signedIn: !!workspace,
-          ...(workspace ? { userId: identity.userId, workspace: workspace.id ? 'personal' : 'local',
+          mode: 'better-auth', signedIn: !!workspace,
+          auth: authApp.publicConfig?.() || { basePath: '/api/ba', providers: [], passkeys: true, twoFactor: true, waitlistMode: false },
+          // Only a sign-in that a test gave has these two.
+          ...(authApp.publishableKey ? { publishableKey: authApp.publishableKey } : {}),
+          ...(authApp.frontendApi ? { frontendApi: authApp.frontendApi } : {}),
+          ...(gone ? { deleted: { until: gone.until } } : {}),
+          ...(workspace ? { userId: identity.userId, sessionId: identity.sessionId, sessionCreatedAt: identity.sessionCreatedAt || null,
+            workspace: workspace.id ? 'personal' : 'local',
             ...(posthog.enabled && analyticsWsKey ? { analyticsId: posthog.analyticsId(analyticsWsKey) } : {}),
+            email: identity.email || '',
             name: ownerName,
+            image: identity.image || '',
+            twoFactorEnabled: Boolean(identity.twoFactorEnabled),
             vaultPinSet: await workspace.owner.hasPin(),
             vaultPinDigits: await workspace.owner.pinDigits(),
-            ...(identity?.email ? { email: identity.email, emailVerified: identity.emailVerified !== false } : {}),
+            vaultPinOff: await workspace.owner.pinOff(),
+            ...(identity?.email ? { emailVerified: identity.emailVerified !== false } : {}),
             localPrograms: Boolean(workspace.id) && workspace.id === sharedSearch.ownerWorkspace() && isLocalDeviceRequest(req, port, { hosted: false }),
             canImportLocal: !workspace.id && device, localAvailable: device && !workspaces.claimed && !workspaces.claimCorrupt && await workspaces.local.owner.isSetUp() } : {}),
         });
       }
-      // A forgotten Vault PIN: a Clerk sign-in younger than PIN_RESET_WINDOW_MS is the fresh sign-in.
+      // A forgotten Vault PIN: a sign-in to the account younger than PIN_RESET_WINDOW_MS is the fresh sign-in.
       if (pathname === '/api/auth/vault-pin/reset' && req.method === 'POST') {
         if (!workspace) return sendJson(res, 401, { error: 'Sign in to Loop to continue.', auth: 'required' });
-        const signedInAt = typeof clerkApp.sessionSignedInAt === 'function'
-          ? await clerkApp.sessionSignedInAt(identity?.sessionId, identity?.userId).catch(() => null)
-          : null;
-        if (!signedInAt || Date.now() - signedInAt > PIN_RESET_WINDOW_MS) {
+        if (!(await sharedSearch.freshSignIn(identity))) {
           return sendJson(res, 403, {
             code: 'fresh_sign_in',
             error: `To reset the Vault PIN, sign out, sign in again, and reset it within ${Math.round(PIN_RESET_WINDOW_MS / 60000)} minutes.`,
@@ -3709,8 +3993,16 @@ export async function startServer(options = {}) {
       : 0;
   let pendingDrainMs = defaultDrainMs;
   let stoppingHttpPromise = null;
-  const shutdownCoordinator = createShutdownCoordinator({ logger, handlerTimeoutMs: 5_000 });
-  shutdownCoordinator.add('http:drain', async () => {
+  // The time limit of each shutdown handler that has none of its own (a test can make it shorter).
+  const shutdownHandlerTimeoutMs = Number.isFinite(Number(opts.shutdownHandlerTimeoutMs)) && Number(opts.shutdownHandlerTimeoutMs) > 0
+    ? Number(opts.shutdownHandlerTimeoutMs)
+    : 5_000;
+  const shutdownCoordinator = createShutdownCoordinator({ logger, handlerTimeoutMs: shutdownHandlerTimeoutMs });
+  // Waits for the calls in progress, for `pendingDrainMs` at most. `close` gives this handler a time limit of
+  // its own (the drain time and a margin): with the limit of the other handlers (5 seconds) a longer drain was
+  // cut, and the clean-up closed the workspaces and their databases while calls still ran.
+  const DRAIN_HANDLER_MARGIN_MS = 2_000;
+  const drainHttp = async () => {
     draining = true;
     stoppingHttpPromise = new Promise((resolve) => server.close(resolve));
     const effectiveDrainMs = Number.isFinite(Number(pendingDrainMs)) ? Math.max(0, Number(pendingDrainMs)) : 0;
@@ -3720,6 +4012,11 @@ export async function startServer(options = {}) {
         await new Promise((r) => setTimeout(r, 25));
       }
     }
+    closing = true;
+  };
+  shutdownCoordinator.add('http:drain', drainHttp, ShutdownOrder.first, { timeoutMs: defaultDrainMs + DRAIN_HANDLER_MARGIN_MS });
+  // The clean-up must never start while new requests are still let in, also when the drain failed.
+  shutdownCoordinator.add('http:refuse-new', () => {
     closing = true;
   }, ShutdownOrder.first);
   shutdownCoordinator.add('services:stop', async () => {
@@ -3745,30 +4042,20 @@ export async function startServer(options = {}) {
     await agentHandoffs.flush();
     await mcpOAuth.flush();
   }, ShutdownOrder.normal);
-  shutdownCoordinator.add('otel:flush', async () => {
-    // The spans of the last calls. A tracer that a test gave belongs to the test.
-    if (!opts.otelTracer) await sharedSearch.tracer.shutdown({ maxWaitMs: 2_500 });
-    else await sharedSearch.tracer.flush?.({ maxWaitMs: 2_500 });
-  }, ShutdownOrder.normal, { timeoutMs: 3_000 });
-  shutdownCoordinator.add('posthog:flush', async () => {
-    if (posthog?.enabled) {
-      posthog.capture('server_shutdown', {
-        workspaceId: sharedSearch.localAnalyticsKey || '',
-        processPersonProfile: false,
-        props: { hosted: Boolean(hosted), uptime_sec: Math.round(process.uptime()) },
-      });
-    }
-    if (!opts.posthogClient) await posthog.shutdown();
-    else await posthog.flush?.();
-  }, ShutdownOrder.normal, { timeoutMs: 3_000 });
   shutdownCoordinator.add('caches:server-local', () => {
     inviteLookupHits.clear();
     inFlightRefreshes.clear();
     unregisterProcessLocalCache(inviteLookupHitsCacheKey);
     unregisterProcessLocalCache(inFlightRefreshesCacheKey);
   }, ShutdownOrder.normal);
+  // Durable state closes before optional telemetry so slow OTel/PostHog flushes after a full drain never
+  // push the server past its hard exit before SQLite databases close cleanly.
   shutdownCoordinator.add('db:workspace-dbs', () => {
     closeAllWorkspaceDbs();
+  }, ShutdownOrder.last);
+  // auth.sqlite of the account sign-in. A sign-in with no database (a test) has no `close`.
+  shutdownCoordinator.add('db:auth', async () => {
+    await authApp?.close?.();
   }, ShutdownOrder.last);
   shutdownCoordinator.add('coordinator:close', async () => {
     if (ownsCoordinator) await coordinator.close();
@@ -3779,11 +4066,30 @@ export async function startServer(options = {}) {
     server.closeAllConnections?.();
     await stopping;
   }, ShutdownOrder.last);
+  shutdownCoordinator.add('telemetry:flush', async () => {
+    const otelFlush = !opts.otelTracer
+      ? sharedSearch.tracer.shutdown({ maxWaitMs: 1_500 })
+      : sharedSearch.tracer.flush?.({ maxWaitMs: 1_500 });
+    const posthogFlush = (async () => {
+      if (posthog?.enabled) {
+        posthog.capture('server_shutdown', {
+          workspaceId: sharedSearch.localAnalyticsKey || '',
+          processPersonProfile: false,
+          props: { hosted: Boolean(hosted), uptime_sec: Math.round(process.uptime()) },
+        });
+      }
+      if (!opts.posthogClient) await posthog.shutdown();
+      else await posthog.flush?.();
+    })();
+    await Promise.allSettled([otelFlush, posthogFlush]);
+  }, ShutdownOrder.last, { timeoutMs: 1_800 });
 
   const close = async ({ drainMs = defaultDrainMs, signal = '', reason = '' } = {}) => {
     if (!shutdownCoordinator.isShuttingDown) {
       pendingDrainMs = Number.isFinite(Number(drainMs)) ? Math.max(0, Number(drainMs)) : 0;
       draining = true;
+      // The same handler in the same place, with the time limit of this drain.
+      shutdownCoordinator.add('http:drain', drainHttp, ShutdownOrder.first, { timeoutMs: pendingDrainMs + DRAIN_HANDLER_MARGIN_MS });
     }
     return shutdownCoordinator.execute({ signal, reason });
   };
@@ -3800,6 +4106,7 @@ export async function startServer(options = {}) {
     metricsPort: boundMetricsPort,
     bootId: sharedSearch.bootId,
     ownerSkillDataDir,
+    hostPlace: hostPlaceOf(opts),
     coordinator,
     capabilities: deploymentCapabilities,
     services: enabledServices,
@@ -3809,8 +4116,10 @@ export async function startServer(options = {}) {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const { host, port, metricsPort, ownerSkillDataDir, close, whenAgentsIdle } = await startServer().catch((err) => {
+const isMain = isMainModule(import.meta.url);
+
+if (isMain) {
+  const { host, port, metricsPort, ownerSkillDataDir, hostPlace, close, whenAgentsIdle } = await startServer().catch((err) => {
     if (err?.code === 'VAULT_KEK_REQUIRED' || err?.code === 'VAULT_KEK_INVALID' || err?.code === 'KEYSTORE_CONFLICT') {
       console.error(`Loop did not start (${err.code}): ${err.message}`);
       process.exit(1);
@@ -3824,33 +4133,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   if (metricsPort) {
     console.log(`[${new Date().toISOString()}] Loop internal Prometheus metrics on http://${displayHost}:${metricsPort}/metrics`);
   }
-  // A server start does not change the hooks of the agents on this computer: a copy of Loop in a checkout
-  // would point them at itself. `loop install` and `npm run hooks -- install` set the hooks, and `loop status`
-  // flags a hook that runs from a checkout. LOOP_AGENT_HOOKS=1 asks for the old refresh at start, on purpose.
-  // Idempotent; never blocks startup.
-  if (process.env.LOOP_NO_AGENT_HOOKS !== '1' && process.env.LOOP_AGENT_HOOKS === '1') {
-    import('./lib/agent-hooks.mjs')
-      .then(({ refreshAgentHooks }) => refreshAgentHooks({}, { addNew: true }))
-      .then((results) => {
-        for (const r of results) {
-          if (r.status === 'updated') console.log(`Loop agent hook installed for ${r.label} (${r.file}).`);
-          if (r.status === 'error') console.warn(`Loop agent hook was not installed for ${r.label}: ${r.reason}`);
-          if (r.skill === 'created') console.log(`Loop skill linked for ${r.label} (${r.skillPath}).`);
-          if (r.skill === 'repaired') console.log(`Loop skill link repaired for ${r.label} (${r.skillPath}).`);
-          if (r.skill === 'error') console.warn(`Loop skill was not linked for ${r.label}: ${r.skillReason}`);
-        }
-        const offered = results.filter((r) => r.status === 'not-enabled').map((r) => r.label);
-        if (offered.length) {
-          console.log(`Tip: run \`npm run hooks -- install\` to tell ${offered.join(' and ')} when to use Loop.`);
-        }
-      })
-      .catch((err) => console.warn(`Loop agent hook setup failed: ${err.message}`));
-  }
-  if (process.env.LOOP_NO_AGENT_HOOKS !== '1') {
+  if (process.env.LOOP_NO_SKILL_STUBS !== '1') {
     if (ownerSkillDataDir) {
       Promise.all([import('./lib/skill-stubs.mjs'), import('./lib/skills.mjs')])
         .then(([{ syncLocalSkillStubs }, { SkillStore }]) =>
-          syncLocalSkillStubs(new SkillStore(ownerSkillDataDir)),
+          syncLocalSkillStubs(new SkillStore(ownerSkillDataDir), hostPlace),
         )
         .then((res) => {
           if (res?.ok && (res.created?.length || res.updated?.length || res.removed?.length)) {

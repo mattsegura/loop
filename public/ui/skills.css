@@ -1,0 +1,180 @@
+/* Loop: skills (skl-) and notes (me-). The page system is ui/ui.css. */
+
+/* ---------- the field, all skills (skills.js, skills-ask.js) ---------- */
+.skl-ask.X .af-k { display: none; }
+.sh .skl-mut { color: var(--mut); }
+.sh .skl-new { margin-top: 14px; }
+.skl-t { display: flex; align-items: center; gap: 11px; width: 100%; min-width: 0; min-height: 42px; padding: 0 10px; border-radius: 12px; font-size: 13.5px; font-weight: 500; color: var(--ink); transition: background .16s; }
+.skl-t:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+.skl-t > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skl-t.more { color: var(--mut); }
+
+/* ---------- one skill (skills-one.js) ---------- */
+.sh .skl-ct { flex-wrap: wrap; min-height: 26px; margin-top: -6px; font-size: 14.5px; text-align: center; }
+.sh .skl-ns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 24px; }
+.sh .skl-ns > .N { margin-top: 0; }
+.sh .skl-two > .BS { gap: 14px; }
+.sh .skl-ns + .S { margin-top: 28px; }
+
+/* The text of a skill. */
+.skl-md { padding: 22px 24px 24px; overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.7; color: var(--mut); }
+.skl-md.cut { max-height: 660px; overflow: hidden; }
+.skl-md.long { -webkit-mask: linear-gradient(#000 calc(100% - 120px), transparent); mask: linear-gradient(#000 calc(100% - 120px), transparent); }
+.skl-md :is(h3, h4, h5) { margin: 20px 0 6px; font-size: 15px; font-weight: 600; line-height: 1.45; color: var(--ink); }
+.skl-md :is(h4, h5) { font-size: 14.5px; }
+.skl-md > :first-child { margin-top: 0; }
+.skl-md > :is(p, ul, ol, pre, blockquote, table) + :is(p, ul, ol, pre, blockquote, table) { margin-top: 10px; }
+.skl-md :is(ul, ol) { padding-left: 20px; list-style: disc; }
+.skl-md ol { list-style: decimal; }
+.skl-md li > :is(ul, ol, p + p) { margin-top: 2px; }
+.skl-md strong { color: var(--ink); }
+.skl-md code { padding: 2px 7px; border-radius: 6px; background: var(--card); color: var(--ink); font-family: var(--mono); font-size: 13px; }
+.skl-md pre { padding: 14px 16px; border-radius: 12px; background: var(--well); overflow-x: auto; overflow-wrap: normal; }
+.skl-md pre code { padding: 0; background: none; line-height: 1.55; }
+.skl-md blockquote { padding-left: 14px; border-left: 2px solid var(--card-line); }
+.skl-md hr { margin: 18px 0; border: 0; border-top: 1px solid var(--card-line); }
+.skl-md table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-size: 13.5px; }
+.skl-md :is(th, td) { padding: 7px 14px 7px 0; border-bottom: 1px solid var(--card-line); text-align: left; vertical-align: top; }
+.skl-md th { font-weight: 600; color: var(--ink); }
+.sh .skl-md .lk { text-decoration: underline; text-underline-offset: 3px; }
+.skl-all { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 46px; border-top: 1px solid var(--card-line); font-size: 13px; color: var(--mut); transition: color .16s; }
+.skl-all:hover { color: var(--ink); }
+.skl-all .J.up { transform: rotate(180deg); }
+
+/* What it needs, and what opens in place. */
+.sh .skl-gr { gap: 10px; }
+.skl-gr > .TL { width: 100%; min-width: 0; font: inherit; line-height: 1.45; color: inherit; text-align: left; }
+.sh .skl-op { margin: 0; padding: 6px 2px 10px; }
+.sh .skl-op.p { padding: 10px 16px 14px; font-size: 13.5px; }
+.sh .skl-op.p > .BS, .sh .skl-op.p > .CM { margin-top: 12px; }
+.sh .skl-op.p > .CM + .KV { margin-top: 8px; }
+.sh .skl-op .CM > code { flex: 1; width: 0; }
+.sh .skl-op .R:has(> .CK):not(button) .T b { color: var(--mut); }
+.skl-file { max-height: 520px; border-top: 1px solid var(--card-line); overflow: auto; overscroll-behavior: contain; }
+.sh .skl-file pre.mo { padding: 18px 20px; line-height: 1.6; color: var(--mut); white-space: pre-wrap; overflow-wrap: anywhere; }
+.sh .skl-cmp { margin: 8px 14px 12px; border: 1px solid var(--card-line); border-radius: 14px; overflow: hidden; }
+.sh p.skl-cmp { border: 0; }
+.skl-cmp > .K { padding: 12px 16px 0; }
+
+/* Two texts side by side. */
+.skl-df { padding: 14px 0 16px; font-size: 14.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.skl-df > div { position: relative; padding: 6px 24px 6px 48px; color: var(--mut); white-space: pre-wrap; }
+.skl-df i { position: absolute; left: 24px; font-style: normal; font-family: var(--mono); }
+.skl-df .pl { background: color-mix(in srgb, var(--ok) 13%, transparent); color: var(--ink); }
+.skl-df .pl i { color: var(--ok); }
+.skl-df .mi { background: color-mix(in srgb, var(--no) 10%, transparent); }
+.skl-df .mi i { color: var(--no); }
+.skl-df .gap { padding: 0 24px 0 48px; color: var(--fnt); }
+
+/* ---------- the editor (skills-edit.js) ---------- */
+.sh .skl-f { margin-top: 0; }
+.skl-fb { padding: 22px 24px 24px; }
+.sh .skl-f .FD + .FD { margin-top: 16px; }
+.sh .skl-when > textarea { height: 42px; min-height: 42px; padding: 10px 0; resize: none; overflow: hidden; }
+/* The field has clear letters; the same text with bold headings lies under it, and gives it its height. */
+.sh .IN.skl-ed { position: relative; display: block; padding: 0; }
+.sh .skl-ed > :is(textarea, .skl-ed-u) { display: block; width: 100%; padding: 16px 18px; font: inherit; line-height: 1.55; white-space: pre-wrap; overflow-wrap: break-word; tab-size: 2; }
+.sh .skl-ed > .skl-ed-u { min-height: 220px; color: var(--ink); pointer-events: none; }
+.sh .skl-ed > textarea { position: absolute; inset: 0; height: 100%; min-height: 0; color: transparent; caret-color: var(--ink); resize: none; overflow: hidden; }
+.skl-ed-u em { font-style: normal; color: var(--fnt); }
+.skl-ed-u b { font-weight: inherit; -webkit-text-stroke: .5px currentColor; } /* a real bold is wider: the letters of the field would not lie on it */
+.skl-ed.plain > .skl-ed-u { visibility: hidden; }
+.sh .skl-ed.plain > textarea { color: var(--ink); }
+@media (pointer: coarse) {
+  .skl-ed > .skl-ed-u { visibility: hidden; }
+  .sh .skl-ed > textarea { color: var(--ink); }
+}
+
+/* What the skill needs: apps and files, as pills (skills-needs.js). */
+.skl-pl { display: flex; flex-wrap: wrap; gap: 8px; }
+.skl-pi { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; height: 36px; padding: 0 11px; border-radius: 999px; box-shadow: inset 0 0 0 1px var(--card-line); font-size: 13.5px; color: var(--ink); }
+.skl-pi > b, .skl-pi-n { min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skl-pi > .J { flex: none; color: var(--fnt); }
+.skl-pi > button.J:hover, .skl-pi-n:hover { color: var(--ink); }
+.skl-pi-n:hover { text-decoration: underline; text-underline-offset: 3px; }
+.sh .skl-pi > .G.ti { margin-left: -3px; }
+.skl-pi.add { color: var(--mut); transition: color .16s; }
+.skl-pi.add:hover, .skl-pi.add[aria-expanded=true] { color: var(--ink); }
+.sh .skl-pl + .opn .P { margin: 12px 0 0; }
+.sh .skl-pick.ar:before { display: none; }
+.sh .skl-pick .PL { max-height: 372px; }
+
+/* ---------- add a skill (skills-add.js), what agents saved (skills-new.js) ---------- */
+.sh .skl-f34 { width: 34px; height: 34px; font-size: 17px; }
+.sh .skl-found > .P { margin-top: 22px; }
+.skl-scroll { max-height: 440px; border-top: 1px solid var(--card-line); overflow: auto; overscroll-behavior: contain; }
+.skl-in { padding: 0 14px 14px; }
+.sh .skl-fl { padding: 6px 8px 8px; border-top: 1px solid var(--card-line); }
+.sh .skl-fl > .R { min-height: 44px; padding: 3px 10px; border-radius: 12px; }
+.sh .skl-fl > .opn .P { margin: 4px 6px 10px; }
+.P > .skl-file:first-child { border-top: 0; }
+.sh .skl-in > .N:first-child { margin-top: 0; }
+.sh .skl-f44 { width: 44px; height: 44px; font-size: 20px; }
+.sh .skl-cards > .P:first-child { margin-top: 0; }
+.skl-card { max-height: 520px; overflow: auto; overscroll-behavior: contain; }
+.sh .skl-card > .skl-md { padding: 18px 24px 22px; }
+
+/* A part of a page with a key, so that it stays the same when another part comes or goes. */
+.sh .skl-pt > .S:first-child { margin-top: 34px; }
+
+/* ---------- the notes (memory.js) ---------- */
+.sh .me-top { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 14px; }
+.sh .me-top > .N { margin-top: 0; }
+.sh .me-top > .N:has(.me-q) { align-items: flex-start; }
+.me-q { display: block; margin-top: 2px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.me-nt { display: flex; flex-direction: column; justify-content: space-between; gap: 18px; width: 100%; min-width: 0; min-height: 112px; padding: 18px; border: 1px solid var(--card-line); border-radius: 18px; background: color-mix(in srgb, var(--card) 55%, transparent); font-size: 15px; line-height: 1.45; color: var(--ink); text-align: left; transition: background .16s, border-color .16s; }
+.me-nt:hover, .me-nt[aria-expanded=true] { background: var(--card); }
+.me-nt[aria-expanded=true] { border-color: color-mix(in srgb, var(--ink) 34%, var(--card-line)); }
+.me-nt-t { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden; white-space: pre-line; overflow-wrap: anywhere; }
+.me-nt-w { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--fnt); }
+.me-pick { position: relative; display: inline-flex; align-items: center; gap: 6px; margin-left: auto; border-radius: 8px; font-size: 13px; color: var(--mut); cursor: pointer; }
+.me-pick:hover { color: var(--ink); }
+.me-pick > select { position: absolute; inset: -8px -6px; width: calc(100% + 12px); opacity: 0; cursor: pointer; font-size: 16px; }
+.me-pick:has(> select:focus-visible) { outline: 2px solid var(--ink); outline-offset: 4px; }
+.sh .me-none { margin-top: 14px; }
+.sh .me-in1 { width: 40px; flex: none; }
+
+/* One note, open in place (memory-note.js). */
+.sh .me-op { margin: 0 16px; padding: 4px 0 10px; }
+.sh .P.me-op { margin: 0; padding: 16px 16px 10px; }
+.sh .me-ta { font-size: 15px; }
+.sh .me-ta > textarea { min-height: 70px; max-height: 60vh; resize: none; }
+.sh .me-kvs { margin-top: 8px; }
+.sh .me-kvs > .KV:first-child { border-top: 0; }
+.sh .me-kv { position: relative; cursor: pointer; }
+.sh .me-kv > .hit { border-radius: 10px; }
+.sh .me-kv > .J { color: var(--mut); transition: transform .2s; }
+.sh .me-kv:has(> [aria-expanded=true]) > .J { transform: rotate(90deg); }
+.sh .me-kv:has(> [aria-expanded=true]) > .J.down { transform: rotate(180deg); }
+.sh .me-ft { min-height: 54px; }
+.sh .me-in { margin: 0 -8px 10px; }
+.sh .me-in .T b { white-space: pre-line; overflow-wrap: anywhere; }
+
+/* The notes of a file, before they come in (memory-io.js). */
+.sh .me-file { margin: 2px 14px 10px; padding: 14px 16px 16px; border: 1px solid var(--card-line); border-radius: 14px; }
+.sh .me-file > .K { padding: 0 0 4px; }
+.me-file li { display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 4px 0; font-size: 13.5px; line-height: 1.4; color: var(--ink); }
+.me-file li > svg { flex: none; color: var(--mut); }
+.me-file li > span:not(.CH) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; overflow: hidden; overflow-wrap: anywhere; }
+.me-file li > .CH { margin-left: auto; }
+.me-file .me-more { padding-left: 26px; color: var(--fnt); }
+.me-file > .BS { margin-top: 12px; }
+
+/* Where notes live (memory-place.js). */
+.sh .me-up { margin: 0 0 14px; }
+.sh .G.me-l { font: 400 22px/1 var(--serif); }
+.sh .G.ti.me-l { font-size: 15px; }
+.sh .I.me-plus { margin-left: 31px; }
+.sh .me-say { margin-top: 18px; }
+.sh .OP.me-res { display: flex; align-items: center; gap: 14px; margin: 0 16px; padding: 4px 0 14px 31px; }
+
+@media (max-width: 600px) {
+  .sh .skl-pt > .S:first-child { margin-top: 26px; }
+  .skl-ask .R > .CH { display: none; }
+  /* A line with two buttons: they go under its words. */
+  .sh :is(.skl-ns, .skl-in, .skl-fb, .me-top, .me-op) .N:has(> .BS), .sh .R.skl-two { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 14px; padding-bottom: 14px; }
+  .sh :is(.skl-ns, .skl-in, .skl-fb, .me-top, .me-op) .N > .BS, .sh .R.skl-two > .BS { grid-column: 2; flex-wrap: wrap; }
+  .sh .R.skl-two > .T b { white-space: normal; }
+  .sh .skl-ft { flex-wrap: wrap; }
+  .sh .skl-ft > span { flex: 0 0 100%; }
+}

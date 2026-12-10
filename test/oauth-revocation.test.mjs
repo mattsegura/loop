@@ -3,14 +3,19 @@
 
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
 import { deleteConnection, disconnectOAuthGrant, revokeUpstreamGrant } from '../lib/connection-admission.mjs';
+import { CLI_TOOL_COMMAND } from '../lib/cli-tool.mjs';
 import { revokeOAuthGrant } from '../lib/oauth.mjs';
-import { LoopStore } from '../lib/store.mjs';
+import { McpOAuthServer, workspaceRevocations } from '../lib/mcp-oauth.mjs';
+import { agentTokenVaultKey, findAgentByToken, generateAgentToken, hashAgentToken } from '../lib/agents.mjs';
+import { handleMcpOAuthPublicRoutes } from '../lib/routes/oauth-consent.mjs';
+import { LoopStore, oauthRotation } from '../lib/store.mjs';
 import { Vault } from '../lib/vault.mjs';
 import { startServer } from '../server.mjs';
 
@@ -502,7 +507,15 @@ async function startRevocationServer(t, handler) {
 }
 
 async function loopWithGrant(t, name, authOrigin) {
-  const dataDir = await tempDir(t, name);
+  // node:test runs t.after hooks in the order they were added, so tempDir() would remove the folder before the
+  // server closes, while it can still write there (logo cache): rmdir then fails with ENOTEMPTY under load.
+  // One hook closes the server first, then removes its folder.
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), `loop-${name}-`));
+  let srv = null;
+  t.after(async () => {
+    await srv?.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
   const store = new LoopStore(dataDir);
   const vault = new Vault(dataDir);
   const added = await store.add({ name: 'Mail', transport: 'http', url: `${authOrigin}/mcp`, enabled: false });
@@ -523,8 +536,7 @@ async function loopWithGrant(t, name, authOrigin) {
     },
   });
 
-  const srv = await startServer({ port: 0, dataDir, authMode: 'local-test', detectLocalAgents: false });
-  t.after(() => srv.close());
+  srv = await startServer({ port: 0, dataDir, authMode: 'local-test', detectLocalAgents: false });
   const base = `http://127.0.0.1:${srv.port}`;
   const setup = await fetch(`${base}/api/auth/setup`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'test-password-123' }) });
   assert.equal(setup.status, 200);
@@ -590,4 +602,174 @@ test('route: DELETE /api/mcps/:id removes the connection when the provider refus
   assert.equal(await vault.get(keys.refresh), null);
   const list = await owner('/api/mcps');
   assert.equal((list.json.mcps || list.json).some((m) => m.id === id), false);
+});
+
+test('replay cutoffs survive cleanup failure and restart, and are scoped to the workspace', async t => {
+  const root = await tempDir(t, 'replay-cutoff');
+  const workspaceId = 'a'.repeat(64);
+  const dir = path.join(root, 'user-workspaces', workspaceId);
+  const store = new LoopStore(dir);
+  const token = generateAgentToken();
+  const clientId = 'test-client';
+  const agent = await store.bindOAuthAgent({ clientId, name: 'Test', tokenHash: hashAgentToken(token) }, async () => {});
+  const oauth = new McpOAuthServer(root);
+  const first = oauth.issueRefreshToken({ clientId, agentId: agent.id, workspaceId, now: Date.now() - 1000 });
+  const params = { refresh_token: first.refreshToken, client_id: clientId };
+  oauth.exchangeRefreshToken(params);
+  assert.equal(oauth.exchangeRefreshToken(params).graceHit, true);
+  assert.deepEqual(workspaceRevocations(dir), []);
+  const rotated = oauth.exchangeRefreshToken(params);
+  oauth.exchangeRefreshToken({ refresh_token: rotated.refreshToken, client_id: clientId });
+  assert.throws(() => oauth.exchangeRefreshToken(params), { replay: true });
+  assert.deepEqual(workspaceRevocations(root), []);
+  const restarted = new LoopStore(dir);
+  const cleanup = restarted.revokeAllOAuthAgentTokens.bind(restarted);
+  restarted.revokeAllOAuthAgentTokens = async () => { throw Error('disk unavailable'); };
+  assert.equal(await findAgentByToken(restarted, token), null);
+  assert.equal(workspaceRevocations(dir)[0].pending, 1);
+  // P1-24: getAgent() and listAgents() also enforce replay cutoffs even while disk cleanup fails.
+  assert.equal((await restarted.getAgent(agent.id)).tokenHash, null);
+  assert.deepEqual((await restarted.getAgent(agent.id)).tokenHashes, []);
+  assert.equal((await restarted.listAgents())[0].tokenHash, null);
+  await assert.rejects(restarted.renewOAuthAgentToken({
+    clientId, agentId: agent.id, tokenHash: hashAgentToken(generateAgentToken()),
+  }, async () => {}), { oauthError: 'invalid_grant' });
+  const fresh = generateAgentToken();
+  await restarted.bindOAuthAgent({ clientId, name: 'Test', tokenHash: hashAgentToken(fresh) }, async () => {});
+  restarted.revokeAllOAuthAgentTokens = cleanup;
+  assert.equal(await findAgentByToken(restarted, token), null);
+  assert.equal(workspaceRevocations(dir)[0].pending, 0);
+  assert.equal((await restarted.listAgents())[0].tokenHash, hashAgentToken(fresh));
+  assert.ok(await findAgentByToken(restarted, fresh));
+});
+
+test('P1-24: same-millisecond re-auth clamps tokenIssuedAt strictly past the replay cutoff', async (t) => {
+  const root = await tempDir(t, 'replay-same-ms');
+  const workspaceId = 'b'.repeat(64);
+  const dir = path.join(root, 'user-workspaces', workspaceId);
+  const store = new LoopStore(dir);
+  const clientId = 'same-ms-client';
+  const oldTok = generateAgentToken();
+  const agent = await store.bindOAuthAgent({ clientId, name: 'SameMs', tokenHash: hashAgentToken(oldTok) }, async () => {});
+  const oauth = new McpOAuthServer(root);
+  const futureCutoff = Date.now() + 60_000;
+  const first = oauth.issueRefreshToken({ clientId, agentId: agent.id, workspaceId, now: futureCutoff - 2000 });
+  const params = { refresh_token: first.refreshToken, client_id: clientId };
+  const rotated = oauth.exchangeRefreshToken(params, { now: futureCutoff - 1000 });
+  oauth.exchangeRefreshToken({ refresh_token: rotated.refreshToken, client_id: clientId }, { now: futureCutoff - 500 });
+  assert.throws(() => oauth.exchangeRefreshToken(params, { now: futureCutoff }), { replay: true });
+
+  // Issue a new token while Date.now() < futureCutoff: tokenIssuedAt must clamp to cutoff + 1.
+  const freshTok = generateAgentToken();
+  const bound = await store.bindOAuthAgent({ clientId, name: 'SameMs', tokenHash: hashAgentToken(freshTok) }, async () => {});
+  assert.ok(bound.tokenIssuedAt[hashAgentToken(freshTok)] > futureCutoff);
+  assert.ok(await findAgentByToken(store, freshTok));
+  assert.equal((await store.getAgent(agent.id)).tokenHash, hashAgentToken(freshTok));
+});
+
+test('P1-23: failed or raced refresh exchange revokes the newly minted access token and cleans Vault', async (t) => {
+  const dir = await tempDir(t, 'refresh-rollback');
+  const store = new LoopStore(dir);
+  const vault = new Vault(dir);
+  const oauth = new McpOAuthServer(dir);
+  const client = oauth.registerClient({ client_name: 'RollbackClient', redirect_uris: ['http://127.0.0.1:9999/cb'], token_endpoint_auth_method: 'none' });
+  const initialTok = generateAgentToken();
+  const agent = await store.bindOAuthAgent(
+    { clientId: client.client_id, name: 'RollbackClient', tokenHash: hashAgentToken(initialTok) },
+    (id) => vault.set(agentTokenVaultKey(id), initialTok, 'Loop agent token'),
+  );
+  const rt = oauth.issueRefreshToken({ clientId: client.client_id, agentId: agent.id, accessTokenHash: hashAgentToken(initialTok) });
+  let mintedToken = null;
+  const ws = {
+    store,
+    vault,
+    async renewOAuthAgentToken(cid, opts) {
+      mintedToken = generateAgentToken();
+      const updated = await store.renewOAuthAgentToken(
+        { clientId: cid, agentId: opts.agentId, tokenHash: hashAgentToken(mintedToken), accessTtlMs: opts.accessTtlMs },
+        (id) => vault.set(agentTokenVaultKey(id), mintedToken, 'Loop agent token'),
+      );
+      return { agent: updated, token: mintedToken };
+    },
+  };
+  const postToken = async (mcpOAuthObj) => {
+    const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt.refreshToken, client_id: client.client_id }).toString();
+    const req = Readable.from([Buffer.from(body)]);
+    req.method = 'POST';
+    req.headers = { 'content-type': 'application/x-www-form-urlencoded' };
+    const out = { status: 0, json: null };
+    const res = {
+      writeHead(s) { out.status = s; },
+      end(txt) { out.json = txt ? JSON.parse(txt) : null; },
+    };
+    await handleMcpOAuthPublicRoutes(req, res, {
+      pathname: '/oauth/token',
+      url: new URL('http://127.0.0.1/oauth/token'),
+      origin: 'http://127.0.0.1',
+      clientIp: '127.0.0.1',
+      hosted: false,
+      mcpOAuth: mcpOAuthObj,
+      workspaces: { local: ws, personal: () => null },
+      tokenRouter: { remember() {} },
+      inFlightRefreshes: new Map(),
+    });
+    return out;
+  };
+
+  // Case 1: exchangeRefreshToken throws after renewOAuthAgentToken minted a new token.
+  const throwingOAuth = Object.create(oauth);
+  throwingOAuth.exchangeRefreshToken = () => {
+    throw Object.assign(new Error('Refresh rotation conflicted.'), { status: 400, oauthError: 'invalid_grant', oauthDescription: 'Refresh rotation conflicted.' });
+  };
+  const errRes = await postToken(throwingOAuth);
+  assert.equal(errRes.status, 400);
+  assert.ok(mintedToken);
+  assert.equal(await findAgentByToken(store, mintedToken), null, 'orphaned access token must be revoked on throw');
+  assert.equal(await vault.get(agentTokenVaultKey(agent.id)), null, 'Vault must not retain orphaned minted token');
+
+  // Case 2: exchangeRefreshToken returns a different rotated access_token (multi-process grace race).
+  const racedToken = generateAgentToken();
+  const racingOAuth = Object.create(oauth);
+  racingOAuth.exchangeRefreshToken = () => ({
+    clientId: client.client_id,
+    graceHit: true,
+    rotatedToPayload: { access_token: racedToken, refresh_token: 'loop_rt_other', token_type: 'Bearer', expires_in: 3600 },
+  });
+  mintedToken = null;
+  const raceRes = await postToken(racingOAuth);
+  assert.equal(raceRes.status, 200);
+  assert.equal(raceRes.json.access_token, racedToken);
+  assert.ok(mintedToken && mintedToken !== racedToken);
+  assert.equal(await findAgentByToken(store, mintedToken), null, 'unused minted token must be revoked on race');
+  assert.equal(await vault.get(agentTokenVaultKey(agent.id)), null, 'Vault must drop unused minted token');
+});
+
+test('applyConnectionPatch clears stale programPath when CLI_TOOL_COMMAND args change', async (t) => {
+  const store = new LoopStore(await tempDir(t, 'cli-program-path'));
+  const conn = await store.add({
+    name: 'GitHub CLI',
+    transport: 'stdio',
+    command: CLI_TOOL_COMMAND,
+    args: ['--program', 'gh'],
+    programPath: '/usr/local/bin/gh',
+  });
+  assert.equal(conn.programPath, '/usr/local/bin/gh');
+  const updated = await store.update(conn.id, { args: ['--program', 'glab'] });
+  assert.equal(updated.programPath, undefined);
+});
+
+test('rotation clamps only the replaced hash in the same write as renewal', async t => {
+  const store = new LoopStore(await tempDir(t, 'atomic-clamp'));
+  const clientId = 'test-client';
+  const [first, sibling, next] = Array.from({ length: 3 }, () => hashAgentToken(generateAgentToken()));
+  const bind = tokenHash => store.bindOAuthAgent({ clientId, name: 'Test', tokenHash }, async () => {});
+  await bind(first);
+  const agent = await bind(sibling);
+  const before = Date.now();
+  const fresh = await oauthRotation.run(first, () => store.renewOAuthAgentToken({
+    clientId, agentId: agent.id, tokenHash: next,
+  }, async () => {}));
+  assert.ok(fresh.tokenExpiries[first] >= before + 60_000 && fresh.tokenExpiries[first] <= Date.now() + 60_000);
+  assert.equal(fresh.tokenExpiries[sibling], agent.tokenExpiries[sibling]);
+  assert.ok(fresh.tokenHashes.includes(next));
 });

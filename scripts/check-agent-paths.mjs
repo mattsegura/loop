@@ -14,7 +14,8 @@
 
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { isMainModule } from '../lib/main-module.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const AGENT_PATHS_FILE = path.join(ROOT, 'lib', 'agents', 'agent-paths.json');
@@ -164,7 +165,7 @@ export async function runAgentPathCheck(argv = process.argv.slice(2), { fetchImp
   return { exitCode: diff.ok ? 0 : 1, diff };
 }
 
-const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 if (isMain) {
   runAgentPathCheck().then(
     ({ exitCode }) => { process.exitCode = exitCode; },

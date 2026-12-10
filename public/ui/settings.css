@@ -1,0 +1,181 @@
+/* Settings and People (ui/settings*.js, ui/people.js), and the pages that an invited person sees (people-join, invite).
+   Everything here starts with set-. */
+
+/* ---------- rows ---------- */
+.set .R, .set .S { scroll-margin: 84px 0 10px; }
+.set .L > .R:has(> .hit[aria-expanded=true]) > .J.chev { transform: rotate(-90deg); }
+.set .L > .R:has(> .hit[aria-expanded=true]):not(:hover) { background: transparent; }
+.set .set-hush:has(> .hit[aria-expanded=true]) > .E { display: none; }
+.set .F.set-f { width: 34px; height: 34px; font-size: 15px; }
+.set-s { display: none; }
+
+/* What a row holds when it is open. */
+.set .opn .OP > .opn > * > .CF { margin-top: 6px; border-radius: 14px; border: 1px solid color-mix(in srgb, var(--no) 28%, var(--card-line)); }
+.set .KV > b { min-width: 0; overflow-wrap: anywhere; text-align: right; }
+.set .KV > .lk, .set .KV > .J { flex: none; }
+.set .set-tall { display: block; padding: 8px 0; }
+.set .set-foot { justify-content: space-between; }
+.set .set-foot > .z { margin-left: auto; }
+.set .set-link:hover > s { color: var(--ink); }
+.set .set-rm > .KV { gap: 13px; padding: 9px 0; }
+.set .set-rm:first-child > .KV { border-top: 0; }
+.set .set-rm .PS { border-top: 0; }
+.set .set-p { font-size: 13.5px; }
+.set .set-note { margin-top: 8px; }
+.set .set-gap { margin-top: 6px; }
+.set-url { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* What happened, or what Loop asks. */
+.set .set-say { display: flex; align-items: center; gap: 13px; padding: 6px 0; }
+.set .set-say > .BS { margin-left: auto; }
+.set .set-ask { justify-content: flex-end; margin-top: 8px; }
+
+/* A line that a person changes, and a small form. */
+.set .set-ed { flex-wrap: wrap; row-gap: 4px; padding: 7px 0; }
+.set .set-ed > label { flex: 1; color: var(--mut); }
+.set .set-ed .IN { flex: 0 1 300px; min-height: 36px; }
+.set .set-ed .IN > input { min-height: 34px; }
+.set .set-ed > p.er { flex: 1 0 100%; text-align: right; }
+.set .set-ed-l { display: flex; align-items: center; gap: 12px; padding: 4px 0 6px 47px; }
+.set .set-ed-l > p.er { text-align: left; }
+.set .set-fm { display: grid; gap: 14px; max-width: 420px; padding: 4px 0 8px; }
+.set .set-fm .FD { margin-top: 0; }
+.set .set-fm > .BS { justify-self: start; }
+.set .set-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.set .set-wait { max-width: 560px; }
+
+/* A choice that looks like plain words, with an arrow. */
+.set .set-pick { position: relative; display: inline-flex; align-items: center; gap: 12px; color: var(--ink); font-weight: 500; cursor: pointer; }
+.set .set-pick:hover { text-decoration: none; }
+.set .set-pick > .J { color: var(--mut); pointer-events: none; }
+.set :is(.set-pick, .set-same) > select { border: 0; background: none; -webkit-appearance: none; appearance: none; color: inherit; font: inherit; text-align: right; text-align-last: right; cursor: pointer; }
+.set .set-pick > select { margin-right: -28px; padding: 4px 28px 4px 0; }
+.set :is(.set-pick, .set-same) > select > option { color: #111; background: #fff; }
+
+/* ---------- the Look, the plan ---------- */
+.set .OP.set-wide { margin: 0; padding: 4px 16px 16px; }
+.set .set-looks { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 12px; }
+.set .set-th { display: block; padding: 0; text-align: center; font-size: 13px; color: var(--mut); cursor: pointer; border-radius: 14px; }
+.set .set-th > b { display: block; margin-top: 9px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.set .set-th:hover > b { color: var(--ink); }
+.set .set-th[aria-checked=true] { --ring: var(--ink); }
+.set .set-th[aria-checked=true] > b { color: var(--ink); font-weight: 600; }
+.set .set-pv { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 14px 10px 10px; border-radius: 14px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--card-line); }
+.set .set-th[aria-checked=true] > .set-pv { box-shadow: 0 0 0 2px var(--ring); }
+.set .set-pv > em { font-family: var(--serif); font-style: normal; font-size: 16px; line-height: 1; color: var(--ink); }
+.set .set-pv > u { width: 100%; height: 12px; border-radius: 5px; background: var(--card); box-shadow: inset 0 0 0 1px var(--card-line); }
+.set .set-g3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; width: 100%; }
+.set .set-g3 > s { height: 20px; border-radius: 5px; background: var(--card); box-shadow: inset 0 0 0 1px var(--card-line); }
+
+.set .set-plans { gap: 10px; }
+.set .set-plan { display: flex; flex-direction: column; padding: 16px; border-radius: 15px; box-shadow: inset 0 0 0 1px var(--card-line); }
+.set .set-plan.is-now { box-shadow: inset 0 0 0 1.5px var(--ink); background: var(--card); }
+.set .set-plan > b { font-size: 14px; font-weight: 600; color: var(--ink); }
+.set .set-cost { margin-top: 14px; white-space: nowrap; }
+.set .set-cost > em { font-family: var(--serif); font-style: normal; font-size: 32px; line-height: 1; color: var(--ink); }
+.set .set-cost > s { margin-left: 6px; text-decoration: none; font-size: 12.5px; color: var(--fnt); }
+.set .set-plan > p { margin: 8px 0 16px; font-size: 13px; }
+.set .set-plan > .B { margin-top: auto; }
+.set .set-wide :is(.set-say, .N) { margin: 4px 0 12px; }
+.set .set-wide .set-wait { padding: 14px 0 2px; }
+.set .set-seats { margin-top: 10px; flex-wrap: wrap; }
+.set .set-step { display: inline-flex; align-items: center; gap: 14px; }
+.set .set-step > b { min-width: 20px; text-align: center; font-weight: 600; color: var(--ink); }
+.set .set-step > button:disabled { opacity: .35; }
+
+/* ---------- the PIN ---------- */
+.set .OP .PS { padding: 14px 0; }
+.set .OP .set-ps { padding: 8px 0 14px; border-top: 0; }
+
+/* ---------- the foot of Settings ---------- */
+.set .set-end { display: flex; justify-content: center; gap: 10px; margin-top: 24px; }
+.set .set-law { margin-top: 10px; font-size: 12px; }
+.set .set-law a:hover { color: var(--mut); text-decoration: underline; text-underline-offset: 3px; }
+
+/* ---------- people ---------- */
+.set .set-logos { flex: none; gap: 6px; }
+.set .set-k { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.set .set-k2 { margin-top: 10px; }
+.set .set-same { flex: none; font-size: 13px; }
+.set .set-pl { padding: 8px 12px 10px; }
+.set .set-pl-q { padding: 4px 8px 8px; }
+.set .set-pl-n { padding: 0 20px 16px; }
+.set .set-pk > .J.file { width: 22px; }
+.set .set-more > .J { width: 18px; }
+.set .set-more b { color: var(--mut); }
+.set .set-choose { margin: 0 -8px; padding-bottom: 8px; }
+.set .set-choose .R { min-height: 46px; padding: 4px 8px; border-radius: 12px; }
+.set .set-choose .K { padding-top: 8px; }
+.set .set-who > input { display: block; width: 100%; height: 57px; padding: 0 20px; border: 0; background: none; font: inherit; font-size: 16px; color: var(--ink); outline: none; }
+.set .set-who > input::placeholder { color: var(--fnt); }
+.set .set-who > .er { padding: 0 20px 12px; }
+.set .set-l14 { margin-top: 14px; }
+
+/* A big box with one thing in it: a link to send, a question to a person. */
+.set .P.set-p0 { margin-top: 0; }
+.set .set-in { box-sizing: border-box; width: 520px; max-width: 100%; margin: 0 auto; padding: 36px 0 34px; }
+.set .set-in.is-small { width: 440px; }
+.set .set-il { display: flex; justify-content: center; }
+.set .set-done { margin-top: 20px; font-size: 15px; text-align: center; color: var(--ink); }
+.set .set-gap16 { margin-top: 16px; }
+.set .set-gap18 { margin-top: 18px; }
+.set .set-gap20 { margin-top: 20px; }
+.set .set-gap24 { margin-top: 24px; }
+
+/* The pages that an invited person sees. */
+.set .set-get { padding: 30px 0 32px; }
+.set .set-gap8 { margin-top: 8px; }
+.set .set-gap10 { margin-top: 10px; }
+.set .set-ap { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px 8px; margin-bottom: 26px; }
+.set .set-ap > div { display: flex; flex-direction: column; align-items: center; width: calc((100% - 24px) / 4); font-size: 13px; line-height: 1.5; text-align: center; color: var(--mut); overflow-wrap: anywhere; }
+.set .set-ap > div > span { margin-top: 8px; }
+.set .set-ap > div > .I.hg { width: 44px; height: 44px; border-radius: 13px; }
+.set .set-ap > div > .I.hg:before { width: 20px; height: 20px; }
+.set .set-ap s { text-decoration: none; font-size: 11px; line-height: 1.35; color: var(--fnt); }
+.set .set-ap-m { margin: -12px 0 22px; text-align: center; font-size: 13px; }
+.set .set-in > .er { margin-top: 12px; text-align: center; }
+.set .er:empty { display: none; }
+.set .set-c { margin-top: 12px; text-align: center; }
+.set .set-sk { display: grid; gap: 10px; padding: 60px 0; }
+.set .set-sk > .SK { height: 46px; }
+.set .H > h1 { margin-top: 10px; font: 600 16px/1.35 var(--sans); color: var(--ink); overflow-wrap: anywhere; }
+.set .H > p { max-width: 400px; }
+.set .set-acts { flex-wrap: wrap; }
+.set .sh-b > .N { margin-bottom: 12px; }
+.set .set-ck { margin: 20px 0 24px; }
+.set .set-now { width: auto; padding: 44px 20px 42px; }
+.set .set-now > p { margin-top: 24px; font-size: 15px; text-align: center; color: var(--ink); }
+.set .B.set-s { display: none; }
+.set .set-ck > p { display: flex; align-items: flex-start; gap: 12px; padding: 5px 0; font-size: 15px; line-height: 1.43; color: var(--ink); }
+.set .set-ck > p > .J { margin-top: 2px; }
+
+@media (max-width: 600px) {
+  .set-l { display: none; }
+  .set-s { display: inline; }
+  .set .OP:not(.set-wide) { margin-left: 16px; }
+  .set .OP.set-wide { padding: 4px 13px 14px; }
+  .set .set-looks { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 8px; }
+  .set .set-pv { padding: 12px 7px 8px; }
+  .set .set-th { font-size: 12px; }
+  .set .set-say { flex-wrap: wrap; }
+  .set .set-say > .T { flex: 1 1 60%; }
+  .set .set-say > .BS { margin-left: 47px; }
+  .set .KV:has(> .set-logos > .E) { flex-wrap: wrap; row-gap: 8px; padding: 10px 0; }
+  .set .KV > .set-logos:has(> .E) { order: 1; flex: 1 0 100%; }
+  .set .set-rm s { white-space: normal; }
+  .set .set-ed > label { flex: 1 0 100%; }
+  .set .set-ed .IN { flex: 1 1 0; }
+  .set .set-ed-l { padding-left: 0; flex-wrap: wrap; }
+  .set .set-two { grid-template-columns: 1fr; }
+  .set .set-pk:has(> .SG) { flex-wrap: wrap; }
+  .set .set-pk:has(> .SG) > .T { flex: 1 1 50%; }
+  .set .set-pk > .SG { margin: 0 0 8px 68px; }
+  .set .set-in { padding: 30px 20px 24px; }
+  .set .set-ap > div { width: calc((100% - 8px) / 2); }
+  .set .set-p0 > .PF { flex-wrap: wrap; gap: 4px 18px; }
+  .set .set-now { padding: 34px 20px; }
+  .set .set-now > p { margin-top: 22px; }
+  .set .set-now + .PF { justify-content: center; text-align: center; }
+  .set .set-il > .il { margin: 0 -20px; }
+  .set .B.set-s { display: flex; margin-top: 16px; }
+}

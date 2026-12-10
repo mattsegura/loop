@@ -34,7 +34,7 @@ async function setupServer(t, extraOpts = {}) {
   const pinRes = await fetch(`${base}/api/auth/vault-pin`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Cookie: cookie },
-    body: JSON.stringify({ next: '246810' }),
+    body: JSON.stringify({ next: '2468' }),
   });
   assert.equal(pinRes.status, 200);
   // A Connection with a write tool (send_note) that works offline.

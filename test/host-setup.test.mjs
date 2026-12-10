@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseHTML } from 'linkedom';
 import { HOST_KINDS, hostSetup, hostSetupHtml, publicMcpEndpoint } from '../public/host-setup.js';
-import { INSTALL_KINDS, kindLabel } from '../public/agent-mark.js';
+import { kindOf } from '../public/ui/agents-kinds.js';
+import { INSTALLABLE_HARNESSES } from '../lib/agent-installer.mjs';
 import { AGENT_KINDS } from '../lib/store.mjs';
 import { AgentHandoffStore, formatAgentHandoff, normalizeAgentKind } from '../lib/agent-handoff.mjs';
 
@@ -10,7 +11,7 @@ const url = 'https://loop.example.org/w/work/mcp?project=design';
 test('host setup keeps an invite on its grant and never puts its key or claim code in a prompt', () => {
   for (const kind of HOST_KINDS) {
     assert.ok(AGENT_KINDS.includes(kind));
-    assert.ok(!INSTALL_KINDS.includes(kind));
+    assert.ok(!INSTALLABLE_HARNESSES.includes(kind));
     assert.equal(normalizeAgentKind(kind), kind);
     const own = hostSetup(kind, url);
     const invite = hostSetup(kind, url, true);
@@ -22,12 +23,12 @@ test('host setup keeps an invite on its grant and never puts its key or claim co
     assert.equal(handoff.cliCommand, null);
     assert.equal(handoff.onePrompt, null);
     assert.equal(handoff.inviteUrl, 'https://loop.example.org/a/fake#FIXTURE');
-    assert.notEqual(kindLabel(kind), 'Other');
+    assert.ok(kindOf(kind)?.name);
   }
   const grok = hostSetup('grok-bot', url);
   assert.equal(new URL(grok.open).searchParams.get('text'), grok.prompt);
   assert.match(grok.steps, /Every Bot/);
-  assert.equal(kindLabel('muse'), 'Muse Code');
+  assert.equal(kindOf('muse').name, 'Muse Code');
   assert.equal(normalizeAgentKind('', 'Claude Duet'), 'claude-duet');
 });
 
@@ -59,41 +60,44 @@ test('a hosted setup never substitutes another workspace for a local or credenti
 });
 
 test('a Grok invite stays on its original grant until the recipient explicitly claims the key', async (t) => {
-  const { document } = parseHTML('<html><body><main id="card"></main><footer id="foot"></footer></body></html>');
+  const { document, Element } = parseHTML('<html><body><main id="main"><div class="view"></div></main><div id="toast"></div></body></html>');
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
     const body = JSON.parse(options.body);
     assert.equal(body.id, 'abcd567890');
     assert.equal(body.claimCode, 'fixture-code');
     if (_url.endsWith('/preview')) return Response.json({
-      mcpUrl: url, from: 'Fixture owner', agent: { kind: 'grok-bot', name: 'Fixture', connectionCount: 0, skillCount: 0, memoryAccess: 'none' },
+      mcpUrl: url, from: 'Fixture owner', expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      agent: { kind: 'grok-bot', name: 'Fixture', connections: [], connectionCount: 0, skillCount: 0, memoryAccess: 'none' },
     });
     if (_url.endsWith('/status')) return Response.json({ claimed: true, connected: true });
     assert.ok(_url.endsWith('/claim'));
     assert.equal(body.clientId, 'grok-bot');
     return Response.json({ mcp_url: url, access_token: 'fixture-key' });
   });
-  globalThis.document = document;
-  globalThis.location = { pathname: '/a/abcd567890', hash: '#fixture-code' };
-  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const address = { origin: 'https://loop.example.org', pathname: '/a/abcd567890', hash: '#fixture-code' };
+  const history = { replaceState: (_state, _title, to) => { address.shown = to; } };
+  const globals = { document, Element, location: address, history, requestAnimationFrame: () => 0 };
+  Object.assign(globalThis, globals);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tick = async () => { for (let i = 0; i < 3; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+  const click = (what) => document.querySelector(what).dispatchEvent(new document.defaultView.Event('click', { bubbles: true, cancelable: true }));
   try {
     await import('../public/agent-link.js?host-setup-test');
     await tick();
-    document.querySelector('[data-do="host"]').click();
+    assert.equal(address.shown, '/a/abcd567890', 'the code leaves the address of the browser');
     const link = document.querySelector('a[href^="https://cursor.com/grok-bot/link/v1/prompt?"]');
     assert.ok(link);
     assert.doesNotMatch(link.getAttribute('href'), /fixture-code|fixture-key/);
-    assert.equal(fetch.mock.callCount(), 1);
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    document.querySelector('[data-do="claim-host"]').click();
+    assert.equal(fetch.mock.callCount(), 1, 'a look at the link does not use it');
+    click('[data-act="key"]');
     await tick();
     assert.equal(fetch.mock.callCount(), 2);
-    assert.ok(document.querySelector('[data-host-copy="key"]'));
-    assert.doesNotMatch(document.body.innerHTML, /Register automatically|connect\.mjs|fixture-key/);
+    assert.ok(document.querySelector('[data-act="copy-key"]'));
+    assert.doesNotMatch(document.body.innerHTML, /Register automatically|connect\.mjs|fixture-key|fixture-code/);
     t.mock.timers.tick(2500);
     await tick();
     assert.match(document.querySelector('h1').textContent, /connected/);
   } finally {
-    delete globalThis.document;
-    delete globalThis.location;
+    for (const name of Object.keys(globals)) delete globalThis[name];
   }
 });

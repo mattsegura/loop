@@ -23,7 +23,7 @@ import {
 import { AGENT_MANIFEST_BY_ID, getAgentSkillPaths, resolveAgentConfigDir } from '../lib/agents/manifest.mjs';
 import { inferAgentKind } from '../lib/mcp-oauth.mjs';
 import { AGENT_KINDS } from '../lib/store.mjs';
-import { INSTALL_KINDS, kindLabel } from '../public/agent-mark.js';
+import { kindOf } from '../public/ui/agents-kinds.js';
 import {
   HOST_KINDS,
   LOCAL_HOST_KINDS,
@@ -54,10 +54,10 @@ test('Orca and OpenClaw are kinds of agent, with a label, an alias and a manifes
     assert.ok(AGENT_KINDS.includes(kind), kind);
     assert.ok(HOST_KINDS.includes(kind) && LOCAL_HOST_KINDS.includes(kind), kind);
     assert.equal(hostNeedsCloud(kind), false, `${kind} works with a Loop on the same computer`);
-    assert.ok(!INSTALL_KINDS.includes(kind) && !INSTALLABLE_HARNESSES.includes(kind), `Loop writes no config file of ${kind}`);
+    assert.ok(!INSTALLABLE_HARNESSES.includes(kind), `Loop writes no config file of ${kind}`);
     assert.equal(normalizeAgentKind(kind), kind);
   }
-  assert.deepEqual([kindLabel('orca'), kindLabel('openclaw')], ['Orca', 'OpenClaw']);
+  assert.deepEqual([kindOf('orca').name, kindOf('openclaw').name], ['Orca', 'OpenClaw']);
   assert.deepEqual(['grok-bot', 'claude-duet'].map(hostNeedsCloud), [true, true]);
   assert.equal(hostNeedsCloud('cursor'), false, 'not a host');
   assert.deepEqual(

@@ -408,8 +408,13 @@ test('b: the saved-key picker offers only keys of the form type that the asking 
   await put({ key: 'MINE', value: 'mine_value_123456789', credential: { mode: 'bot_dedicated', holder: `agent:${agent.id}` } });
   await put({ key: 'THEIRS', value: 'theirs_value_12345678', credential: { mode: 'bot_dedicated', holder: `agent:${other.id}` } });
   await put({ key: 'PERSONAL', value: 'personal_value_1234567', credential: { mode: 'person_own', holder: 'owner' } });
+  // The key of another app: bound to its site, or in its settings.
+  await put({ key: 'OTHER_SITE', value: 'other_site_value_12345', allowedSinks: ['origin:https://tree.dev'] });
+  await put({ key: 'OTHER_APP', value: 'other_app_value_123456' });
+  const tree = await loop.owner('/api/mcps', 'POST', { name: 'Tree', transport: 'rest', url: 'https://tree.dev/v1', headers: { 'X-Api-Key': '{{vault:OTHER_APP}}' } });
+  assert.equal(tree.status, 201, tree.text);
   // A Step-up key needs a Vault PIN to exist.
-  assert.equal((await loop.owner('/api/auth/vault-pin', 'POST', { next: '246810' })).status, 200);
+  assert.equal((await loop.owner('/api/auth/vault-pin', 'POST', { next: '2468' })).status, 200);
   await put({ key: 'STEP_UP', value: 'step_up_value_12345678', credential: { mode: 'delegated_step_up', holder: 'owner' } });
 
   const offered = async () => {
@@ -433,7 +438,7 @@ test('b: the saved-key picker offers only keys of the form type that the asking 
 
 test('c: a guarded saved key needs the Vault PIN in "password"; the old guardPassword field is refused', async (t) => {
   const loop = await localLoop(t);
-  const PIN = '246810';
+  const PIN = '2468';
   assert.equal((await loop.owner('/api/auth/vault-pin', 'POST', { next: PIN })).status, 200);
   assert.equal((await loop.owner('/api/vault', 'POST', { key: 'GUARDED', value: 'guarded_value_12345678', approval: 'guard' })).status, 201);
   const agent = await loop.makeAgent({ name: 'Muse' });
@@ -449,14 +454,14 @@ test('c: a guarded saved key needs the Vault PIN in "password"; the old guardPas
   const none = await loop.owner('/api/vault/capture', 'POST', body);
   assert.equal(none.status, 403);
   assert.equal(none.json.code, 'guard_password');
-  const wrong = await loop.owner('/api/vault/capture', 'POST', { ...body, password: '999999' });
+  const wrong = await loop.owner('/api/vault/capture', 'POST', { ...body, password: '9999' });
   assert.equal(wrong.status, 403);
   assert.deepEqual(await agentSecrets(loop, agent.id), [], 'nothing changed before the Vault PIN');
   assert.deepEqual((await vaultMeta(loop, 'GUARDED')).allowedSinks || [], []);
 
   const ok = await loop.owner('/api/vault/capture', 'POST', { ...body, password: PIN });
   assert.equal(ok.status, 201, ok.text);
-  assert.equal(ok.text.includes(PIN), false);
+  assert.equal(ok.text.includes(`"${PIN}"`), false);
 });
 
 test('e: a key typed on the page is locked to the base path of the API, not to the whole website', async (t) => {

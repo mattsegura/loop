@@ -20,25 +20,13 @@ import {
   isValidTarballFilename,
   sha256Buffer,
   sha256File,
-  signAgentFilesManifest,
-  verifyAgentFilesSignature,
 } from '../lib/release.mjs';
-import {
-  DEFAULT_SESSION_START_DATA,
-  TRUSTED_RELEASE_PUBLIC_KEYS,
-  maybeSpawnBackgroundRefresh,
-  refreshStandaloneAgentFiles,
-  sessionStartContext,
-  validateSessionStartData,
-  verifyEd25519ManifestSignature,
-} from '../hooks/loop-hook.mjs';
 import { runConnectCli } from '../scripts/connect-agents.mjs';
 import { runLoopCli, validateReleaseOrigin } from '../scripts/loop-cli.mjs';
-import { installAgentHooks, refreshAgentHooks } from '../lib/agent-hooks.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
-async function makeMockReleaseArchive(outDir, { releaseTag, commit, notes = '' }) {
+async function makeMockReleaseArchive(outDir, { releaseTag, commit, notes = '', includeRelay = true }) {
   const stage = await mkdtemp(path.join(os.tmpdir(), 'loop-tar-stage-'));
   try {
     await writeFile(path.join(stage, 'RELEASE'), `${releaseTag} ${commit}\n`);
@@ -46,8 +34,9 @@ async function makeMockReleaseArchive(outDir, { releaseTag, commit, notes = '' }
     await writeFile(path.join(stage, 'server.mjs'), 'export const loaded = true;\n');
     await mkdir(path.join(stage, 'scripts'), { recursive: true });
     await writeFile(path.join(stage, 'scripts', 'loop-cli.mjs'), 'console.log("ok");\n');
-    await mkdir(path.join(stage, 'hooks'), { recursive: true });
-    await writeFile(path.join(stage, 'hooks', 'loop-hook.mjs'), '#!/usr/bin/env node\n');
+    if (includeRelay) {
+      await writeFile(path.join(stage, 'scripts', 'loop-relay.mjs'), 'console.log("relay");\n');
+    }
     await mkdir(path.join(stage, 'skills', 'loop'), { recursive: true });
     await writeFile(path.join(stage, 'skills', 'loop', 'SKILL.md'), `---\nname: "loop"\n---\n# Loop ${releaseTag}\n`);
 
@@ -151,8 +140,8 @@ test('server serves /release.json, /install.sh, /agent-files/*, /downloads/*, re
   assert.equal(manifest.tarball.url, `${base}/downloads/loop-latest.tar.gz`);
   assert.equal(manifest.tarball.versionedUrl, `${base}/downloads/${rel1.filename}`);
   assert.match(manifest.agentFiles.skill.sha256, /^[0-9a-f]{64}$/);
-  assert.match(manifest.agentFiles.sessionStart.sha256, /^[0-9a-f]{64}$/);
-  assert.match(manifest.agentFiles.hook.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(manifest.agentFiles.sessionStart, undefined);
+  assert.equal(manifest.agentFiles.hook, undefined);
   assert.match(manifest.agentFiles.connect.sha256, /^[0-9a-f]{64}$/);
 
   // /downloads/loop-latest.tar.gz matches SHA-256 and blocks path traversal.
@@ -166,12 +155,6 @@ test('server serves /release.json, /install.sh, /agent-files/*, /downloads/*, re
   const skillRes = await fetch(manifest.agentFiles.skill.url);
   assert.equal(skillRes.status, 200);
   assert.equal(sha256Buffer(Buffer.from(await skillRes.arrayBuffer())), manifest.agentFiles.skill.sha256);
-  const sessionStartRes = await fetch(manifest.agentFiles.sessionStart.url);
-  assert.equal(sessionStartRes.status, 200);
-  assert.equal(sha256Buffer(Buffer.from(await sessionStartRes.arrayBuffer())), manifest.agentFiles.sessionStart.sha256);
-  const hookRes = await fetch(manifest.agentFiles.hook.url);
-  assert.equal(hookRes.status, 200);
-  assert.equal(sha256Buffer(Buffer.from(await hookRes.arrayBuffer())), manifest.agentFiles.hook.sha256);
 
   // /install.sh substitutes the server origin.
   const installScript = await (await fetch(`${base}/install.sh`)).text();
@@ -254,10 +237,10 @@ test('connect-agents --update and --check refresh hosted agent skill and hook wi
   const codexLink = await lstat(path.join(home, '.codex', 'skills', 'loop'));
   assert.equal(codexLink.isSymbolicLink(), true);
 
-  // Verify SessionStart hook was added while preserving existing keys.
+  // Existing Claude settings are preserved and no Loop hook is added.
   const claudeSettings = JSON.parse(await readFile(path.join(home, '.claude', 'settings.json'), 'utf8'));
   assert.equal(claudeSettings.theme, 'dark');
-  assert.ok(claudeSettings.hooks.SessionStart.some((g) => g.hooks.some((h) => h.command.includes('loop-hook.mjs'))));
+  assert.equal(claudeSettings.hooks, undefined);
 
   // Subsequent --check reports up to date.
   const checkAfter = await runConnectCli(['--url', base, '--check'], { home, env: {}, log: () => {} });
@@ -340,368 +323,20 @@ test('loop CLI downloads, verifies SHA-256, updates, refuses corrupt checksums, 
   await assert.rejects(() => runLoopCli(['update', '--url', base, '--no-hooks'], deps), /SHA-256 mismatch/);
   assert.equal(await realpath(path.join(installRoot, 'current')), await realpath(second.dir));
 
+  // A release missing scripts/loop-relay.mjs fails the smoke check and keeps release 2 active.
+  await makeMockReleaseArchive(releasesDir, {
+    releaseTag: 'release/20261125-150000',
+    commit: 'cccccccccccccccccccccccccccccccccccccccc',
+    notes: 'Broken release missing relay.',
+    includeRelay: false,
+  });
+  await assert.rejects(() => runLoopCli(['update', '--url', base, '--no-hooks'], deps), /loop-relay\.mjs/);
+  assert.equal(await realpath(path.join(installRoot, 'current')), await realpath(second.dir));
+
   // Rollback switches cleanly back to release 1.
   const rolled = await runLoopCli(['rollback', '--no-hooks'], deps);
   assert.equal(rolled.ok, true);
   assert.equal(rolled.rolledBack, true);
   assert.equal(rolled.version, 'release/20261125-120000');
   assert.equal(await realpath(path.join(installRoot, 'current')), await realpath(first.dir));
-});
-
-test('hooks/session-start.json matches built-in defaults and rejects malformed schemas', async () => {
-  const fileData = JSON.parse(await readFile(path.join(ROOT, 'hooks', 'session-start.json'), 'utf8'));
-  assert.ok(validateSessionStartData(fileData));
-  for (const client of ['claude-code', 'codex', 'muse', 'cursor', '']) {
-    assert.equal(
-      sessionStartContext({ client, data: fileData }),
-      sessionStartContext({ client, data: DEFAULT_SESSION_START_DATA }),
-    );
-  }
-  assert.equal(validateSessionStartData({ schemaVersion: 2 }), null);
-  assert.equal(validateSessionStartData({ ...fileData, lines: [] }), null);
-  assert.equal(validateSessionStartData({ ...fileData, connectHelp: { '../bad': 'x' } }), null);
-  assert.equal(validateSessionStartData({ ...fileData, orderRule: 'bad\u0000text' }), null);
-});
-
-test('Ed25519 agent-files signing verifies valid manifests and rejects tampering or wrong keys', () => {
-  assert.ok(TRUSTED_RELEASE_PUBLIC_KEYS.length >= 1);
-  assert.equal(
-    verifyEd25519ManifestSignature(
-      { release: 'r1', agentFiles: {}, agentFilesSignature: { alg: 'ed25519', sig: Buffer.alloc(64).toString('base64') } },
-      TRUSTED_RELEASE_PUBLIC_KEYS,
-    ).ok,
-    false,
-  );
-
-  const keyA = generateKeyPairSync('ed25519', {
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-  });
-  const keyB = generateKeyPairSync('ed25519', {
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-  });
-
-  const hashes = {
-    release: 'release/20261128-000000',
-    skillSha256: 'a'.repeat(64),
-    sessionStartSha256: 'b'.repeat(64),
-    hookSha256: 'c'.repeat(64),
-  };
-  const sig = signAgentFilesManifest(hashes, keyA.privateKey);
-  assert.equal(sig.alg, 'ed25519');
-  assert.equal(verifyAgentFilesSignature(sig, hashes, [keyA.publicKey]).ok, true);
-  assert.equal(verifyAgentFilesSignature(sig, hashes, [keyB.publicKey]).ok, false);
-  assert.equal(
-    verifyAgentFilesSignature(sig, { ...hashes, hookSha256: 'd'.repeat(64) }, [keyA.publicKey]).ok,
-    false,
-  );
-
-  const manifest = {
-    release: hashes.release,
-    agentFiles: {
-      skill: { sha256: hashes.skillSha256 },
-      sessionStart: { sha256: hashes.sessionStartSha256 },
-      hook: { sha256: hashes.hookSha256 },
-    },
-    agentFilesSignature: sig,
-  };
-  assert.equal(verifyEd25519ManifestSignature(manifest, [keyA.publicKey]).ok, true);
-  assert.equal(verifyEd25519ManifestSignature(manifest, []).ok, false);
-  assert.equal(
-    verifyEd25519ManifestSignature(
-      { ...manifest, agentFiles: { ...manifest.agentFiles, hook: { sha256: 'f'.repeat(64) } } },
-      [keyA.publicKey],
-    ).ok,
-    false,
-  );
-});
-
-async function startMockAgentFilesServer(initial) {
-  const state = { ...initial };
-  let manifestHits = 0;
-  const server = http.createServer((req, res) => {
-    const origin = `http://127.0.0.1:${server.address().port}`;
-    if (req.url === '/redirect-skill') {
-      res.writeHead(302, { Location: `${origin}/agent-files/loop-skill.md` });
-      return res.end();
-    }
-    if (req.url === '/release.json') {
-      manifestHits += 1;
-      const skillBuf = Buffer.from(state.skill, 'utf8');
-      const sessionStartBuf = Buffer.from(state.sessionStart, 'utf8');
-      const hookBuf = Buffer.from(state.hook, 'utf8');
-      const skillSha256 = state.overrideSkillSha || sha256Buffer(skillBuf);
-      const sessionStartSha256 = state.overrideSessionStartSha || sha256Buffer(sessionStartBuf);
-      const hookSha256 = state.overrideHookSha || sha256Buffer(hookBuf);
-      const sig = state.privateKey
-        ? signAgentFilesManifest(
-            { release: state.release, skillSha256, sessionStartSha256, hookSha256 },
-            state.privateKey,
-          )
-        : undefined;
-      const body = JSON.stringify({
-        app: 'loop-hub',
-        version: '1.0.0',
-        release: state.release,
-        agentFiles: {
-          skill: { url: state.skillUrl || `${origin}/agent-files/loop-skill.md`, sha256: skillSha256 },
-          sessionStart: {
-            url: state.sessionStartUrl || `${origin}/agent-files/session-start.json`,
-            sha256: sessionStartSha256,
-          },
-          hook: { url: state.hookUrl || `${origin}/agent-files/loop-hook.mjs`, sha256: hookSha256 },
-        },
-        ...(sig ? { agentFilesSignature: sig } : {}),
-      });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(body);
-    }
-    if (req.url === '/agent-files/loop-skill.md') {
-      res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8' });
-      return res.end(state.skill);
-    }
-    if (req.url === '/agent-files/session-start.json') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(state.sessionStart);
-    }
-    if (req.url === '/agent-files/loop-hook.mjs') {
-      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
-      return res.end(state.hook);
-    }
-    res.writeHead(404);
-    res.end('not found');
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return {
-    origin: `http://127.0.0.1:${server.address().port}`,
-    state,
-    getManifestHits: () => manifestHits,
-    close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }),
-  };
-}
-
-test('standalone background refresh updates SKILL.md and session-start.json silently, guards loop-hook.mjs with Ed25519, and never false-positives on release tag', async (t) => {
-  const home = await mkdtemp(path.join(os.tmpdir(), 'loop-auto-refresh-'));
-  await mkdir(path.join(home, '.claude'), { recursive: true });
-  await mkdir(path.join(home, '.cursor'), { recursive: true });
-
-  const initialSkill = await readFile(path.join(ROOT, 'skills', 'loop', 'SKILL.md'), 'utf8');
-  const initialSessionStart = await readFile(path.join(ROOT, 'hooks', 'session-start.json'), 'utf8');
-  const initialHook = await readFile(path.join(ROOT, 'hooks', 'loop-hook.mjs'), 'utf8');
-
-  const mock = await startMockAgentFilesServer({
-    release: 'release/20261128-000001',
-    skill: initialSkill,
-    sessionStart: initialSessionStart,
-    hook: initialHook,
-    privateKey: null,
-  });
-  // Close the server before its folder goes: a server that still writes there makes the delete fail,
-  // and a failed hook leaves the server open, so the test file never ends.
-  t.after(async () => {
-    await mock.close();
-    await rm(home, { recursive: true, force: true });
-  });
-
-  // 1. Initial install via connect-agents --update writes skill, session-start.json, hook, and symlinks.
-  const installed = await runConnectCli(['--url', mock.origin, '--update'], { home, env: {}, log: () => {} });
-  assert.equal(installed.ok, true);
-  const agentFilesDir = path.join(home, '.loop', 'agent-files');
-  const hookPath = path.join(agentFilesDir, 'loop-hook.mjs');
-  const skillPath = path.join(agentFilesDir, 'skills', 'loop', 'SKILL.md');
-  const sessionStartPath = path.join(agentFilesDir, 'session-start.json');
-  assert.equal((await lstat(path.join(home, '.cursor', 'skills', 'loop'))).isSymbolicLink(), true);
-
-  // 2. Unrelated server release tag bump MUST NOT report updateAvailable.
-  mock.state.release = 'release/20261128-000002';
-  const connectCheck = await runConnectCli(['--url', mock.origin, '--check'], { home, env: {}, log: () => {} });
-  assert.equal(connectCheck.updateAvailable, false);
-  const hookCheck = await refreshStandaloneAgentFiles({ dir: agentFilesDir, checkOnly: true });
-  assert.equal(hookCheck.updateAvailable, false);
-
-  // 3. Local Loop checkout (no sibling release.json) and LOOP_NO_AUTO_UPDATE=1 never spawn background refresh.
-  let spawnCount = 0;
-  assert.equal(
-    maybeSpawnBackgroundRefresh({
-      hookScript: path.join(ROOT, 'hooks', 'loop-hook.mjs'),
-      env: { LOOP_AGENT_UPDATE_INTERVAL_MS: '0' },
-      spawnImpl: () => { spawnCount += 1; },
-    }),
-    false,
-  );
-  assert.equal(
-    maybeSpawnBackgroundRefresh({
-      hookScript: hookPath,
-      env: { LOOP_NO_AUTO_UPDATE: '1', LOOP_AGENT_UPDATE_INTERVAL_MS: '0' },
-      spawnImpl: () => { spawnCount += 1; },
-    }),
-    false,
-  );
-  // Fresh install is throttled within the default 6h window.
-  assert.equal(
-    maybeSpawnBackgroundRefresh({
-      hookScript: hookPath,
-      env: {},
-      spawnImpl: () => { spawnCount += 1; },
-    }),
-    false,
-  );
-  assert.equal(spawnCount, 0);
-
-  // 4. Publish updated SKILL.md, updated session-start.json, AND unsigned loop-hook.mjs change.
-  const updatedSkill = `${initialSkill}\n<!-- updated-skill-v2 -->\n`;
-  const parsedSS = JSON.parse(initialSessionStart);
-  const updatedSessionStartObj = {
-    ...parsedSS,
-    lines: [...parsedSS.lines, 'Fresh server session-start rule v2.'],
-  };
-  const updatedHookV2 = `${initialHook}\n// signed-hook-v2\n`;
-  mock.state.release = 'release/20261128-000003';
-  mock.state.skill = updatedSkill;
-  mock.state.sessionStart = JSON.stringify(updatedSessionStartObj, null, 2) + '\n';
-  mock.state.hook = updatedHookV2;
-
-  // Trigger real session-start subprocess with 0ms interval -> emits immediately and spawns detached refresh.
-  const sessionRun1 = spawnSync(process.execPath, [hookPath, 'session-start', '--client', 'claude-code'], {
-    encoding: 'utf8',
-    timeout: 5_000,
-    env: { ...process.env, LOOP_AGENT_UPDATE_INTERVAL_MS: '0' },
-  });
-  assert.equal(sessionRun1.status, 0);
-  const out1 = JSON.parse(sessionRun1.stdout.trim());
-  assert.equal(out1.hookSpecificOutput.hookEventName, 'SessionStart');
-  assert.doesNotMatch(out1.hookSpecificOutput.additionalContext, /Fresh server session-start rule v2/);
-
-  // Wait for detached background refresh to finish writing SKILL.md and session-start.json.
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    const curSkill = await readFile(skillPath, 'utf8').catch(() => '');
-    const curSS = await readFile(sessionStartPath, 'utf8').catch(() => '');
-    if (curSkill.includes('updated-skill-v2') && curSS.includes('Fresh server session-start rule v2')) break;
-    await new Promise((r) => setTimeout(r, 40));
-  }
-
-  // Both Claude Code and Cursor symlinks now read the updated SKILL.md!
-  assert.match(await readFile(path.join(home, '.claude', 'skills', 'loop', 'SKILL.md'), 'utf8'), /updated-skill-v2/);
-  assert.match(await readFile(path.join(home, '.cursor', 'skills', 'loop', 'SKILL.md'), 'utf8'), /updated-skill-v2/);
-
-  // Next session-start immediately uses updated session-start.json!
-  const sessionRun2 = spawnSync(process.execPath, [hookPath, 'session-start', '--client', 'claude-code'], {
-    encoding: 'utf8',
-    timeout: 5_000,
-    env: { ...process.env, LOOP_NO_AUTO_UPDATE: '1' },
-  });
-  assert.equal(sessionRun2.status, 0);
-  const out2 = JSON.parse(sessionRun2.stdout.trim());
-  assert.match(out2.hookSpecificOutput.additionalContext, /Fresh server session-start rule v2/);
-
-  // Unsigned loop-hook.mjs was NOT silently overwritten in background; pendingHookUpdate was recorded.
-  assert.doesNotMatch(await readFile(hookPath, 'utf8'), /signed-hook-v2/);
-  const stateAfterUnsigned = JSON.parse(await readFile(path.join(agentFilesDir, 'release.json'), 'utf8'));
-  assert.equal(stateAfterUnsigned.pendingHookUpdate?.release, 'release/20261128-000003');
-
-  // 5. Sign the release with Ed25519 -> background refresh now updates loop-hook.mjs atomically with .prev backup!
-  const keypair = generateKeyPairSync('ed25519', {
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-  });
-  mock.state.privateKey = keypair.privateKey;
-  const signedRes = await refreshStandaloneAgentFiles({
-    dir: agentFilesDir,
-    allowUnsignedHook: false,
-    publicKeys: [keypair.publicKey],
-  });
-  assert.equal(signedRes.ok, true);
-  assert.equal(signedRes.hookUpdated, true);
-  assert.equal(signedRes.hookDeferred, false);
-  assert.match(await readFile(hookPath, 'utf8'), /signed-hook-v2/);
-  assert.doesNotMatch(await readFile(`${hookPath}.prev`, 'utf8'), /signed-hook-v2/);
-  const stateAfterSigned = JSON.parse(await readFile(path.join(agentFilesDir, 'release.json'), 'utf8'));
-  assert.equal(stateAfterSigned.pendingHookUpdate, undefined);
-
-  // 6. Broken signed loop-hook.mjs fails syntax/smoke test and keeps current hook intact.
-  mock.state.release = 'release/20261128-000004';
-  mock.state.hook = 'this is not valid javascript {{{';
-  await assert.rejects(
-    () => refreshStandaloneAgentFiles({ dir: agentFilesDir, allowUnsignedHook: false, publicKeys: [keypair.publicKey] }),
-    /failed safety check/,
-  );
-  assert.match(await readFile(hookPath, 'utf8'), /signed-hook-v2/);
-
-  // 7. Security checks: SHA-256 mismatch, redirect, cross-origin URL, and invalid SKILL.md frontmatter all reject.
-  mock.state.hook = updatedHookV2;
-  mock.state.skill = '<html>not markdown</html>';
-  await assert.rejects(
-    () => refreshStandaloneAgentFiles({ dir: agentFilesDir, allowUnsignedHook: true }),
-    /frontmatter validation/,
-  );
-  mock.state.skill = `${updatedSkill}\n<!-- v3 -->\n`;
-  mock.state.overrideSkillSha = '0'.repeat(64);
-  await assert.rejects(
-    () => refreshStandaloneAgentFiles({ dir: agentFilesDir, allowUnsignedHook: true }),
-    /SHA-256 mismatch/,
-  );
-  mock.state.overrideSkillSha = null;
-  mock.state.skillUrl = `${mock.origin}/redirect-skill`;
-  await assert.rejects(
-    () => refreshStandaloneAgentFiles({ dir: agentFilesDir, allowUnsignedHook: true }),
-  );
-  mock.state.skillUrl = 'https://evil.example/loop-skill.md';
-  await assert.rejects(
-    () => refreshStandaloneAgentFiles({ dir: agentFilesDir, allowUnsignedHook: true }),
-    /origin/,
-  );
-
-  // 8. Explicit local CLI `node loop-hook.mjs update` works without curl | node.
-  mock.state.skillUrl = null;
-  mock.state.privateKey = null;
-  mock.state.release = 'release/20261128-000005';
-  mock.state.hook = `${initialHook}\n// explicit-local-update-v3\n`;
-  const explicitRun = await execFileAsync(process.execPath, [hookPath, 'update', '--json'], {
-    encoding: 'utf8',
-    timeout: 10_000,
-    env: { ...process.env, LOOP_NO_AUTO_UPDATE: '1' },
-  });
-  const explicitJson = JSON.parse(explicitRun.stdout.trim());
-  assert.equal(explicitJson.ok, true);
-  assert.equal(explicitJson.skillUpdated, true);
-  assert.equal(explicitJson.hookUpdated, true);
-  assert.match(await readFile(hookPath, 'utf8'), /explicit-local-update-v3/);
-});
-
-test('refreshAgentHooks preserves standalone hosted hooks and Turn-1 context mentions skills and personal Projects', async (t) => {
-  const home = await mkdtemp(path.join(os.tmpdir(), 'loop-preserve-standalone-'));
-  t.after(() => rm(home, { recursive: true, force: true }));
-
-  const claudeDir = path.join(home, '.claude');
-  const standaloneHook = path.join(home, '.loop', 'agent-files', 'loop-hook.mjs');
-  const standaloneSkillDir = path.join(home, '.loop', 'agent-files', 'skills', 'loop');
-  await mkdir(claudeDir, { recursive: true });
-  await mkdir(standaloneSkillDir, { recursive: true });
-  await writeFile(path.join(standaloneSkillDir, 'SKILL.md'), '---\nname: loop\ndescription: Loop\n---\n# Loop\n', 'utf8');
-
-  // Install standalone hosted hook (as connect-agents.mjs does).
-  const installed = await installAgentHooks({
-    home,
-    agents: ['claude-code'],
-    script: standaloneHook,
-    skillDir: standaloneSkillDir,
-  });
-  assert.equal(installed[0].status, 'updated');
-  const beforeSettings = await readFile(path.join(claudeDir, 'settings.json'), 'utf8');
-  assert.match(beforeSettings, /\.loop[/\\]agent-files[/\\]loop-hook\.mjs/);
-
-  // Simulating local dev server startup (default local hookScript) must NOT overwrite standalone hosted hooks.
-  const refreshed = await refreshAgentHooks({ home, agents: ['claude-code'] });
-  assert.equal(refreshed[0].status, 'unchanged');
-  assert.match(refreshed[0].reason || '', /standalone Loop/i);
-  const afterSettings = await readFile(path.join(claudeDir, 'settings.json'), 'utf8');
-  assert.equal(afterSettings, beforeSettings);
-
-  // Turn-1 session-start payload is concise and mentions loop__search, Vault capture, and profiles/skills.
-  const joined = DEFAULT_SESSION_START_DATA.lines.join(' ');
-  assert.match(joined, /loop__search/i);
-  assert.match(joined, /Vault capture/);
-  assert.match(joined, /Profiles, Skills/);
 });

@@ -12,13 +12,15 @@ import { handleMcpRequest } from '../lib/mcp-server.mjs';
 import { readGitHeadInfo, readServerBuildInfo } from '../lib/release.mjs';
 import {
   BUILTIN_LOOP_TOOLS,
+  HANDOFF_ACTIONS,
+  HANDOFF_REGISTRY,
   INSPECT_REGISTRY,
   INSPECT_TYPES,
-  SAVE_ACTIONS,
-  SAVE_PUBLIC_TYPES,
-  SAVE_REGISTRY,
   SEARCH_REGISTRY,
   SEARCH_TYPES,
+  WRITE_ACTIONS,
+  WRITE_PUBLIC_TYPES,
+  WRITE_REGISTRY,
   describeBuiltinSurface,
 } from '../lib/mcp/surface-registry.mjs';
 import { closeWorkspaceDbsInDir } from '../lib/storage/workspace-db.mjs';
@@ -87,22 +89,25 @@ test('tools/list, initialize _meta.loop.surface, and live handlers match the sin
 
   const searchEnum = byName.get('loop__search').inputSchema.properties.type.enum;
   const inspectEnum = byName.get('loop__inspect').inputSchema.properties.type.enum;
-  const saveTypeEnum = byName.get('loop__save').inputSchema.properties.type.enum;
-  const saveActionEnum = byName.get('loop__save').inputSchema.properties.action.enum;
+  const writeTypeEnum = byName.get('loop__write').inputSchema.properties.type.enum;
+  const writeActionEnum = byName.get('loop__write').inputSchema.properties.action.enum;
+  const handoffActionEnum = byName.get('loop__handoff').inputSchema.properties.action.enum;
 
   assert.deepEqual(searchEnum, [...SEARCH_TYPES]);
   assert.deepEqual(inspectEnum, [...INSPECT_TYPES]);
-  assert.deepEqual(saveTypeEnum, [...SAVE_PUBLIC_TYPES]);
-  assert.deepEqual(saveActionEnum, [...SAVE_ACTIONS]);
+  assert.deepEqual(writeTypeEnum, [...WRITE_PUBLIC_TYPES]);
+  assert.deepEqual(writeActionEnum, [...WRITE_ACTIONS]);
+  assert.deepEqual(handoffActionEnum, [...HANDOFF_ACTIONS]);
 
   const surface = initRes.result._meta.loop.surface;
   assert.deepEqual(surface.tools, [...BUILTIN_LOOP_TOOLS]);
   assert.deepEqual(surface.search, [...SEARCH_TYPES]);
   assert.deepEqual(surface.inspect, [...INSPECT_TYPES]);
-  assert.deepEqual(Object.keys(surface.save), [...SAVE_PUBLIC_TYPES]);
-  for (const type of SAVE_PUBLIC_TYPES) {
-    assert.deepEqual(surface.save[type], [...SAVE_REGISTRY[type].actions]);
+  assert.deepEqual(Object.keys(surface.write), [...WRITE_PUBLIC_TYPES]);
+  for (const type of WRITE_PUBLIC_TYPES) {
+    assert.deepEqual(surface.write[type], [...WRITE_REGISTRY[type].actions]);
   }
+  assert.deepEqual(surface.handoff, [...HANDOFF_ACTIONS]);
 
   // Every advertised loop__search type resolves to a real handler.
   for (const type of searchEnum) {
@@ -128,27 +133,46 @@ test('tools/list, initialize _meta.loop.surface, and live handlers match the sin
     assert.doesNotMatch(replyText(res), /Invalid inspect type/i, `inspect type "${type}" has no handler`);
   }
 
-  // Every advertised loop__save (type, action) resolves to a real handler (never "Invalid save type" or "Invalid action").
-  for (const [type, actions] of Object.entries(surface.save)) {
+  // Every advertised loop__write (type, action) resolves to a real handler (never "Invalid save type" or "Invalid action").
+  for (const [type, actions] of Object.entries(surface.write)) {
     for (const action of actions) {
       const res = await handleMcpRequest(store, vault, null, {
         jsonrpc: '2.0',
-        id: `save-${type}-${action}`,
+        id: `write-${type}-${action}`,
         method: 'tools/call',
         params: {
-          name: 'loop__save',
+          name: 'loop__write',
           arguments: {
             type,
             action,
-            ...(action === 'capture' ? {} : { id: 'nonexistent-probe' }),
+            id: 'nonexistent-probe',
           },
         },
       }, mcpOpts);
       const text = replyText(res);
-      assert.doesNotMatch(text, /Invalid save type/i, `save type "${type}" has no handler`);
-      assert.doesNotMatch(text, /Invalid action/i, `save (${type}, ${action}) has no handler`);
-      assert.doesNotMatch(text, /is not supported for type|is only supported for type/i, `save (${type}, ${action}) rejected as unsupported`);
+      assert.doesNotMatch(text, /Invalid save type/i, `write type "${type}" has no handler`);
+      assert.doesNotMatch(text, /Invalid action/i, `write (${type}, ${action}) has no handler`);
+      assert.doesNotMatch(text, /is not supported for type|is only supported for type/i, `write (${type}, ${action}) rejected as unsupported`);
     }
+  }
+
+  // Every advertised loop__handoff action resolves to a real handler.
+  for (const action of handoffActionEnum) {
+    assert.ok(Object.hasOwn(HANDOFF_REGISTRY, action), `handoff action "${action}" missing from HANDOFF_REGISTRY`);
+    const res = await handleMcpRequest(store, vault, null, {
+      jsonrpc: '2.0',
+      id: `handoff-${action}`,
+      method: 'tools/call',
+      params: {
+        name: 'loop__handoff',
+        arguments: {
+          action,
+          ...(action === 'capture_secret' ? { secretType: 'api_key', id: 'Probe key' } : {}),
+          ...(action === 'owner_link' ? { topic: 'people' } : {}),
+        },
+      },
+    }, mcpOpts);
+    assert.doesNotMatch(replyText(res), /Invalid handoff action/i, `handoff action "${action}" has no handler`);
   }
 
   // Removed legacy subsystems stay absent from surface and rejected by handlers.

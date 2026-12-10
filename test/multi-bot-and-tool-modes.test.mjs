@@ -179,13 +179,28 @@ test('Phase 2: multi-connection OAuth toolGrants exposes only selected actions a
   assert.deepEqual(names, [`${notesId}__list_notes`, `${utilsId}__calc`].sort());
 
   // Calling an ungranted tool on one of those connections is blocked
-  const blocked = await mcpPost(`${base}/mcp`, token, {
-    jsonrpc: '2.0',
-    id: 2,
-    method: 'tools/call',
-    params: { name: `${utilsId}__time_now`, arguments: {} },
+  const isBlocked = async () => {
+    const { json } = await mcpPost(`${base}/mcp`, token, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: `${utilsId}__time_now`, arguments: {} },
+    });
+    return Boolean(json.error || json.result?.isError);
+  };
+  assert.ok(await isBlocked());
+
+  // Only the owner takes the limit off.
+  const { agents } = await (await fetch(`${base}/api/agents`, { headers: { Cookie: cookie } })).json();
+  const takeOff = (headers) => fetch(`${base}/api/agents/${agents.find((a) => a.toolGrants).id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ toolGrants: null, allowedConnections: null, allowedSkills: null }),
   });
-  assert.ok(blocked.json.error || blocked.json.result?.isError);
+  assert.equal((await takeOff({ Authorization: `Bearer ${token}` })).status, 401);
+  assert.ok(await isBlocked());
+  assert.equal((await takeOff({ Cookie: cookie })).status, 200);
+  assert.ok(!await isBlocked());
 });
 
 test('Phase 2: X-Loop-Actor provides per-bot audit attribution without bypassing aggregate rate limits, and ?role= narrows access', async (t) => {

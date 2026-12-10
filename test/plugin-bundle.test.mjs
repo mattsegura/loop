@@ -22,8 +22,6 @@ const BUNDLE_JSON = [
   '.codex-plugin/plugin.json',
   '.agents/plugins/marketplace.json',
   '.mcp.json',
-  'hooks/hooks.json',
-  'hooks/hooks-codex.json',
 ];
 
 const readJson = async (relative) => JSON.parse(await readFile(path.join(ROOT, relative), 'utf8'));
@@ -76,8 +74,7 @@ test('the Codex plugin: a manifest with the Skills, the MCP file and the hooks, 
   const skillsDir = await assertBundlePath(plugin.skills, 'skills');
   assert.equal(skillsDir, path.join(ROOT, 'skills'));
   assert.equal(await assertBundlePath(plugin.mcpServers, 'mcpServers'), path.join(ROOT, '.mcp.json'));
-  // Codex reads the hook file that the manifest names, and then not hooks/hooks.json (which is for Claude Code).
-  assert.equal(await assertBundlePath(plugin.hooks, 'hooks'), path.join(ROOT, 'hooks', 'hooks-codex.json'));
+  assert.equal('hooks' in plugin, false, 'plugin does not install hooks');
 
   assert.equal(plugin.interface.displayName, 'Loop');
   assert.ok(plugin.interface.shortDescription && plugin.interface.longDescription);
@@ -175,58 +172,9 @@ test('the Skills of the bundle: skills/ with the loop Skill and a name for each 
     assert.match(front[1], /^description:\s*\S/m, `${name}: a description`);
   }
   const loopSkill = await readFile(path.join(ROOT, 'skills', 'loop', 'SKILL.md'), 'utf8');
-  for (const tool of ['loop__search', 'loop__run', 'loop__save']) assert.ok(loopSkill.includes(tool), tool);
-});
-
-function runHook(command, { pluginRoot, home }) {
-  // The agent app puts the folder of the plugin in the command and in the environment.
-  return spawnSync('sh', ['-c', command], {
-    encoding: 'utf8',
-    cwd: home,
-    env: { PATH: `${path.dirname(process.execPath)}:${process.env.PATH}`, HOME: home, CLAUDE_PLUGIN_ROOT: pluginRoot, PLUGIN_ROOT: pluginRoot, LOOP_NO_AUTO_UPDATE: '1' },
-  });
-}
-
-test('the hooks: one SessionStart command for each app, which runs from the plugin folder alone', async (t) => {
-  const forClaude = await readJson('hooks/hooks.json');
-  const forCodex = await readJson('hooks/hooks-codex.json');
-  const commandOf = (file) => {
-    assert.deepEqual(Object.keys(file.hooks), ['SessionStart'], 'only the session start: no hook on a prompt or a tool');
-    assert.equal(file.hooks.SessionStart.length, 1);
-    const [hook, ...rest] = file.hooks.SessionStart[0].hooks;
-    assert.deepEqual([rest.length, hook.type, hook.timeout], [0, 'command', 5]);
-    return hook.command;
-  };
-  const claudeCommand = commandOf(forClaude);
-  const codexCommand = commandOf(forCodex);
-  assert.equal(claudeCommand, 'node "${CLAUDE_PLUGIN_ROOT}/hooks/loop-hook.mjs" session-start --client claude-code');
-  assert.equal(codexCommand, claudeCommand.replace('--client claude-code', '--client codex'), 'the same command, for the other app');
-  await stat(path.join(ROOT, 'hooks', 'loop-hook.mjs'));
-
-  // A copy of only hooks/ in a folder with a space in its name: the hook needs no other file of the repository.
-  const base = await tempDir(t, 'root');
-  const pluginRoot = path.join(base, 'plugin cache', 'loop', '1.0.0');
-  const home = path.join(base, 'home');
-  await mkdir(home, { recursive: true });
-  await cp(path.join(ROOT, 'hooks'), path.join(pluginRoot, 'hooks'), { recursive: true });
-
-  const outputs = {};
-  for (const [client, command] of [['claude-code', claudeCommand], ['codex', codexCommand]]) {
-    const run = runHook(command, { pluginRoot, home });
-    assert.equal(run.status, 0, run.stderr);
-    const out = JSON.parse(run.stdout);
-    assert.equal(out.hookSpecificOutput.hookEventName, 'SessionStart');
-    const context = out.hookSpecificOutput.additionalContext;
-    assert.match(context, /loop__search/);
-    assert.doesNotMatch(context, /loop_[a-z]+_[A-Za-z0-9]{16,}|Bearer /, 'the reminder holds no key');
-    outputs[client] = context;
+  for (const tool of ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__write', 'loop__handoff']) {
+    assert.ok(loopSkill.includes(tool), tool);
   }
-  // Each app gets its own sign-in help.
-  assert.match(outputs['claude-code'], /run \/mcp, pick loop, then Authenticate/);
-  assert.match(outputs.codex, /codex mcp login loop/);
-  // The hook wrote nothing: no file in the home folder, and no new file in the plugin.
-  assert.deepEqual(await readdir(home), []);
-  assert.deepEqual((await readdir(path.join(pluginRoot, 'hooks'))).sort(), (await readdir(path.join(ROOT, 'hooks'))).sort());
 });
 
 test('Loop does not offer the server of its own plugin as a Connection to import', async (t) => {
@@ -257,7 +205,7 @@ test('the connect script stays as the other way to install, and the documents na
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /Usage:/);
   const doc = await readFile(path.join(ROOT, 'docs', 'plugin-bundle.md'), 'utf8');
-  for (const file of [...BUNDLE_JSON, 'skills/', 'hooks/loop-hook.mjs']) assert.ok(doc.includes(`\`${file}\``), `the document lists ${file}`);
+  for (const file of [...BUNDLE_JSON, 'skills/']) assert.ok(doc.includes(`\`${file}\``), `the document lists ${file}`);
   assert.match(doc, /connect\.mjs/);
   assert.match(doc, /codex mcp login loop/);
   const readme = await readFile(path.join(ROOT, 'README.md'), 'utf8');

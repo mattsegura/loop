@@ -19,3 +19,6 @@ eval/models/
 # Python bytecode (plugins/hermes-loop-memory)
 __pycache__/
 *.pyc
+
+# Made by the open-core export. Not a part of the source.
+.loop-open-core-export

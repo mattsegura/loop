@@ -17,7 +17,7 @@ You can expect an acknowledgement within 3 working days and a first assessment w
 - One hosted user or workspace reaching another's connections, Vault, memory or activity.
 - Remote access to the local (device) workspace, or running programs on the server from a hosted personal workspace.
 - Server-side request forgery from hosted workspaces to private or internal addresses.
-- Flaws in Loop's OAuth 2.1 server, Clerk sign-in handling or upstream OAuth flows.
+- Flaws in Loop's OAuth 2.1 server, account sign-in handling (Better Auth session cookies, the cross-site request check, email codes, passkeys or two-factor sign-in) or upstream OAuth flows.
 
 ## What is out of scope
 

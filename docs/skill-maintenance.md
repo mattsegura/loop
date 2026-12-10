@@ -7,7 +7,7 @@ Loop ships exactly **five** bundled skills under `skills/`. They own common gate
 | Catalog ID | Availability | Responsibility and acceptance case |
 | --- | --- | --- |
 | `loop` | cloud & local | Entry router (~35–45 lines): native tools for local code/files/git, `loop__search` first for external services/accounts/notes, the 4-tool surface (`loop__search`, `loop__inspect`, `loop__run`, `loop__save`), batch calls with `$from`, safe `signInUrl`/`formUrl`/`approvalId` handling, and pointers to the 4 specialist guides. |
-| `connect-tool` | cloud & local | Single capability ladder: connected hubs (Composio, treg) → remote MCP (OAuth 2.1 / Vault bearer) → OpenAPI/REST with Vault key → local `stdio` or `loop-cli-tool` CLI → repair loop (`sync`, `signInUrl`, `updateKeyUrl`, read verification). Covers multi-account labels (`Personal`/`Work`/`Prod`) and offline computer `nextStep` recovery. |
+| `connect-tool` | cloud & local | Single capability ladder: connected hubs (Composio, treg) → app of the Loop Catalog (`catalogId`) → remote MCP (OAuth 2.1 / Vault bearer) → OpenAPI/REST with Vault key → local `stdio` or `loop-cli-tool` CLI → repair loop (`sync`, `signInUrl`, `updateKeyUrl`, read verification). Covers multi-account labels (`Personal`/`Work`/`Prod`) and offline computer `nextStep` recovery. |
 | `vault-and-approvals` | cloud & local | Zero-exposure credential handling: never echo secrets or save them in Memory/Skills; create-only `action: "capture"` when supplied or omit `data` for one-time `formUrl`; `{{vault:KEY}}` placeholders; Allow, Ask, and Guard approval waits (`waitForApproval`, 50s cap, retry with `approvalId`). |
 | `profiles-and-skills` | cloud & local | Clean separation of Memory notes (`<200`-line index, owner-approved pins, per-agent toggle, External mode), Profile instructions (`General` vs. scoped Profiles to prevent context rot), and reusable Skills (`SKILL.md`, one job per skill, update over duplicate, zero local paths). Covers secret-free Profile export. |
 | `connect-computer` | host (local only) | Developer machine setup: `loop connect` for OAuth login, linking local agents (Claude Code, Antigravity CLI, Codex, Cursor), pairing for Loop Connect relay, and registering local MCP/CLI tools in Loop without deleting or modifying other agents' local config files. |
@@ -29,6 +29,6 @@ Freeze the user request, model/version, skill revision, connection inventory, Pr
 ## Release and Upkeep
 
 - Every bundled skill must have valid YAML frontmatter (`name`, `description`), stay concise for progressive disclosure, and never reference removed features or secrets.
-- `skills/loop/SKILL.md` stays short (~35–45 lines) so it fits cleanly in every client's prompt budget and passes `hooks/loop-hook.mjs` frontmatter validation.
+- `skills/loop/SKILL.md` stays short (~35–45 lines) so it fits cleanly in every client's prompt budget and passes frontmatter validation.
 - Use isolated fake upstreams and real Loop handlers (`test/skills.test.mjs`, `test/mcp-skills.test.mjs`, `test/skills-agentskills-spec.test.mjs`, `test/plugin-bundle.test.mjs`).
 - Never ship an unauthorized write, secret leak, false completion, or wrong-target mutation.

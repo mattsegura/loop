@@ -28,6 +28,7 @@ import {
   secretValuesOf,
   stdioLaunch,
   stopAllPrograms,
+  withinSharePermissions,
 } from '../lib/cli-tool.mjs';
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/sdk/shared/stdio.js';
 
@@ -49,7 +50,8 @@ else if (cmd === 'sleep') setTimeout(() => {}, 1e9);
 else if (cmd === 'spawn-sleeper') {
   const { spawn } = await import('node:child_process');
   const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1e9)'], { stdio: 'ignore' });
-  console.log(String(c.pid));
+  // At once and whole: a time-out right after this line must not lose the number.
+  (await import('node:fs')).writeSync(1, String(c.pid) + '\\n');
   setTimeout(() => {}, 1e9);
 } else if (cmd === 'daemon') {
   // A server in the background that holds the output open, in its own session.
@@ -125,11 +127,15 @@ test('the settings: one program, allowed commands, limits, and fixed arguments a
     assert.throws(() => parseCliToolArgs(bad), (err) => err.code === 'CLI_TOOL_USAGE', JSON.stringify(bad));
   }
   // A shell or an interpreter as the program would run any command that a call gives it (D7).
-  for (const shell of ['sh', 'bash', '/bin/BASH', 'zsh', 'fish', 'dash', 'csh', 'tcsh', 'ksh', 'cmd', 'cmd.exe', 'C:\\Windows\\System32\\CMD.EXE',
-    'powershell', 'powershell.exe', 'pwsh', 'node', process.execPath, 'deno', 'bun', 'python', 'python3', '/usr/bin/python3.12', 'ruby', 'perl', 'php',
-    'lua', 'lua5.4', 'awk', 'gawk', 'env', '/usr/bin/env', 'xargs', 'sudo']) {
+  for (const shell of ['sh', 'bash', '/bin/BASH', 'bash-static', 'sh.distrib', 'zsh', 'fish', 'dash', 'csh', 'tcsh', 'ksh', 'rbash', 'nu', 'cmd', 'cmd.exe', 'C:\\Windows\\System32\\CMD.EXE',
+    'powershell', 'powershell.exe', 'pwsh', 'node', process.execPath, 'deno', 'bun', 'npx', 'npm', 'uvx', 'python', 'python3', '/usr/bin/python3.12', 'python3.13t', 'ruby', 'perl', 'php',
+    'lua', 'lua5.4', 'awk', 'gawk', 'env', '/usr/bin/env', 'xargs', 'sudo', 'nohup', 'timeout', 'find', 'loop', 'loop-relay']) {
     assert.throws(() => parseCliToolArgs(['--program', shell]), (err) => err.code === 'CLI_TOOL_USAGE' && /shell or a script interpreter/.test(err.message), shell);
   }
+  // withinSharePermissions fails closed on unknown remoteAccess values.
+  assert.equal(withinSharePermissions({ remoteAccess: 'ask_approval', allow: [] }, { remoteAccess: 'local_only', allow: [] }), true);
+  assert.equal(withinSharePermissions({ remoteAccess: 'bogus', allow: [] }, { remoteAccess: 'local_only', allow: [] }), false);
+  assert.equal(withinSharePermissions({ remoteAccess: 'ask_approval', allow: [] }, { remoteAccess: 'bogus', allow: [] }), false);
   for (const fine of ['gh', 'acme', 'stripe', '/usr/local/bin/aws', 'k9s', 'kubectl', 'nodemon-not', 'shellcheck']) {
     assert.equal(parseCliToolArgs(['--program', fine]).program, fine);
   }
@@ -157,6 +163,9 @@ test('the program is found once, in PATH or by a full path, and never by a relat
   await assert.rejects(resolveProgram(notExec, { PATH: '' }), /not a file that this computer can run/);
   await assert.rejects(resolveProgram('notexec', { PATH: bin }), /not installed/);
   await assert.rejects(resolveProgram(bin, { PATH: '' }), /not a file/, 'a folder is not a program');
+  // Pinned resolved path fails closed instead of falling back to PATH when the pinned file disappears.
+  await assert.rejects(resolveProgram('fakecli', { PATH: bin, pinned: path.join(dir, 'missing-pinned') }), /pinned|not a file|no longer exists/i);
+  await assert.rejects(resolveProgram('\\\\server\\share\\tool.exe', { PATH: '' }), /UNC/);
 });
 
 test('on Windows only .exe and .com files run, by a name or a full path', async () => {
@@ -203,6 +212,18 @@ test('the values to hide: keys of the Connection, not the usual environment, and
   }
   assert.deepEqual(secretValuesOf({ NPM_TOKEN: 'npm_abcdefgh1234', npm_config_cache: '/x/y/z/cache' }).sort(), ['/x/y/z/cache', 'npm_abcdefgh1234']);
   assert.equal(maskSecrets('', secrets), '');
+});
+
+test('the values to hide: hex, URL-encoding at any depth and JSON escapes, also across the cut', () => {
+  const hex = Buffer.from(KEY).toString('hex');
+  const twice = encodeURIComponent(encodeURIComponent(KEY));
+  for (const form of [hex, hex.toUpperCase(), twice, twice.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()), encodeURIComponent(twice),
+    [...KEY].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('')]) {
+    assert.equal(maskSecrets(`k=${form};`, [KEY]), 'k=••••;', form);
+  }
+  // A secret that starts before the cut is hidden whole, and nothing after the cut is shown.
+  assert.equal(maskSecrets(`ab ${twice} tail`, [KEY], { end: 5 }), 'ab ••••');
+  assert.equal(maskSecrets(`plain ${hex.slice(0, 12)} text`, [KEY]), `plain ${hex.slice(0, 12)} text`);
 });
 
 test('a run: no shell, the exit code, keys hidden in both streams, and input', async (t) => {
@@ -272,10 +293,17 @@ test('limits: the output is cut, a key across the cut stays hidden, a flood and 
 
 test('a time-out also stops the programs that the program started', { skip: !posix }, async (t) => {
   const { script } = await fixture(t);
-  const res = await runProgram({ program: process.execPath, args: [script, 'spawn-sleeper'], env: { PATH: process.env.PATH }, timeoutMs: 250 });
-  assert.equal(res.timedOut, true);
+  // The property needs a child that exists when the time-out comes. Under a heavy load, Node can take longer
+  // than a short limit to start the program and its child; then the time-out stops a program that has no child
+  // yet, which proves nothing, and the run is repeated with a longer limit. The first run with a child decides.
+  let res = null;
+  for (const timeoutMs of [250, 1000, 4000, 15000]) {
+    res = await runProgram({ program: process.execPath, args: [script, 'spawn-sleeper'], env: { PATH: process.env.PATH }, timeoutMs });
+    assert.equal(res.timedOut, true);
+    if (Number(res.stdout.trim()) > 0) break;
+  }
   const grandchild = Number(res.stdout.trim());
-  assert.ok(grandchild > 0, res.stdout);
+  assert.ok(grandchild > 0, `the program never started its child: ${JSON.stringify(res.stdout)}`);
   assert.equal(await waitFor(() => !alive(grandchild)), true, 'the child of the program is gone');
 });
 
@@ -284,7 +312,7 @@ test('a program that ends while a program that it started holds its output: the 
   const started = Date.now();
   const res = await runProgram({ program: process.execPath, args: [script, 'daemon'], env: { PATH: process.env.PATH }, timeoutMs: 20000 });
   const daemon = Number(res.stdout.trim());
-  t.after(() => { try { process.kill(daemon, 'SIGKILL'); } catch { /* gone */ } });
+  t.after(() => { if (daemon > 0) try { process.kill(daemon, 'SIGKILL'); } catch { /* gone */ } }); // never pid 0: that is our own group
   assert.equal(res.exitCode, 0);
   assert.equal(res.timedOut, false);
   assert.ok(daemon > 0, res.stdout);
@@ -295,7 +323,7 @@ test('a helper that a run leaves stops when the CLI tool server stops', { skip: 
   const { script } = await fixture(t);
   const res = await runProgram({ program: process.execPath, args: [script, 'helper'], env: { PATH: process.env.PATH }, timeoutMs: 20000 });
   const helper = Number(res.stdout.trim());
-  t.after(() => { try { process.kill(helper, 'SIGKILL'); } catch { /* gone */ } });
+  t.after(() => { if (helper > 0) try { process.kill(helper, 'SIGKILL'); } catch { /* gone */ } }); // never pid 0: that is our own group
   assert.equal(res.exitCode, 0);
   assert.equal(alive(helper), true, 'the helper may run while the server runs');
   stopAllPrograms('SIGTERM');
@@ -367,7 +395,7 @@ test('the MCP server: the largest output still comes back, and a helper stops wh
 
   const started = await client.callTool({ name: 'run', arguments: { args: ['helper'] } });
   const helper = Number(started.content[0].text.match(/--- stdout ---\n(\d+)/)[1]);
-  t.after(() => { try { process.kill(helper, 'SIGKILL'); } catch { /* gone */ } });
+  t.after(() => { if (helper > 0) try { process.kill(helper, 'SIGKILL'); } catch { /* gone */ } }); // never pid 0: that is our own group
   assert.equal(alive(helper), true);
   await client.close();
   closed = true;

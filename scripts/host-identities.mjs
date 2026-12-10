@@ -13,9 +13,9 @@
 
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import { normalizeSenderMap, openclawSetupPlan, orcaBotPlan, planSenderIdentities } from '../lib/agents/host-identities.mjs';
+import { isMainModule } from '../lib/main-module.mjs';
 
 const USAGE = `Usage:
   node scripts/host-identities.mjs openclaw --url <Loop /mcp address> [--identity shared|per-requester|key]
@@ -116,7 +116,7 @@ export async function runHostIdentities(argv = process.argv.slice(2), { log = co
   }
 }
 
-const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = isMainModule(import.meta.url);
 if (isMain) {
   runHostIdentities().then(({ exitCode }) => { process.exitCode = exitCode; });
 }

@@ -239,7 +239,7 @@ test('a running Loop: a yes by text needs the code of the approval, also from a 
   assert.equal((await api(`/api/approvals/${fourth.id}/approve`, { method: 'POST', body: {} })).status, 200);
 
   // 5. Guard: no code, and a typed yes stays refused with the reason Guard. Guard needs a Vault PIN first.
-  assert.equal((await api('/api/auth/vault-pin', { method: 'POST', body: { next: '246810' } })).status, 200);
+  assert.equal((await api('/api/auth/vault-pin', { method: 'POST', body: { next: '2468' } })).status, 200);
   assert.equal((await api('/api/policies', { method: 'PATCH', body: { actions: { save: 'guard' } } })).status, 200);
   const guarded = await ask();
   const pendingGuard = (await bridge(texter, '/approvals', { method: 'GET' })).json.pending.find((a) => a.id === guarded.id);

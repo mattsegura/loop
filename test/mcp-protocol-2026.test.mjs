@@ -19,8 +19,10 @@ import {
   MISSING_REQUIRED_CLIENT_CAPABILITY,
   SUPPORTED_PROTOCOL_VERSION_LIST,
   UNSUPPORTED_PROTOCOL_VERSION,
+  FALLBACK_PROTOCOL_VERSION,
   decodeMcpHeaderValue,
   encodeMcpHeaderValue,
+  negotiateProtocolVersion,
   parseTraceparent,
   protocolVersionMismatch,
   readMcpRequestContext,
@@ -177,6 +179,17 @@ test('protocol: a version that Loop does not support is UnsupportedProtocolVersi
   // `initialize` negotiates in its body: the older versions say that the server answers with a version it supports.
   assert.equal(protocolVersionMismatch({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2099-01-01' } }), null);
   assert.equal(protocolVersionMismatch({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }), null, 'a request with no version is a session request');
+});
+
+test('protocol: initialize answers a newer unknown version with the newest supported one', () => {
+  for (const version of SUPPORTED_PROTOCOL_VERSION_LIST) assert.equal(negotiateProtocolVersion(version), version, version);
+  assert.equal(negotiateProtocolVersion(' 2025-06-18 '), '2025-06-18');
+  // A client newer than Loop: the newest version Loop supports (the specification's SHOULD), not the fallback.
+  assert.equal(negotiateProtocolVersion('2099-12-31'), SUPPORTED_PROTOCOL_VERSION_LIST[0]);
+  // No version, a value that is not a version, or an old unknown one: unchanged, the fallback.
+  for (const bad of [undefined, null, '', 42, {}, 'latest', '2099-1-1', '1900-01-01']) {
+    assert.equal(negotiateProtocolVersion(bad), FALLBACK_PROTOCOL_VERSION, String(bad));
+  }
 });
 
 test('protocol: Mcp-Method, Mcp-Name and MCP-Protocol-Version must agree with the body', () => {
@@ -504,7 +517,7 @@ test('HTTP: a version mismatch is 400 Bad Request with -32022, and initialize st
   // The handshake of the older versions: the server answers with a version that it supports.
   const init = await loop.rpc({ jsonrpc: '2.0', id: 15, method: 'initialize', params: { protocolVersion: '2099-12-31', capabilities: {}, clientInfo: { name: 'future', version: '1' } } });
   assert.equal(init.status, 200);
-  assert.ok(SUPPORTED_PROTOCOL_VERSION_LIST.includes(init.json.result.protocolVersion));
+  assert.equal(init.json.result.protocolVersion, SUPPORTED_PROTOCOL_VERSION_LIST[0], 'a future version gets the newest supported one');
 
   // In a batch each request has its own answer; the HTTP status stays 200.
   const batch = await loop.rpc([

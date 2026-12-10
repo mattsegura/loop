@@ -36,9 +36,12 @@ jobs:
           node --check stdio.mjs
           node --check lib/cloud.mjs
           node --check lib/loop-connect.mjs
+          node --check lib/relay-daemon.mjs
+          node --check lib/relay-service.mjs
           node --check lib/runtime/memory-coord.mjs
           node --check scripts/loop.mjs
           node --check scripts/loop-cli.mjs
+          node --check scripts/loop-relay.mjs
           node --check scripts/package-release.mjs
 
       - name: Verify local open-core boot

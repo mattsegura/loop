@@ -12,7 +12,6 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { hookRunnerPath } from '../lib/agent-hooks.mjs';
 import { runLoopCli } from '../scripts/loop-cli.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,9 +23,7 @@ const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 const json = (value) => `${JSON.stringify(value, null, 2)}\n`;
 const readJson = async (file) => JSON.parse(await readFile(file, 'utf8'));
 
-// The agent files that the hosted Loop publishes: the hook and its text come from this repository.
-const HOOK_SOURCE = await readFile(CHECKOUT_HOOK);
-const SESSION_START_SOURCE = await readFile(path.join(ROOT, 'hooks', 'session-start.json'));
+// The released skill that the hosted Loop publishes.
 const RELEASED_SKILL = Buffer.from('---\nname: loop\ndescription: Released fixture skill.\n---\n\n# Loop (released)\n');
 
 // A fake network. The hosted Loop serves its release; the Local Loop answers the pairing question.
@@ -42,14 +39,10 @@ function fakeFetch({ paired = null, hostedDown = false, calls = [] } = {}) {
           version: '1.0.0',
           agentFiles: {
             skill: { url: `${HOSTED}/agent-files/loop-skill.md`, sha256: sha256(RELEASED_SKILL) },
-            sessionStart: { url: `${HOSTED}/agent-files/session-start.json`, sha256: sha256(SESSION_START_SOURCE) },
-            hook: { url: `${HOSTED}/agent-files/loop-hook.mjs`, sha256: sha256(HOOK_SOURCE) },
           },
         });
       }
       if (href === `${HOSTED}/agent-files/loop-skill.md`) return new Response(RELEASED_SKILL);
-      if (href === `${HOSTED}/agent-files/session-start.json`) return new Response(SESSION_START_SOURCE);
-      if (href === `${HOSTED}/agent-files/loop-hook.mjs`) return new Response(HOOK_SOURCE);
       return new Response('not found', { status: 404 });
     }
     if (href.startsWith('http://127.0.0.1:')) {
@@ -82,12 +75,10 @@ async function writeEntries(home, { loopUrl, devUrl = null, cursorLoopUrl = loop
 
 const hookCommand = (script, arg, client) => ({ type: 'command', command: `"${process.execPath}" "${script}" ${arg} --client ${client}`, timeout: 5 });
 
-// A computer that uses a hosted Loop: its released agent files, and the SessionStart hook that runs them.
+// A computer that uses a hosted Loop: its released skill file.
 async function seedHostedLoop(home, { devEntries = true } = {}) {
   const agentFiles = path.join(home, '.loop', 'agent-files');
   await mkdir(path.join(agentFiles, 'skills', 'loop'), { recursive: true });
-  await writeFile(path.join(agentFiles, 'loop-hook.mjs'), HOOK_SOURCE);
-  await writeFile(path.join(agentFiles, 'session-start.json'), SESSION_START_SOURCE);
   await writeFile(path.join(agentFiles, 'skills', 'loop', 'SKILL.md'), RELEASED_SKILL);
   await writeFile(path.join(agentFiles, 'release.json'), json({
     mode: 'standalone',
@@ -95,17 +86,10 @@ async function seedHostedLoop(home, { devEntries = true } = {}) {
     release: 'fixture-1',
     version: '1.0.0',
     skillSha256: sha256(RELEASED_SKILL),
-    sessionStartSha256: sha256(SESSION_START_SOURCE),
-    hookSha256: sha256(HOOK_SOURCE),
   }));
-  const released = path.join(agentFiles, 'loop-hook.mjs');
-  await writeFile(path.join(home, '.claude', 'settings.json'), json({
-    model: 'keep-me',
-    hooks: { SessionStart: [{ hooks: [hookCommand(released, 'session-start', 'claude-code')] }] },
-  }));
-  await writeFile(path.join(home, '.codex', 'hooks.json'), json({ hooks: { SessionStart: [{ hooks: [hookCommand(released, 'session-start', 'codex')] }] } }));
+  await writeFile(path.join(home, '.claude', 'settings.json'), json({ model: 'keep-me' }));
   await writeEntries(home, { loopUrl: `${HOSTED}/mcp`, devUrl: devEntries ? `${LOCAL}/mcp` : null });
-  return { agentFiles, released };
+  return { agentFiles };
 }
 
 async function cli(home, argv, { fetchOptions = {}, env = {} } = {}) {
@@ -186,10 +170,10 @@ test('loop install stops when the agents do not agree on the endpoint, until --u
   assert.equal((await readJson(path.join(home, '.cursor', 'mcp.json'))).mcpServers.loop.url, `${HOSTED}/mcp`);
 });
 
-test('for a hosted Loop, the hooks run the released hook file and the skill root links to the released skill', async (t) => {
+test('for a hosted Loop, legacy Loop hooks are stripped and the skill root links to the released skill', async (t) => {
   const home = await tempHome(t);
-  const { agentFiles, released } = await seedHostedLoop(home);
-  // The state that an install from a checkout left: hooks on the checkout with turn recall, and a skill copy.
+  const { agentFiles } = await seedHostedLoop(home);
+  // The state that an older Loop left: hooks on the checkout with turn recall, and a skill copy.
   await writeFile(path.join(home, '.claude', 'settings.json'), json({
     model: 'keep-me',
     hooks: {
@@ -208,18 +192,13 @@ test('for a hosted Loop, the hooks run the released hook file and the skill root
   const plan = (await cli(home, ['install', '--dry-run', '--json'])).out;
   assert.equal(plan.files.source, 'release');
   assert.equal(plan.skills.canonicalAction, 'update');
-  assert.equal(plan.hooks.find((row) => row.id === 'claude-code').action, 'update', 'the plan shows the hook change');
   assert.equal((await lstat(canonical)).isDirectory(), true, 'a dry run writes nothing');
 
   const done = (await cli(home, ['install', '--json'])).out;
   assert.equal(done.ok, true);
 
   const settings = await readJson(path.join(home, '.claude', 'settings.json'));
-  const expectedRunner = process.platform === 'win32' ? process.execPath : hookRunnerPath({ home });
-  assert.deepEqual(
-    await loopHooks(path.join(home, '.claude', 'settings.json')),
-    [['SessionStart', `"${expectedRunner}" "${released}" session-start --client claude-code`]],
-  );
+  assert.deepEqual(await loopHooks(path.join(home, '.claude', 'settings.json')), [], 'legacy Loop hooks are removed');
   assert.equal(settings.model, 'keep-me');
   assert.deepEqual(settings.hooks.UserPromptSubmit, [{ hooks: [{ type: 'command', command: 'echo other-tool' }] }], 'the hook of another tool stays');
 
@@ -234,12 +213,6 @@ test('for a hosted Loop, the hooks run the released hook file and the skill root
   assert.deepEqual(actions(again.mcp), ['keep']);
   assert.equal(again.skills.canonicalAction, 'keep');
   assert.deepEqual(actions(again.skills.targets), ['keep']);
-  // An agent that is not on this computer gets a `skip` row.
-  assert.deepEqual(
-    again.hooks.filter((row) => row.action !== 'skip').map((row) => [row.id, row.action]),
-    [['claude-code', 'keep'], ['codex', 'keep']],
-  );
-  assert.deepEqual((await cli(home, ['status', '--json'])).out.checkoutHooks, []);
 });
 
 test('with no released files and no network, loop install does not use the files of a checkout', async (t) => {
@@ -283,27 +256,20 @@ test('another server name, such as loop-dev, adds only an MCP entry', async (t) 
 test('a Local Loop gives the files of its own install, also when it is paired with Loop Cloud', async (t) => {
   const home = await tempHome(t);
   await writeEntries(home, { loopUrl: `${LOCAL}/mcp` });
-  const settingsFile = path.join(home, '.claude', 'settings.json');
-  const fromInstall = (hooks) => hooks.every(([, command]) => command.startsWith('mcp_tool') || command.includes(CHECKOUT_HOOK));
 
   const local = (await cli(home, ['install', '--json'])).out;
   assert.equal(local.url, `${LOCAL}/mcp`);
   assert.equal(local.files.source, 'install');
-  const localHooks = await loopHooks(settingsFile);
-  assert.ok(fromInstall(localHooks));
-  assert.ok(localHooks.some(([event]) => event === 'SessionStart'), 'a Local Loop installs its SessionStart hook');
   assert.equal((await lstat(path.join(home, '.agents', 'skills', 'loop'))).isDirectory(), true, 'the skill root is a copy');
 
-  // Paired: the agents use Loop Cloud, but the Local Loop on this computer stays the owner of the hooks.
+  // Paired: the agents use Loop Cloud, and the Local Loop on this computer stays the owner of the skill.
   const paired = await cli(home, ['install', '--json'], { fetchOptions: { paired: HOSTED } });
   assert.equal(paired.out.url, `${HOSTED}/mcp`);
   assert.equal(paired.out.urlSource, 'paired');
   assert.equal(paired.out.files.source, 'install');
   assert.deepEqual(paired.calls.filter((href) => href.startsWith(HOSTED)), [], 'no released file was downloaded');
-  assert.deepEqual(await loopHooks(settingsFile), localHooks);
   assert.deepEqual(await urlsOf(home), { loop: `${HOSTED}/mcp` });
 
   const status = (await cli(home, ['status', '--json'], { fetchOptions: { paired: HOSTED } })).out;
   assert.equal(status.endpointSource, 'paired');
-  assert.deepEqual(status.checkoutHooks, [], 'no warning for the hooks of a paired Local Loop');
 });

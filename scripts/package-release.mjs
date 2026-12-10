@@ -7,33 +7,34 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { signAgentFilesManifest } from '../lib/release.mjs';
+import { isMainModule } from '../lib/main-module.mjs';
 
-const DEFAULT_INCLUDE = [
+const REQUIRED_INCLUDE = [
+  'package.json',
+  'package-lock.json',
+  'server.mjs',
+  'stdio.mjs',
+  'lib',
+  'public',
+  'scripts/loop.mjs',
+  'scripts/loop-cli.mjs',
+  'scripts/loop-relay.mjs',
+  'scripts/connect-agents.mjs',
+  'scripts/install.sh',
+  'skills',
+];
+
+const OPTIONAL_INCLUDE = [
   'LICENSE',
   'NOTICE',
   'THIRD_PARTY_NOTICES.md',
   'README.md',
   'GLOSSARY.md',
   'RELEASE',
-  'package.json',
-  'package-lock.json',
-  'server.mjs',
-  'stdio.mjs',
-  'hooks',
-  'lib',
-  'public',
-  'scripts/loop.mjs',
-  'scripts/loop-cli.mjs',
-  'scripts/connect-agents.mjs',
-  'scripts/agent-hooks.mjs',
   'scripts/host-identities.mjs',
-  'scripts/install.sh',
   'scripts/restart-loop.sh',
   'scripts/auto-restart.mjs',
   'scripts/vault-kek.mjs',
-  'skills',
 ];
 
 // Hosted-only marketing, legal, and cloud-invite web assets excluded from downloadable Local Loop tarballs.
@@ -45,6 +46,7 @@ const TAR_EXCLUDES = [
   'public/landing.js',
   'public/landing-beacons.js',
   'public/landing-features.js',
+  'public/llms.txt',
   'public/og-preview.png',
   'public/terms.html',
   'public/privacy.html',
@@ -52,6 +54,12 @@ const TAR_EXCLUDES = [
   'public/invite.js',
   'public/people-join.html',
   'public/people-join.js',
+  'public/share.html',
+  'public/ui/share.js',
+  'public/profiles.html',
+  'public/connect-link.html',
+  'public/connect-link.js',
+  'public/ui/people-door.js',
 ];
 
 function parseArgs(argv) {
@@ -89,14 +97,6 @@ function sanitizeTag(raw) {
   return clean || 'release-dev';
 }
 
-function readSigningKey(env = process.env) {
-  const inline = String(env.LOOP_RELEASE_SIGNING_KEY || '').trim();
-  if (inline) return inline.replace(/\\n/g, '\n');
-  const file = String(env.LOOP_RELEASE_SIGNING_KEY_FILE || '').trim();
-  if (file && existsSync(file)) return readFileSync(file, 'utf8').trim().replace(/\\n/g, '\n');
-  return '';
-}
-
 export function packageRelease({
   root = process.cwd(),
   outDir = path.join(root, 'releases'),
@@ -115,7 +115,14 @@ export function packageRelease({
   mkdirSync(outDir, { recursive: true });
   writeFileSync(path.join(root, 'RELEASE'), `${releaseTag}${cleanCommit ? ` ${cleanCommit}` : ''}\n`, 'utf8');
 
-  const entries = DEFAULT_INCLUDE.filter((rel) => existsSync(path.join(root, rel)));
+  const missingRequired = REQUIRED_INCLUDE.filter((rel) => !existsSync(path.join(root, rel)));
+  if (missingRequired.length > 0) {
+    throw new Error(`Cannot package release: missing required entries in ${root}: ${missingRequired.join(', ')}`);
+  }
+  const entries = [
+    ...REQUIRED_INCLUDE,
+    ...OPTIONAL_INCLUDE.filter((rel) => existsSync(path.join(root, rel))),
+  ];
   const tarPath = path.join(outDir, filename);
   const excludeArgs = TAR_EXCLUDES.flatMap((rel) => ['--exclude', rel]);
   execFileSync('tar', ['-czf', tarPath, ...excludeArgs, '-C', root, ...entries], {
@@ -130,23 +137,7 @@ export function packageRelease({
   };
   const agentFilesHashes = {
     skill: readHash('skills/loop/SKILL.md'),
-    sessionStart: readHash('hooks/session-start.json'),
-    hook: readHash('hooks/loop-hook.mjs'),
   };
-
-  let agentFilesSignature;
-  const pem = readSigningKey(env);
-  if (pem) {
-    agentFilesSignature = signAgentFilesManifest(
-      {
-        release: releaseTag,
-        skillSha256: agentFilesHashes.skill,
-        sessionStartSha256: agentFilesHashes.sessionStart,
-        hookSha256: agentFilesHashes.hook,
-      },
-      pem,
-    );
-  }
 
   const manifest = {
     release: releaseTag,
@@ -159,7 +150,6 @@ export function packageRelease({
       bytes: tarBuf.length,
     },
     agentFilesHashes,
-    ...(agentFilesSignature ? { agentFilesSignature } : {}),
   };
 
   const manifestPath = path.join(outDir, 'release.json');
@@ -167,7 +157,7 @@ export function packageRelease({
   return { release: releaseTag, commit: cleanCommit, tarPath, manifestPath, manifest };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (isMainModule(import.meta.url)) {
   const opts = parseArgs(process.argv.slice(2));
   const result = packageRelease(opts);
   console.log(`Packaged ${result.release} -> ${result.tarPath} (${result.manifest.tarball.bytes} bytes)`);

@@ -39,21 +39,30 @@ const DYNAMIC_PATH_RULES = [
   [/^\/t\/[^/]+(\/.*)?$/i, '/t/:code$1'],
   [/^\/p\/[^/]+(\/.*)?$/i, '/p/:id$1'],
   [/^\/a\/[^/]+(\/.*)?$/i, '/a/:id$1'],
+  [/^\/s\/[^/]+(\/.*)?$/i, '/s/:id$1'],
   [/^\/invite\/[^/]+(\/.*)?$/i, '/invite/:slug$1'],
   [/^\/vault\/intake\/[^/]+(\/.*)?$/i, '/vault/intake/:id$1'],
   [/^\/w\/[0-9a-f]{64}(\/.*)?$/i, '/w/:id$1'],
 ];
 
-const DYNAMIC_HASH_RULES = [
-  [/^#\/?profiles\/[^/?]+/i, '#profiles/:id'],
-  [/^#\/?skills\/[^/?]+/i, '#skills/:id'],
-];
+// The addresses of the dashboard: #section/word. Only these words stay. Anything else after the first slash is an id
+// or a name (#vault/<secret>, #memory/<note>, #settings/people/<email>), and after "=" is a whole file (#install=…).
+const HASH_WORDS = new Set([
+  'add', 'found', 'own', 'text', 'computers', 'add-computer', 'computer', 'place', 'new', 'edit',
+  'you', 'look', 'people', 'pin', 'rules', 'places', 'stop', 'plan', 'invite', 'enterprise', 'data', 'developers', 'help',
+  'tools', 'memory', 'agent', 'trial', 'ready',
+]);
+function plainHash(base) {
+  const [first, ...rest] = base.replace(/^#\/?/, '').split('=')[0].split('/');
+  if (!/^[a-z][a-z0-9_-]{0,31}$/i.test(first)) return '';
+  return `#${[first, ...rest.filter(Boolean).map((word) => (HASH_WORDS.has(word.toLowerCase()) ? word.toLowerCase() : ':id'))].join('/')}`;
+}
 
 const SENSITIVE_PROP_RE = /token|secret|password|pin|cookie|auth|email|phone|key|value|query|body|content|args|result|snippet/i;
 const VAULT_PATH_RE = /^\/vault(?:\/|$)/i;
-const VAULT_HASH_RE = /^#\/?vault(?:[/?]|$)|^#\/?settings\?[^#]*\btab=vault\b/i;
-const SECRET_HASH_PATH_RE = /^\/(?:a|p|invite|agent-link|people-join)(?:\/|\.html|$)/i;
-const SECRET_PAGE_PATH_RE = /^\/(?:a|p|invite|agent-link|people-join|vault)(?:\/|\.html|$)/i;
+const VAULT_HASH_RE = /^#\/?vault(?:[/?]|$)|^#\/?settings(?:\/pin(?:[/?]|$)|\?[^#]*\btab=vault\b)/i;
+const SECRET_HASH_PATH_RE = /^\/(?:a|p|s|invite|agent-link|people-join)(?:\/|\.html|$)/i;
+const SECRET_PAGE_PATH_RE = /^\/(?:a|p|s|invite|agent-link|people-join|vault)(?:\/|\.html|$)/i;
 
 export function isSecretBearingPath(pathname) {
   return SECRET_PAGE_PATH_RE.test(String(pathname || ''));
@@ -156,14 +165,8 @@ export function sanitizeHash(rawHash, pathname = typeof location !== 'undefined'
   }
   if (SECRET_HASH_PATH_RE.test(String(pathname || ''))) return '';
   const qIdx = hash.indexOf('?');
-  let base = qIdx === -1 ? hash : hash.slice(0, qIdx);
-  for (const [re, rep] of DYNAMIC_HASH_RULES) {
-    if (re.test(base)) {
-      base = base.replace(re, rep);
-      break;
-    }
-  }
-  if (qIdx === -1) return base;
+  const base = plainHash(qIdx === -1 ? hash : hash.slice(0, qIdx));
+  if (qIdx === -1 || !base) return base;
   const kept = new URLSearchParams();
   const params = new URLSearchParams(hash.slice(qIdx + 1));
   for (const [k, v] of params.entries()) {
@@ -231,7 +234,7 @@ function readBootstrapConfig() {
 
 const config = readBootstrapConfig();
 const isDashboard = typeof document !== 'undefined' && (
-  Boolean(document.getElementById('main') && document.querySelector('nav.nav')) ||
+  Boolean(document.getElementById('main') && document.querySelector('nav.ld-d')) ||
   location.pathname === '/save'
 );
 
@@ -294,7 +297,7 @@ export function pageview(virtualKey = '', extraProps = {}) {
   if (!config) return;
   syncSessionRecordingForRoute();
   const rawHref = typeof location !== 'undefined' ? location.href : '';
-  if (isVaultLocation(rawHref) || /^#?vault(?:[/?]|$)|^#?settings\?tab=vault$/i.test(String(virtualKey || ''))) {
+  if (isVaultLocation(rawHref) || /^#?vault(?:[/?]|$)|^#?settings(?:\/pin|\?tab=vault)$/i.test(String(virtualKey || ''))) {
     return;
   }
   const cleanUrl = sanitizeUrl(rawHref);
@@ -409,6 +412,7 @@ const api = Object.freeze({
   pageview,
   trackError,
   sanitizeUrl,
+  sanitizeHash,
 });
 
 if (typeof window !== 'undefined') {

@@ -231,10 +231,10 @@ test('A4, A5: capture without a value gives a form receipt; a key whose form wai
   const a = await agent('Asker');
   const b = await agent('Other');
 
-  // Legacy loop__request_credential points cleanly to loop__save capture.
+  // Legacy loop__request_credential points cleanly to loop__handoff capture_secret.
   const retired = await call(a.token, 'loop__request_credential', { kind: 'api_key', purpose: 'Boat.dev API key (work)' });
   assert.equal(retired.isError, true);
-  assert.match(retired.body, /loop__save/);
+  assert.match(retired.body, /loop__handoff/);
 
   const viaRequest = await call(a.token, 'loop__save', { type: 'api_key', action: 'capture', id: 'Boat.dev API key (work)' });
   const viaCapture = await call(a.token, 'loop__save', { type: 'api_key', action: 'capture', id: 'Boat: staging key' });
@@ -242,7 +242,8 @@ test('A4, A5: capture without a value gives a form receipt; a key whose form wai
     assert.equal(result.isError, false, JSON.stringify(body));
     assert.equal(body.saved, false);
     assert.equal(body.status, 'input_required');
-    assert.match(body.key, /^capture_[0-9a-f]{32}$/);
+    // A labelled form gets a Loop-made key that reads as its label (R3-E P2-11).
+    assert.match(body.key, /^capture_boat_[a-z0-9_]*_[0-9a-f]{16}$/);
     assert.equal(body.use, `{{vault:${body.key}}}`);
     assert.match(body.formUrl, /#vault\?capture=[a-f0-9]{48}$/);
     assert.ok(Date.parse(body.expiresAt) > Date.now() + 23 * 3_600_000);
@@ -355,12 +356,16 @@ test('A8, A9, A10: a parallel batch that can ask runs in order and opens one req
   // A9: typos of the keys of loop__run.
   const typo = await call(a.token, 'loop__run', { tool: `${connId}__rest_read`, arguments: { path: '/x' }, approvalID: 'apr_1' });
   assert.equal(typo.isError, true);
-  assert.match(typo.body, /loop__run has no key "approvalID"\. Did you mean "approvalId"\?/);
+  // Since the built-in argument validator (6d90164), a typo is a structured INVALID_INPUT that keeps the suggestion.
+  assert.equal(typo.body.code, 'INVALID_INPUT');
+  assert.match(typo.body.message, /loop__run has no key "approvalID"\. Did you mean "approvalId"\?/);
   const flatTypo = await call(a.token, 'loop__run', { tool: `${connId}__rest_read`, path: '/x', operationID: 'op-1' });
   assert.equal(flatTypo.isError, true);
   assert.match(flatTypo.body, /Did you mean "operationId"\?/);
   const batchTypo = await call(a.token, 'loop__run', { calls: [{ tool: `${connId}__rest_read`, arguments: { path: '/x' } }], stopOnErorr: true, StopOnError: true });
-  assert.match(batchTypo.body, /Did you mean "stopOnError"\?/);
+  assert.equal(batchTypo.isError, true);
+  assert.equal(batchTypo.body.code, 'INVALID_INPUT');
+  assert.match(batchTypo.body.message, /Did you mean "stopOnError"\?/);
   // A10: a key that is neither a key of loop__run nor an argument of the tool.
   hits.length = 0;
   const unknown = await call(a.token, 'loop__run', { tool: `${connId}__rest_read`, path: '/x', bogus: 1 });
@@ -390,8 +395,14 @@ test('A10: a batch of saves that waits for the owner gives skippedIndexes and a 
   assert.equal(body.paused, 1);
   assert.deepEqual(body.skippedIndexes, [1, 2]);
   assert.equal(body.results[0].status, 'approval_required');
-  assert.match(body.nextStep, /items from index 0 to the end/);
+  // Vault values are never kept in a continuation (needsFreshWriteInput, 4c9d05b): no continuationId, and the
+  // agent shares the owner's link, then sends the items from the paused one again with the values.
+  assert.equal(body.continuationId, undefined);
+  assert.match(body.nextStep, /share approveUrl once/);
+  assert.match(body.nextStep, /resubmit items starting at index 0 with fresh Vault input/);
+  assert.doesNotMatch(JSON.stringify(body), /batch-val-/, 'the batch answer never echoes a Vault value');
   assert.ok(body.approveUrl);
+  assert.equal(body.approvalId, body.results[0].result.approvalId);
 
   // The owner denies it: the same item with the approval is a typed "denied", not a pause.
   const approvalId = body.results[0].result.approvalId;

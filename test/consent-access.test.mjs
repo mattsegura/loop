@@ -1,15 +1,20 @@
-// The consent pages show and set the Library access, the parts of Loop (`modules`, as presets) and the mounts of an
-// app (docs/arch-v2/PLAN.md 2.6d): the checks of the two fields, the OAuth and device approvals end to end, and the
-// picker of the pages.
+// The access that an agent gets with a yes (docs/arch-v2/PLAN.md 2.6d): the checks of the parts of Loop (`modules`)
+// and the mounts of an app, the OAuth and device approvals end to end, and what the consent page shows and sends.
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
-import { parseHTML } from 'linkedom';
 
 import { MAX_AGENT_MOUNTS, modulesRefusal, mountsRefusal, storedModules, storedMounts } from '../lib/access-fields.mjs';
 import { MOUNT_MODES } from '../lib/mcp/surface-compiler.mjs';
-import { AGENT_MODULE_KEYS } from '../lib/store.mjs';
-import { MODULE_PRESETS, mountOAuthConsentPicker, presetOfModules } from '../public/oauth-consent-view.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import { hashAgentToken } from '../lib/agents.mjs';
+import { AGENT_MODULE_KEYS, LoopStore } from '../lib/store.mjs';
+import { isNativeCallback, reconnectableAgentsFor } from '../lib/routes/oauth-consent.mjs';
+import { connectAgent } from '../public/ui/getin-agent.js';
+import { consentAnswers, openPage } from './audit/probes/G7/live-app-fns.mjs';
 import { localLoop, request } from './fixtures/loop-test-server.mjs';
 
 test('the checks of modules and mounts take only the known parts and mount modes', () => {
@@ -33,22 +38,6 @@ test('the checks of modules and mounts take only the known parts and mount modes
   assert.equal(mountsRefusal(Object.fromEntries(Array.from({ length: MAX_AGENT_MOUNTS }, (_, i) => [`c${i}`, 'yield']))), null);
   assert.deepEqual(storedMounts({ github: 'yield', linear: 'coexist', notion: 'mount' }), { github: 'yield', linear: 'coexist' });
   assert.equal(storedMounts({ notion: 'mount' }), null);
-});
-
-test('the presets of the consent pages name each value of modules', () => {
-  assert.deepEqual(MODULE_PRESETS.map((p) => p.id), ['all', 'library', 'tools']);
-  assert.equal(presetOfModules(null), 'all');
-  assert.equal(presetOfModules({}), 'all');
-  assert.equal(presetOfModules({ vault: true }), 'all');
-  assert.equal(presetOfModules({ skills: false, vault: false, connections: false }), 'library');
-  assert.equal(presetOfModules({ memory: false, vault: true }), 'tools');
-  assert.equal(presetOfModules({ vault: false }), 'custom');
-  assert.equal(presetOfModules({ connections: false, skills: false, vault: false, memory: false }), 'custom');
-  for (const preset of MODULE_PRESETS) {
-    // The server takes each preset, and a preset only turns parts off.
-    assert.equal(modulesRefusal(preset.modules), null);
-    assert.ok(Object.values(preset.modules || {}).every((on) => on === false));
-  }
 });
 
 function makePkce() {
@@ -174,122 +163,151 @@ test('the device sign-in page sets the parts of Loop and the mounts of the apps 
   assert.deepEqual(agent.mounts, { github: 'coexist' });
 });
 
-// In the app, each skill comes from a category of /api/overview.
-const CATEGORIES = [{ id: 'dev', label: 'Developer', skills: [{ id: 'code-review', name: 'Code review', description: 'Review a pull request' }] }];
-const MCPS = [
-  { id: 'github', name: 'GitHub', serviceKey: 'github', enabled: true, tools: [{ name: 'list_repos' }] },
-  { id: 'github_work', name: 'GitHub', serviceKey: 'github', accountLabel: 'Work', enabled: true, tools: [] },
-  { id: 'notion', name: 'Notion', serviceKey: 'notion', enabled: true, tools: [] },
-];
+const APPROVE = '/api/oauth/requests/tx1/approve';
+const OVERVIEW = {
+  mcps: [
+    { id: 'github', name: 'GitHub', serviceKey: 'github', enabled: true, profiles: ['work'], tools: [] },
+    { id: 'github_work', name: 'GitHub', serviceKey: 'github', accountLabel: 'Work', enabled: true, profiles: ['work'], tools: [] },
+    { id: 'notion', name: 'Notion', serviceKey: 'notion', enabled: true, profiles: ['all'], tools: [] },
+  ],
+  agentKeys: [],
+};
+const openConsent = (t, data) => openPage(t, (view, ctx) => connectAgent(view, ctx, 'tx1'), consentAnswers({
+  profileRecords: [{ id: 'all', name: 'General' }, { id: 'work', name: 'Work' }], ...data,
+}, { '/api/overview?schemas=0': OVERVIEW }));
 
-async function openPicker(t, currentAgent, { panel = false } = {}) {
-  const { document, Event } = parseHTML('<html><body><button id="oauth-allow"></button><button id="oauth-expand"></button><div id="oc-drawer"><div id="oc-picker"></div></div></body></html>');
-  const previousDocument = globalThis.document;
-  globalThis.document = document;
-  t.after(() => {
-    if (previousDocument === undefined) delete globalThis.document;
-    else globalThis.document = previousDocument;
-  });
-  const picker = mountOAuthConsentPicker(document.body, {
-    esc: (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
-    api: async (route) => (route === '/api/overview' ? { mcps: MCPS, categories: CATEGORIES } : { secrets: [{ key: 'API_KEY' }] }),
-    renderConnLogo: () => '',
-    groupConnectionsByCategory: (list) => (list.length ? [{ id: 'dev', label: 'Developer', mcps: list }] : []),
-    clientName: 'Hermes',
-    currentAgent,
-    offerOneConnection: true,
-    panel,
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  const $ = (selector) => document.querySelector(selector);
-  const groups = () => [...document.querySelectorAll('[data-oc-group]')].map((el) => el.getAttribute('data-oc-group'));
-  const pressed = (attr) => [...document.querySelectorAll(`[${attr}]`)].filter((el) => el.getAttribute('aria-pressed') === 'true').map((el) => el.getAttribute(attr));
-  const chooseMount = (service, value) => {
-    const select = [...document.querySelectorAll('[data-oc-mount]')].find((el) => el.getAttribute('data-oc-mount') === service);
-    // The attribute, not the `selected` property: linkedom loses the value of a select when a third option is cleared.
-    for (const option of select.querySelectorAll('option')) option.toggleAttribute('selected', option.value === value);
-    select.dispatchEvent(new Event('change'));
-  };
-  const mountOf = (service) => [...document.querySelectorAll('[data-oc-mount]')].find((el) => el.getAttribute('data-oc-mount') === service)?.value;
-  return { picker, $, groups, pressed, chooseMount, mountOf };
-}
+test('the consent page shows the apps and the Memory access of a new agent, and sends only what changed', async (t) => {
+  const page = await openConsent(t, { request: { clientName: 'Hermes' } });
+  assert.equal(page.title(), 'Connect Hermes to your Loop?');
+  assert.match(page.text(), /It can use General, every app/);
+  assert.match(page.text(), /Memory Reads and saves notes/);
+  assert.match(page.text(), /The name is not verified\. Connect it only if you started this\./);
+  assert.match(page.text(), /It can change your Loop/); // a new agent in General can manage Connections
+  // The profiles open in place.
+  await page.click('[data-act=open]');
+  assert.deepEqual(page.all('[data-act=profile]').map((row) => [row.dataset.value, row.getAttribute('aria-checked')]), [['all', 'true'], ['work', 'false']]);
+  await page.click('[data-act=profile][data-value=work]');
+  assert.match(page.text(), /It can use Work, 1 app /, 'the two accounts of GitHub are one app');
+  assert.doesNotMatch(page.text(), /It can change your Loop/);
+  await page.click('[data-act=memory]');
+  assert.match(page.text(), /Memory Does not see your notes/);
+  await page.yes();
+  assert.deepEqual(page.sent('POST', APPROVE), [{ profile: 'work', access: { memoryAccess: 'none' } }]);
 
-test('the consent picker shows the parts of Loop, the app tools and the Library access, and sends only what changed', async (t) => {
-  const { picker, $, groups, pressed, chooseMount, mountOf } = await openPicker(t, null);
-  assert.deepEqual(groups(), ['sec:modules', 'cat:dev', 'sec:mounts', 'sec:memory', 'sec:manage', 'sec:future', 'sec:vault']);
-  assert.deepEqual(pressed('data-oc-preset'), ['all']);
-  assert.equal($('[data-oc-preset="custom"]'), null);
-  assert.match($('[data-oc-group="sec:memory"] .hm-head-l').textContent, /^Memory$/);
-  assert.deepEqual([...document.querySelectorAll('[data-oc-mem]')].map((b) => b.getAttribute('data-oc-mem')), ['none', 'read', 'read_write']);
-  // App tools stays closed while each service goes through Loop, as in the Agent pop-up.
-  assert.equal($('[data-oc-mount]'), null);
-  assert.match($('[data-oc-group="sec:mounts"] .hm-head-n').textContent, /Through Loop/);
-  $('[data-oc-toggle-group="sec:mounts"]').click();
-  // One row for each service: the two accounts of GitHub share one mount.
-  assert.deepEqual([...document.querySelectorAll('[data-oc-mount]')].map((el) => el.getAttribute('data-oc-mount')), ['github', 'notion']);
-  let access = picker.getApprovalPayload().access;
-  assert.equal(access.modules, undefined);
-  assert.equal(access.mounts, undefined);
-  assert.equal(access.memoryAccess, undefined);
+  const unchanged = await openConsent(t, { request: { clientName: 'Hermes' } });
+  await unchanged.yes();
+  assert.deepEqual(unchanged.sent('POST', APPROVE), [{ profile: 'all' }]);
 
-  $('[data-oc-preset="library"]').click();
-  assert.deepEqual(groups(), ['sec:modules', 'sec:memory']);
-  assert.deepEqual(pressed('data-oc-preset'), ['library']);
-  assert.deepEqual(picker.getApprovalPayload().access.modules, { connections: false, skills: false, vault: false });
-  $('[data-oc-preset="tools"]').click();
-  assert.deepEqual(groups(), ['sec:modules', 'cat:dev', 'sec:mounts', 'sec:manage', 'sec:future', 'sec:vault']);
-  assert.deepEqual(picker.getApprovalPayload().access.modules, { memory: false });
-  $('[data-oc-preset="all"]').click();
-  assert.equal(picker.getApprovalPayload().access.modules, null);
-
-  // Coexist is removed from the UI: only Through Loop (mount) and App's own (yield) appear.
-  assert.deepEqual([...$('[data-oc-mount="github"]').querySelectorAll('option')].map((o) => o.value), ['mount', 'yield']);
-  chooseMount('github', 'yield');
-  assert.equal(mountOf('github'), 'yield');
-  assert.match($('[data-oc-group="sec:mounts"]').textContent, /Loop hides it from the app/);
-  assert.match($('[data-oc-group="sec:mounts"] .hm-head-n').textContent, /1 changed/);
-  assert.deepEqual(picker.getApprovalPayload().access.mounts, { github: 'yield', github_work: 'yield' });
-  chooseMount('notion', 'yield');
-  chooseMount('github', 'mount');
-  assert.deepEqual(picker.getApprovalPayload().access.mounts, { notion: 'yield' });
-  chooseMount('notion', 'mount');
-  assert.equal(picker.getApprovalPayload().access.mounts, null);
-
-  $('[data-oc-mem="read"]').click();
-  access = picker.getApprovalPayload().access;
-  assert.equal(access.memoryAccess, 'read');
-  assert.match($('[data-oc-group="sec:memory"]').textContent, /Reads Memory, cannot save/);
+  const less = await openConsent(t, { request: { clientName: 'Hermes' } });
+  await less.click('[data-act=changes]');
+  await less.yes();
+  assert.deepEqual(less.sent('POST', APPROVE), [{ profile: 'all', access: { canManage: false } }]);
 });
 
-test('the consent picker starts from the parts and mounts of an app that signs in again', async (t) => {
-  const currentAgent = {
-    profile: 'all', memoryAccess: 'read', canManage: false, allowedConnections: ['github', 'notion'], allowedSkills: [], secrets: [],
-    modules: { vault: false }, mounts: { notion: 'yield' },
-  };
-  const { picker, $, groups, pressed, chooseMount, mountOf } = await openPicker(t, currentAgent);
-  // A value that is no preset is "Custom", and it names the parts that are off. The Vault is one of them.
-  assert.deepEqual(pressed('data-oc-preset'), ['custom']);
-  assert.match($('[data-oc-group="sec:modules"]').textContent, /Off: Vault\./);
-  assert.ok(!groups().includes('sec:vault'));
-  assert.equal(mountOf('notion'), 'yield');
-  assert.equal(mountOf('github'), 'mount');
-  // Nothing changed, so the approval keeps what the app has.
-  const access = picker.getApprovalPayload().access || {};
-  assert.equal(access.modules, undefined);
-  assert.equal(access.mounts, undefined);
-  $('[data-oc-preset="all"]').click();
-  assert.equal(picker.getApprovalPayload().access.modules, null);
-  $('[data-oc-preset="custom"]').click();
-  assert.deepEqual(picker.getApprovalPayload().access.modules, { vault: false });
-  // The app gets one account of GitHub, so the mount names only that Connection.
-  chooseMount('github', 'yield');
-  assert.deepEqual(picker.getApprovalPayload().access.mounts, { notion: 'yield', github: 'yield' });
+test('the consent page starts from what an agent that signs in again has, and keeps its parts and mounts', async (t) => {
+  const page = await openConsent(t, {
+    request: { clientName: 'Hermes' },
+    agent: { canManage: false, memoryAccess: 'read' },
+    agentAccess: { profile: 'all', allowedConnections: ['github', 'notion'], allowedSkills: [], secrets: [], modules: { vault: false }, mounts: { notion: 'yield' } },
+  });
+  assert.equal(page.title(), 'Connect Hermes again?');
+  assert.match(page.text(), /It keeps what you chose for it\./);
+  assert.match(page.text(), /It can use General, 2 apps/);
+  assert.match(page.text(), /Memory Reads your notes/);
+  assert.match(page.text(), /The name is not verified\./);
+  // The yes names no lists, parts or mounts, so Loop keeps them (the OAuth test above).
+  await page.yes();
+  assert.deepEqual(page.sent('POST', APPROVE), [{ profile: 'all' }]);
 });
 
-test('the add-agent panel has no parts of Loop and no app tools, and offers Memory modes', async (t) => {
-  const { $, groups } = await openPicker(t, null, { panel: true });
-  assert.ok(!groups().includes('sec:modules'));
-  assert.ok(!groups().includes('sec:mounts'));
-  assert.equal($('[data-oc-preset]'), null);
-  assert.deepEqual([...document.querySelectorAll('[data-oc-mem]')].map((b) => b.textContent), ['Off', 'Read', 'Read and save']);
+test('a new client id of an app reconnects the agent that the Owner picks, and keeps its Vault keys and rights', async (t) => {
+  const { port, owner } = await localLoop(t);
+  const approve = (txId, body) => owner(`/api/oauth/requests/${encodeURIComponent(txId)}/approve`, { method: 'POST', body });
+  const cursors = async () => (await owner('/api/agents')).json.agents.filter((a) => /^Cursor/.test(a.name));
+
+  const first = await oauthClient(port, 'Cursor');
+  const one = await first.start();
+  const ok = await approve(one.txId, {});
+  assert.equal(ok.status, 200, ok.text);
+  await first.finish(ok, one.pkce);
+  const [agent] = await cursors();
+  const set = await owner(`/api/agents/${agent.id}`, { method: 'PATCH', body: { secrets: ['DESIGN_KEY'], memoryAccess: 'read', canManage: false } });
+  assert.equal(set.status, 200, set.text);
+
+  // The app registers again (a new client id): the page offers the agent that exists, and nothing joins by itself.
+  const second = await oauthClient(port, 'Cursor');
+  const two = await second.start();
+  const page = await owner(`/api/oauth/requests/${encodeURIComponent(two.txId)}`);
+  assert.equal(page.json.agent, undefined);
+  assert.deepEqual(page.json.existingAgents, [{ id: agent.id, name: 'Cursor', kind: 'cursor', profile: 'all', canManage: false, memoryAccess: 'read', secretsCount: 1, toolGrants: false }]);
+  const wrong = await approve(two.txId, { existingAgentId: 'agent_nope' });
+  assert.equal(wrong.status, 400);
+  const yes = await approve(two.txId, { profile: 'all', existingAgentId: agent.id });
+  assert.equal(yes.status, 200, yes.text);
+  const token = await second.finish(yes, two.pkce);
+  assert.ok(token);
+  const after = await cursors();
+  assert.deepEqual(after.map((a) => a.id), [agent.id], 'no "Cursor (2)"');
+  assert.deepEqual(after[0].secrets, ['DESIGN_KEY']);
+  assert.equal(after[0].memoryAccess, 'read');
+  assert.equal(after[0].canManage, false);
+
+  // A turned-off agent is not offered and cannot be named.
+  const off = await owner(`/api/agents/${agent.id}`, { method: 'PATCH', body: { enabled: false } });
+  assert.equal(off.status, 200, off.text);
+  const third = await oauthClient(port, 'Cursor');
+  const three = await third.start();
+  assert.equal((await owner(`/api/oauth/requests/${encodeURIComponent(three.txId)}`)).json.existingAgents, undefined);
+  assert.equal((await approve(three.txId, { existingAgentId: agent.id })).status, 400);
+  // An app of another kind never sees it.
+  const other = await oauthClient(port, 'Some Tool');
+  const four = await other.start();
+  assert.equal((await owner(`/api/oauth/requests/${encodeURIComponent(four.txId)}`)).json.existingAgents, undefined);
+});
+
+test('only an app on this computer may reconnect an agent: a remote callback never takes one over', () => {
+  const agents = [
+    { id: 'agent_c', name: 'Cursor', kind: 'cursor', enabled: true },
+    { id: 'agent_tmp', name: 'Cursor temp', kind: 'cursor', enabled: true, ephemeral: true },
+  ];
+  for (const cb of ['http://127.0.0.1:5173/cb', 'http://localhost:1/cb', 'http://[::1]:9/cb', 'cursor://anysphere.cursor-mcp/oauth/callback']) {
+    assert.equal(isNativeCallback(cb), true, cb);
+    assert.deepEqual(reconnectableAgentsFor(agents, 'Cursor', cb).map((a) => a.id), ['agent_c'], cb);
+  }
+  // Any website can say that it is "Cursor": an https or remote http callback, or an unsafe scheme, gets a new agent.
+  for (const cb of ['https://evil.example/cb', 'https://cursor.com/cb', 'http://evil.example/cb', 'javascript:alert(1)', 'data:text/html,x', '', null]) {
+    assert.equal(isNativeCallback(cb), false, String(cb));
+    assert.deepEqual(reconnectableAgentsFor(agents, 'Cursor', cb), [], String(cb));
+  }
+  assert.deepEqual(reconnectableAgentsFor(agents, 'Some Tool', 'http://127.0.0.1:1/cb'), [], 'an app that Loop does not know');
+});
+
+test('the store reconnects only an enabled, lasting agent that the Owner named, and never moves another binding', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'loop-reconnect-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new LoopStore(dir);
+  const bind = (clientId, existingAgentId, extra = {}) => store.bindOAuthAgent({
+    name: 'Pi Coding Agent', kind: 'pi', clientId, profile: 'all', tokenHash: hashAgentToken(`loop_${clientId}_${Math.random()}`), tokenHint: 'x', existingAgentId, ...extra,
+  }, async () => {});
+  const pi = await store.addAgent({ name: 'pi', kind: 'pi', secrets: ['KEY_A'], canManage: false, memoryAccess: 'read' });
+  const temp = await store.addAgent({ name: 'pi temp', kind: 'pi', ephemeral: true, expiresAt: new Date(Date.now() + 60_000).toISOString() });
+  const off = await store.addAgent({ name: 'pi off', kind: 'pi', enabled: false });
+  const paired = await store.addAgent({ name: 'pi paired', kind: 'pi' });
+  await store.updateAgent(paired.id, { oauthClientId: 'paired:dev_0123456789abcdef:pi' });
+  for (const id of [temp.id, off.id, paired.id, 'agent_missing']) {
+    await assert.rejects(bind('client-x', id), /cannot be reconnected/, id);
+  }
+  const before = (await store.listAgents()).length;
+  const joined = await bind('client-1', pi.id);
+  assert.equal(joined.id, pi.id);
+  assert.equal(joined.name, 'pi');
+  assert.equal(joined.oauthClientId, 'client-1');
+  assert.deepEqual(joined.secrets, ['KEY_A']);
+  assert.equal(joined.memoryAccess, 'read');
+  assert.equal(joined.canManage, false);
+  assert.equal((await store.listAgents()).length, before);
+  // Without existingAgentId a new client id makes a new agent; and an exact match for another agent wins nothing.
+  const fresh = await bind('client-2', null);
+  assert.notEqual(fresh.id, pi.id);
+  await assert.rejects(bind('client-2', pi.id), /already connected as another agent/);
 });

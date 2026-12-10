@@ -1,4 +1,4 @@
-import { getAuthStatus, loadClerkApp } from './clerk-app.js';
+import { getAuthStatus } from './auth-app.js';
 
 const els = {
   endpoint: document.getElementById('insp-endpoint'),
@@ -71,7 +71,6 @@ const LOOP_TOOL_PRESETS = {
 };
 
 const state = {
-  clerk: null,
   context: null,
   sessionId: null,
   sideTab: 'tools',
@@ -186,26 +185,14 @@ function renderWireLog() {
   }
 }
 
-async function authHeaders({ skipCache = false } = {}) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (state.clerk?.session) {
-    const tok = await state.clerk.session.getToken(skipCache ? { skipCache: true } : undefined).catch(() => null);
-    if (tok) headers.Authorization = `Bearer ${tok}`;
-  }
-  return headers;
-}
-
-async function api(route, opts = {}, retried = false) {
-  const headers = await authHeaders({ skipCache: retried });
+// The cookie of the session (a local Loop, or a Loop with accounts) goes with each call by itself.
+async function api(route, opts = {}) {
   const res = await fetch(route, {
     credentials: 'same-origin',
     cache: 'no-store',
     ...opts,
-    headers: { ...headers, ...(opts.headers || {}) },
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
   });
-  if (res.status === 401 && !retried && state.clerk?.session) {
-    return api(route, opts, true);
-  }
   const text = await res.text();
   let json = null;
   try {
@@ -1046,13 +1033,16 @@ async function initializeSession() {
 }
 
 async function boot() {
-  try {
-    const authStatus = await getAuthStatus().catch(() => null);
-    if (authStatus?.mode === 'clerk' && authStatus.publishableKey && authStatus.frontendApi) {
-      state.clerk = await loadClerkApp(authStatus, false).catch(() => null);
-    }
-  } catch {
-    // Continue with cookie-based local auth.
+  // A Loop with accounts and nobody signed in: each call would fail, so the page says it at once.
+  const authStatus = await getAuthStatus().catch(() => null);
+  if (authStatus?.mode === 'better-auth' && authStatus.signedIn === false) {
+    setStatus('Auth required', 'no');
+    showBanner('Sign in to your Loop dashboard first, then reload MCP Inspector.', {
+      isError: true,
+      linkHref: '/',
+      linkText: 'Open Loop',
+    });
+    return;
   }
 
   try {

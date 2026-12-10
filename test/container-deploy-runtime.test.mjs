@@ -226,14 +226,25 @@ test('packageRelease builds verifiable tarball, RELEASE file, and release.json m
   const appDir = path.join(tmp, 'app');
   const outDir = path.join(tmp, 'releases');
   const { mkdirSync, writeFileSync, readFileSync } = await import('node:fs');
+  const { execFileSync } = await import('node:child_process');
+  mkdirSync(path.join(appDir, 'lib'), { recursive: true });
+  mkdirSync(path.join(appDir, 'public'), { recursive: true });
   mkdirSync(path.join(appDir, 'skills', 'loop'), { recursive: true });
   mkdirSync(path.join(appDir, 'hooks'), { recursive: true });
   mkdirSync(path.join(appDir, 'scripts'), { recursive: true });
   writeFileSync(path.join(appDir, 'package.json'), JSON.stringify({ name: 'loop-local-hub', version: '1.0.0' }));
+  writeFileSync(path.join(appDir, 'package-lock.json'), JSON.stringify({ name: 'loop-local-hub', lockfileVersion: 3 }));
   writeFileSync(path.join(appDir, 'server.mjs'), '// server\n');
+  writeFileSync(path.join(appDir, 'stdio.mjs'), '// stdio\n');
+  writeFileSync(path.join(appDir, 'lib', 'placeholder.mjs'), 'export const ok = true;\n');
+  writeFileSync(path.join(appDir, 'public', 'index.html'), '<!doctype html>\n');
   writeFileSync(path.join(appDir, 'skills', 'loop', 'SKILL.md'), '# loop skill\n');
   writeFileSync(path.join(appDir, 'hooks', 'session-start.json'), '{"hooks":[]}\n');
   writeFileSync(path.join(appDir, 'hooks', 'loop-hook.mjs'), '// hook\n');
+  writeFileSync(path.join(appDir, 'scripts', 'loop.mjs'), '// loop\n');
+  writeFileSync(path.join(appDir, 'scripts', 'loop-cli.mjs'), '// loop-cli\n');
+  writeFileSync(path.join(appDir, 'scripts', 'loop-relay.mjs'), '// loop-relay\n');
+  writeFileSync(path.join(appDir, 'scripts', 'connect-agents.mjs'), '// connect-agents\n');
   writeFileSync(path.join(appDir, 'scripts', 'install.sh'), '#!/bin/sh\n');
 
   const res = packageRelease({
@@ -250,6 +261,8 @@ test('packageRelease builds verifiable tarball, RELEASE file, and release.json m
   assert.equal(readFileSync(path.join(appDir, 'RELEASE'), 'utf8').trim(), 'release/20261206-090000 8887b0f1234567890abcdef1234567890abcdef1');
   assert.match(res.manifest.tarball.sha256, /^[0-9a-f]{64}$/);
   assert.ok(res.manifest.tarball.bytes > 0);
+  const tarList = execFileSync('tar', ['-tzf', res.tarPath], { encoding: 'utf8' }).split('\n');
+  assert.ok(tarList.includes('scripts/loop-relay.mjs'), 'release tarball must contain scripts/loop-relay.mjs');
 
   const manifest = await buildReleaseManifest({
     root: appDir,
@@ -264,4 +277,17 @@ test('packageRelease builds verifiable tarball, RELEASE file, and release.json m
   const download = await resolveTarballDownload(outDir, 'loop-latest.tar.gz');
   assert.ok(download);
   assert.equal(download.sha256, res.manifest.tarball.sha256);
+
+  // Fail closed when a required release entry (e.g., scripts/loop-relay.mjs) is missing.
+  rmSync(path.join(appDir, 'scripts', 'loop-relay.mjs'));
+  assert.throws(
+    () => packageRelease({
+      root: appDir,
+      outDir,
+      release: 'release/20261206-090100',
+      commit: '8887b0f1234567890abcdef1234567890abcdef1',
+      env: {},
+    }),
+    /scripts\/loop-relay\.mjs/,
+  );
 });

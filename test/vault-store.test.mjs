@@ -455,6 +455,70 @@ describe('Vault', () => {
     assert.equal(maskedErr.stack.includes(KEYED), false);
     assert.deepEqual(maskedErr.detail, { token: MASK });
   });
+
+  describe('masks every common encoding of a secret, in one pass', () => {
+    const SECRET = 'sk_bench_9f8e7d6c5b4a3210_do_not_leak+/=&?';
+    const CORE = '9f8e7d6c5b4a3210';
+    const url = encodeURIComponent(SECRET);
+    const hex = Buffer.from(SECRET, 'utf8').toString('hex');
+    const masks = (text) => {
+      const out = maskSecrets(`before ${text} after`, [SECRET]);
+      assert.equal(out, `before ${MASK} after`, text.slice(0, 60));
+      assert.equal(out.includes(CORE), false);
+    };
+
+    it('plain and single URL-encoding, upper and lower case', () => {
+      masks(SECRET);
+      masks(url);
+      masks(url.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()));
+    });
+
+    it('double- and triple-URL-encoding (the raw core inside stays hidden too)', () => {
+      masks(encodeURIComponent(url));
+      masks(encodeURIComponent(encodeURIComponent(url)).toLowerCase());
+    });
+
+    it('percent-encoding mixed with plain characters at mixed depths', () => {
+      const mixed = [...SECRET].map((c, i) => (i % 3 === 0
+        ? `%${'25'.repeat(i % 4)}${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`
+        : c)).join('');
+      masks(mixed);
+      masks(mixed.toLowerCase());
+      // Every character encoded, also the ones that encodeURIComponent keeps.
+      masks([...Buffer.from(SECRET)].map((b) => `%${b.toString(16).padStart(2, '0')}`).join(''));
+    });
+
+    it('hex of the UTF-8 bytes, lower and upper case', () => {
+      masks(hex);
+      masks(hex.toUpperCase());
+      const uni = 'pässwörd/ünïcode-7788';
+      const uniHex = Buffer.from(uni, 'utf8').toString('hex');
+      assert.equal(maskSecrets(`h=${uniHex} H=${uniHex.toUpperCase()}`, [uni]), `h=${MASK} H=${MASK}`);
+    });
+
+    it('JSON \\uXXXX escapes of every character', () => {
+      masks([...SECRET].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join(''));
+      masks([...SECRET].map((c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`).join(''));
+    });
+
+    it('base64 and base64url, also inside longer base64', () => {
+      masks(Buffer.from(SECRET).toString('base64'));
+      masks(Buffer.from(SECRET).toString('base64url'));
+      masks(Buffer.from(`Bearer ${SECRET}`).toString('base64'));
+    });
+
+    it('no false positives: unrelated hex, percent-encoding, escapes, short secrets and numbers', () => {
+      const text = `id ${CORE} sk_bench_ deadbeef ${Buffer.from('sk_bench_9f8e').toString('hex')} %41%42 \\u0041 a+b`;
+      assert.equal(maskSecrets(text, [SECRET]), text);
+      // Hex starts at 6 characters, like base64: a 4-character secret keeps its hex visible.
+      const shortHex = Buffer.from('a1b2', 'utf8').toString('hex');
+      assert.equal(maskSecrets(`h=${shortHex}`, ['a1b2']), `h=${shortHex}`);
+      // Secrets under 4 characters stay whole-token matches.
+      assert.equal(maskSecrets('abc abcd %61%62%63', ['abc']), `${MASK} abcd %61%62%63`);
+      // A numeric secret that is a JSON value stays valid JSON.
+      assert.deepEqual(JSON.parse(maskSecrets('{"pin":4829,"other":14829}', ['4829'])), { pin: MASK, other: `1${MASK}` });
+    });
+  });
 });
 
 describe('LoopStore', () => {

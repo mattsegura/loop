@@ -14,7 +14,7 @@ import {
 } from '../lib/mcp/capability-digest.mjs';
 import http from 'node:http';
 import { installLoopIntoAgent } from '../lib/agent-installer.mjs';
-import { agentHookStatus, installAgentHooks, uninstallAgentHooks } from '../lib/agent-hooks.mjs';
+import { uninstallAgentHooks } from '../lib/agent-hooks.mjs';
 import { localLoop, mcpClient, request, rpcMessage } from './fixtures/loop-test-server.mjs';
 
 function startMockMcp({ instructions = '', tools = [] } = {}) {
@@ -167,7 +167,7 @@ test('capability-digest surfaces Loop-authored hub summaries and ready appSignIn
   assert.doesNotMatch(digest, /Airtable/);
 });
 
-test('Antigravity installer sets eager tools, hooks preserve third-party entries, and loop-hook emits Antigravity JSON', async (t) => {
+test('Antigravity installer sets eager tools and legacy hook cleanup preserves third-party entries', async (t) => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'loop-agy-install-'));
   t.after(() => rm(home, { recursive: true, force: true }));
 
@@ -175,7 +175,10 @@ test('Antigravity installer sets eager tools, hooks preserve third-party entries
   await mkdir(cfgDir, { recursive: true });
   await writeFile(
     path.join(cfgDir, 'hooks.json'),
-    JSON.stringify({ 'orca-status': { Stop: [{ type: 'command', command: 'echo ok' }] } }, null, 2),
+    JSON.stringify({
+      'orca-status': { Stop: [{ type: 'command', command: 'echo ok' }] },
+      loop: { SessionStart: [{ type: 'command', command: 'node "/tmp/loop-hook.mjs" session-start --client antigravity', timeout: 5 }] },
+    }, null, 2),
   );
 
   // 1. Installer writes ~/.gemini/config/mcp_config.json with eager loop__search and loop__run.
@@ -192,36 +195,11 @@ test('Antigravity installer sets eager tools, hooks preserve third-party entries
     loop__run: { eager: true },
   });
 
-  // 2. Agent hooks write top-level "loop" SessionStart entry into hooks.json without touching "orca-status".
-  const hookRes = await installAgentHooks({ agents: ['antigravity'], home, env: {} });
-  assert.equal(hookRes[0].status, 'updated');
-  const hooksAfter = JSON.parse(await readFile(path.join(cfgDir, 'hooks.json'), 'utf8'));
-  assert.ok(hooksAfter['orca-status']?.Stop?.length === 1);
-  assert.equal(hooksAfter.hooks, undefined);
-  assert.equal(hooksAfter.loop.SessionStart.length, 1);
-  assert.match(hooksAfter.loop.SessionStart[0].command, /session-start --client antigravity/);
-  assert.equal(hooksAfter.loop.PreInvocation, undefined);
-
-  const status = await agentHookStatus({ agents: ['antigravity'], home, env: {} });
-  assert.equal(status[0].installed, true);
-
-  // 3. Uninstall removes ONLY "loop" and keeps "orca-status".
+  // 2. Legacy hook cleanup removes ONLY "loop" and keeps "orca-status".
   await uninstallAgentHooks({ agents: ['antigravity'], home, env: {} });
   const hooksCleaned = JSON.parse(await readFile(path.join(cfgDir, 'hooks.json'), 'utf8'));
   assert.ok(hooksCleaned['orca-status']?.Stop?.length === 1);
   assert.equal(hooksCleaned.loop, undefined);
-
-  // 4. loop-hook.mjs session-start --client antigravity emits Antigravity injectSteps format.
-  const run = spawnSync(process.execPath, [HOOK_SCRIPT, 'session-start', '--client', 'antigravity'], {
-    encoding: 'utf8',
-    env: { ...process.env, LOOP_NO_AUTO_UPDATE: '1' },
-  });
-  assert.equal(run.status, 0, run.stderr);
-  const out = JSON.parse(run.stdout);
-  assert.ok(Array.isArray(out.injectSteps));
-  const msg = out.injectSteps[0]?.systemMessage?.systemMessage || '';
-  assert.match(msg, /check `loop__search` first/);
-  assert.match(msg, /run \/mcp, pick loop, then Authenticate/);
 });
 
 test('end-to-end server: approve-name unblocks startup visibility and loop__search includes capability digest', async (t) => {

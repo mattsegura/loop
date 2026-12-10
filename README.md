@@ -12,7 +12,7 @@ Loop runs locally on loopback (`127.0.0.1`) or as a hosted workspace (`useloop.s
 
 ## Quick Start
 
-Requires **Node.js 22.13+**. Local Loop runs 100% locally on `127.0.0.1:8799` with unlimited connections and local agents — it never connects to hosted Loop (`useloop.sh`) unless you explicitly pair it with `loop connect --pair <CODE>` or run `loop update`.
+Requires **Node.js 22.13+**. Local Loop runs on `127.0.0.1:8799` with unlimited connections and local agents. To pair this computer with hosted Loop, run `loop pair <CODE>`. Pairing starts a separate relay.
 
 **Install and start (macOS / Linux):**
 
@@ -33,7 +33,7 @@ Open the dashboard at **http://127.0.0.1:8799/**. On macOS, you can also run `./
 **Connect your local agents & pair this computer in one command:**
 
 ```sh
-loop connect                          # OAuth device login + link installed agents + sync loop skill & hook
+loop connect                          # OAuth device login + link installed agents + sync loop skill
 loop connect --oauth                  # write zero-prompt OAuth entries directly across local agents
 loop connect --claim <CODE>           # claim a single-use agent handoff code without browser sign-in
 loop connect --url https://useloop.sh # connect local agents to hosted Loop Cloud
@@ -56,11 +56,9 @@ loop capability-map [--profile <p>] [--agent <id>]
 ```sh
 loop check                 # check for a newer release
 loop update                # download, verify SHA-256, smoke-test, swap, and restart
-loop update --agents-only  # refresh hosted agent skill and SessionStart hook only
+loop update --agents-only  # refresh hosted agent skill only
 loop rollback              # switch back to the previous release
 ```
-
-Standalone hosted agent files (`~/.loop/agent-files/skills/loop/SKILL.md` and `session-start.json`) also refresh automatically in the background with zero delay on `SessionStart` (SHA-256 verified; executable `loop-hook.mjs` requires a trusted Ed25519 signature; set `LOOP_NO_AUTO_UPDATE=1` to disable).
 
 ## Built-in 4-Tool MCP Surface
 
@@ -68,10 +66,10 @@ Loop exposes exactly four tools on `/mcp` (plus direct upstream tools when an ag
 
 | Tool | Description |
 | --- | --- |
-| `loop__search` | Read-only search across `all`, `tools`, `connections`, `skills`, `memory`, `vault` metadata (never raw values), and `profiles`. Pass `queries` (up to 10) for multi-step discovery; top tool matches carry inline `inputSchema`, and clear skill matches carry `SKILL.md`. `type: "memory"` without a query returns the `<200`-line Memory index. |
+| `loop__search` | Read-only search across `all`, `tools`, `connections`, `catalog` (the apps that Loop can add), `skills`, `memory`, `vault` metadata (never raw values), `profiles`, and `status` (what waits for the user). Pass `queries` (up to 10) for multi-step discovery; top tool matches carry inline `inputSchema`, and clear skill matches carry `SKILL.md`. `type: "memory"` without a query returns the `<200`-line Memory index. |
 | `loop__inspect` | Full details for one `id` or up to 20 `ids`: `tool`, `connection`, `skill`, `memory`, `profile`, or paged large tool output (`result`). |
 | `loop__run` | Execute `<connection_id>__<tool_name>` with `arguments`, or batch up to 10 sequential/parallel `calls` with `{"$from": "calls[0].output.id"}` and `pick`. Supports `account`, `operationId`, `{{vault:KEY}}` placeholder injection, secret redaction, Allow/Ask/Guard approvals, and `signIn` links. |
-| `loop__save` | Create, update, sync, invite, prepare a Profile `install` preview, or delete a `connection`, `skill`, `memory` note, `profile`, `agent`, `invite`, or Vault entry (`api_key`, `login`, `payment`, `note` via `action: "capture"`). Batch up to 20 writes with `items` or delete up to 50 with `ids`. Toggle an agent's own Memory with `type: "agent", action: "memory"`. |
+| `loop__save` | Create, update, sync, invite, prepare a Profile `install` preview, or delete a `connection` (by address, or by the `catalogId` of an app), `skill`, `memory` note, `profile`, `agent`, `invite`, `job_default`, or Vault entry (`api_key`, `login`, `payment`, `note` via `action: "capture"`). Batch up to 20 writes with `items` or delete up to 50 with `ids`. Toggle an agent's own Memory with `type: "agent", action: "memory"`. |
 
 When Memory is enabled for an agent, Loop appends a compact **`<200`-line Memory index** (owner-approved pins inline, other notes as one-line titles) to MCP `instructions` on connect.
 
@@ -82,7 +80,7 @@ Loop ships five focused, plain-English skills under `skills/`:
 | Skill | Scope | Purpose |
 | --- | --- | --- |
 | `loop` | Cloud & Local | Core entry router: native tools for local code/files/git, `loop__search` first for external tools/accounts/notes, the 4-tool surface, batch calls, and safe link/secret/approval handling. |
-| `connect-tool` | Cloud & Local | Capability ladder to add or repair any tool: connected hubs (Composio, treg) → remote MCP (OAuth 2.1 / Vault bearer) → OpenAPI/REST → local `stdio` or `loop-cli-tool` CLI → repair loop, multi-account labels, and offline computer recovery. |
+| `connect-tool` | Cloud & Local | Capability ladder to add or repair any tool: connected hubs (Composio, treg) → app of the Loop Catalog → remote MCP (OAuth 2.1 / Vault bearer) → OpenAPI/REST → local `stdio` or `loop-cli-tool` CLI → repair loop, multi-account labels, and offline computer recovery. |
 | `vault-and-approvals` | Cloud & Local | Zero-exposure credential capture (`action: "capture"` / one-time `formUrl`), `{{vault:KEY}}` placeholders, and Allow, Ask, and Guard waits (50s cap + `approvalId` retry). |
 | `profiles-and-skills` | Cloud & Local | Clean separation of Memory notes (`<200`-line index, pins, External mode), Profile instructions, and reusable Skills (`SKILL.md` with zero local paths or secrets), plus secret-free Profile export. |
 | `connect-computer` | Local only | Developer workstation setup: `loop connect`, Loop Connect computer relay pairing, and registering local tools in Loop without editing other agents' local config files. |
@@ -115,7 +113,7 @@ Loop ships five focused, plain-English skills under `skills/`:
   - **Guard** — requires one-time confirmation directly on the signed-in Loop web page (cannot be approved by chat or text).
 
 ### Loop Connect (Computer Relay)
-- Pair a workstation with hosted Loop Cloud (`loop connect --pair <CODE>` or `loop pair <CODE>`) to relay local `stdio` MCP servers and `loop-cli-tool` CLI Connections securely to remote agents.
+- Pair a workstation with hosted Loop Cloud (`loop connect --pair <CODE>` or `loop pair <CODE>`) and use `loop share <program>` to share a local CLI with remote agents. The relay of a paired computer starts again at each login (launchd on macOS, `systemd --user` on Linux; `loop relay stop` removes the service, and `LOOP_NO_RELAY_SERVICE=1` skips service installation).
 - Local tools keep running on your computer; if the machine goes offline, agents receive an explicit offline status and `nextStep` recovery instructions.
 
 ## Connecting Agents Manually
@@ -161,31 +159,29 @@ For MCP clients that only support `stdio` servers:
 }
 ```
 
-### SessionStart Hook (Zero Network Calls)
-`loop connect` (or `npm run hooks -- install`) installs a lightweight 4-line `SessionStart` reminder and links `skills/loop` into Claude Code, Codex, Antigravity, and Gemini CLI without touching any other hooks or MCP servers. Manage hooks anytime with `loop hooks install | status | uninstall`.
-
 ### Hosted Bots
 Open **Agents → Add agent** in Loop to connect Grok Bot, Claude Duet, Meta Muse, OpenMausBot, CopilotKit OpenBot, Orca, or OpenClaw against `https://useloop.sh/mcp`. See [docs/agent-identities.md](docs/agent-identities.md) for per-requester identity setups.
 
 ## User Sign-In & Environment Variables
 
-Users open hosted Loop, sign in with Clerk, and land in their own isolated workspace. To restore an existing local Mac workspace under a signed-in account, use **Settings → Restore this Mac's existing workspace**.
+Users open hosted Loop, sign in with an email code, a passkey, or Google/GitHub (self-hosted [Better Auth](https://www.better-auth.com)), and land in their own isolated workspace. To restore an existing local Mac workspace under a signed-in account, use **Settings → Restore this Mac's existing workspace**.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `CLERK_PUBLISHABLE_KEY` | `.env.local` | Clerk publishable key for hosted/multi-user sign-in (never set a Clerk secret key in client config). |
+| `BETTER_AUTH_SECRET` | (unset) | Hosted/multi-user sign-in only: random secret of 32+ characters that signs sessions and cookies (nobody can sign in to a `LOOP_HOSTED=1` server without it; server-side only). |
+| `RESEND_API_KEY` / `LOOP_EMAIL_FROM` | (unset) / `Loop <auth@useloop.sh>` | Hosted sign-in only: Resend API key and sender for the 6-digit email sign-in code. |
 | `LOOP_HOSTED` | (unset) | Set to `1` for hosted mode (disables host discovery; enforces public HTTPS outbound policy on port 443). |
 | `LOOP_TRUSTED_MCP_ORIGINS` | (any public HTTPS origin on 443) | Optional comma-separated allowlist of public HTTPS origins for hosted workspaces. |
 | `LOOP_HUB_PORT` | `8799` | Local port for the web UI and `/mcp` gateway. |
 | `LOOP_HUB_DATA` | macOS: `~/Library/Application Support/Loop Hub`<br>Linux: `$XDG_DATA_HOME/loop-hub` | Workspace storage directory (`config.json`, `memory.json`, `vault.json`, `vault.key`/`vault.dek`, `activity.jsonl`). |
 | `LOOP_VAULT_KEK` / `LOOP_VAULT_KEK_FILE` | (unset) | Key-encryption key wrapping `vault.dek` on servers (see [docs/vault-sealing-and-backup-runbook.md](docs/vault-sealing-and-backup-runbook.md)). |
-| `LOOP_AGENT_HOOKS` / `LOOP_NO_AGENT_HOOKS` | (unset) | Opt in to auto-installing hooks for new agents at startup (`LOOP_AGENT_HOOKS=1`) or disable startup hook checks (`LOOP_NO_AGENT_HOOKS=1`). |
+| `LOOP_NO_SKILL_STUBS` | (unset) | Set to `1` to disable pinned skill stub sync at server startup. |
 | `LOOP_HUB_ALLOWED_HOSTS` | (none) | Extra comma-separated `host:port` values Loop accepts besides loopback (`127.0.0.1`, `localhost`, `[::1]`). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `LANGFUSE_*` | (unset) | Optional redacted OpenTelemetry spans for MCP calls (see [docs/observability.md](docs/observability.md)). |
 
 ## Security
 
-- **Authentication & host guards:** Short-lived Clerk JWT verification on hosted workspaces; strict loopback `Host` and cross-site `Origin`/`Sec-Fetch-Site` guards locally.
+- **Authentication & host guards:** Signed `HttpOnly` Better Auth session cookies backed by SQLite sessions, with a same-origin (CSRF) check, on hosted workspaces; strict loopback `Host` and cross-site `Origin`/`Sec-Fetch-Site` guards locally.
 - **Destination-bound credentials:** Vault secrets and OAuth tokens are bound to their Connection's origin or command/args/cwd. Adding local commands or changing destinations requires owner approval; OAuth tokens are never forwarded to a new origin.
 - **Vault isolation & redaction:** External/pasted configs cannot reference pre-existing `{{vault:...}}` keys; plaintext keys entered in setup move automatically into the Vault; sent secrets and OAuth tokens (including encoded/escaped forms) are redacted across outputs, errors, and logs.
 - **Hardened OAuth & outbound policy:** Enforces RFC 9728, RFC 8414, RFC 8707, RFC 9207, and PKCE `S256`, blocks private/internal IPs and loopback pivots on hosted workspaces, and isolates every OAuth agent grant.

@@ -3,16 +3,18 @@
 //
 // Commands:
 //   loop connect [options]     Sign in via OAuth, link local agents, or pair this computer (--pair <CODE>)
-//   loop install [options]     Install Loop MCP, canonical skill, and hooks across local AI agents
+//   loop install [options]     Install Loop MCP and canonical skill across local AI agents
 //   loop version               Show installed version and path
-//   loop status                Show version, running health, and agent hooks/skills
+//   loop status                Show version, running health, and connected agents
 //   loop check [--url ...]     Check for a newer release (explicit, never silent)
 //   loop update [--url ...]    Download, verify SHA-256, smoke-test, swap, and restart
-//   loop update --agents-only  Refresh hosted agent skill and hook without re-login
+//   loop update --agents-only  Refresh hosted agent skill without re-login
 //   loop rollback              Switch back to the previous installed release
-//   loop start | restart       Start or gracefully restart Local Loop
-//   loop pair <CODE> [args...] Pair Local Loop with Loop Cloud (and optionally import)
-//   loop hooks [args...]       Install, check, or remove agent hooks
+//   loop start | restart       Start the relay of a paired computer (or Local Loop with --local), or restart it
+//   loop pair <CODE> [args...] Pair this computer with your Loop (starts its relay, also at each login)
+//   loop relay start|stop|restart|status|unlink   Control the thin relay of this computer
+//   loop share <program>       Share a command-line program of this computer with your Loop (one approval)
+//   loop shares | unshare <x>  List the shared programs, or stop sharing one
 //   loop profile export|import Export or import a portable Loop Profile bundle (loop.profile.v1)
 //   loop defaults [list|set|delete] Manage Job Defaults (job -> connection/tool)
 //   loop capability-map        Inspect the startup Capability Map for a Profile or agent
@@ -20,7 +22,7 @@
 //   loop activity [callId] [--agent <id>] [--outcome <v>] [--filter <v>] [--limit <n>] [--json]   30-day activity log
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createWriteStream, existsSync, realpathSync } from 'node:fs';
+import { closeSync, createWriteStream, existsSync, openSync, readFileSync } from 'node:fs';
 import {
   chmod,
   lstat,
@@ -47,24 +49,27 @@ import {
   sha256File,
 } from '../lib/release.mjs';
 import {
-  agentHookStatus,
-  installAgentHooks,
   installCanonicalLoopSkill,
-  refreshAgentHooks,
   releaseAgentFilesDir,
   uninstallAgentHooks,
+  uninstallCanonicalLoopSkill,
 } from '../lib/agent-hooks.mjs';
 import {
+  AGENT_CONFIG_BACKUP_KEEP,
+  INSTALLABLE_HARNESSES,
   detectInstallableAgents,
   installLoopIntoAgent,
   normalizeEndpointForMatch,
   planMultiAgentInstall,
   removeLoopFromAgent,
 } from '../lib/agent-installer.mjs';
+import { withinSharePermissions } from '../lib/cli-tool.mjs';
 import { SkillStore } from '../lib/skills.mjs';
 import { syncLocalSkillStubs, syncPinnedSkillStubs } from '../lib/skill-stubs.mjs';
 import { defaultDataDir } from '../lib/data-dir.mjs';
-import { runConnectCli, syncStandaloneAgentFiles } from './connect-agents.mjs';
+import { installAndStartRelayService, relayServiceStatus, stopAndRemoveRelayService } from '../lib/relay-service.mjs';
+import { runConnectCli, syncStandaloneAgentFiles, tryOpenBrowser } from './connect-agents.mjs';
+import { isMainModule } from '../lib/main-module.mjs';
 
 const DEFAULT_ORIGIN = process.env.LOOP_ORIGIN || 'https://useloop.sh';
 const MAX_KEPT_RELEASES = 5;
@@ -90,6 +95,20 @@ export function validateReleaseOrigin(raw) {
     throw new Error('Update URL must use https:// (or http:// on loopback).');
   }
   return parsed.origin;
+}
+
+async function resolveDefaultReleaseOrigin({ opts, installRoot, env }) {
+  if (opts.urlSpecified) return validateReleaseOrigin(opts.url);
+  if (env?.LOOP_ORIGIN) return validateReleaseOrigin(env.LOOP_ORIGIN);
+  if (installRoot) {
+    try {
+      const saved = (await readFile(path.join(installRoot, 'origin'), 'utf8')).trim();
+      if (saved) return validateReleaseOrigin(saved);
+    } catch {
+      // No saved install origin (or unreadable); fall back to default.
+    }
+  }
+  return validateReleaseOrigin(DEFAULT_ORIGIN);
 }
 
 function validateDownloadUrl(raw, origin) {
@@ -155,7 +174,7 @@ async function readSymlinkTarget(linkPath) {
   }
 }
 
-export function smokeTestReleaseDir(releaseDir, { nodePath = process.execPath } = {}) {
+export function smokeTestReleaseDir(releaseDir, { nodePath = process.execPath, requireRelay = true } = {}) {
   const serverUrl = pathToFileURL(path.join(releaseDir, 'server.mjs')).href;
   const res = spawnSync(
     nodePath,
@@ -164,16 +183,32 @@ export function smokeTestReleaseDir(releaseDir, { nodePath = process.execPath } 
       cwd: releaseDir,
       encoding: 'utf8',
       timeout: 30_000,
-      env: { ...process.env, LOOP_NO_AGENT_HOOKS: '1' },
+      env: { ...process.env, LOOP_NO_SKILL_STUBS: '1' },
     },
   );
-  if (res.status === 0) return { ok: true };
-  const detail = (res.stderr || res.stdout || res.error?.message || 'unknown error').trim().split('\n').slice(0, 8).join('\n');
-  return { ok: false, detail };
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || res.error?.message || 'unknown error').trim().split('\n').slice(0, 8).join('\n');
+    return { ok: false, detail };
+  }
+  const relayScript = path.join(releaseDir, 'scripts', 'loop-relay.mjs');
+  if (!existsSync(relayScript)) {
+    if (requireRelay) return { ok: false, detail: 'Release is missing scripts/loop-relay.mjs.' };
+    return { ok: true };
+  }
+  const relayCheck = spawnSync(nodePath, ['--check', relayScript], {
+    cwd: releaseDir,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  if (relayCheck.status !== 0) {
+    const detail = (relayCheck.stderr || relayCheck.stdout || relayCheck.error?.message || 'scripts/loop-relay.mjs failed syntax check').trim().split('\n').slice(0, 8).join('\n');
+    return { ok: false, detail };
+  }
+  return { ok: true };
 }
 
 async function downloadFileTo(url, destPath, fetchImpl) {
-  const res = await fetchImpl(url);
+  const res = await fetchImpl(url, { redirect: 'error' });
   if (!res.ok) {
     throw new Error(`Download failed (HTTP ${res.status}) for ${url}.`);
   }
@@ -296,6 +331,9 @@ async function writeCliShim(binDir, currentLink) {
   return shimPath;
 }
 
+// A standalone Local Loop that runs as a launchd service (`local.loop-gateway`, a setup of the user: a Loop
+// for development or for self-hosting). It is not the relay: the relay has its own login service
+// (lib/relay-service.mjs, `sh.useloop.relay`).
 function tryRestartLaunchd(releaseDir) {
   if (process.platform !== 'darwin') return { restarted: false, reason: 'not-macos' };
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;
@@ -309,13 +347,1028 @@ function tryRestartLaunchd(releaseDir) {
   return { restarted: false, reason: (res.stderr || res.stdout || 'restart failed').trim() };
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// The thin relay of a paired computer (lib/relay-daemon.mjs, scripts/loop-relay.mjs)
+// ---------------------------------------------------------------------------------------------------------
+// A paired computer runs the relay, not a second Loop: no port, no owner password, no `local-cli.key`, no
+// dashboard and no database. This command reaches it over a socket that only this user can open.
+
+// Loaded when a command needs it: the module imports the Vault (`node:sqlite`), and this file must load on an
+// old Node.js too.
+let relayModule = null;
+const relayLib = () => (relayModule ||= import('../lib/relay-daemon.mjs'));
+
+/** The folder of the relay: the same rule as `defaultRelayDir` of lib/relay-daemon.mjs, without its imports. */
+export function relayDirOf({ home = os.homedir(), env = process.env } = {}) {
+  if (env?.LOOP_RELAY_DIR) return env.LOOP_RELAY_DIR;
+  return path.join(env?.LOOP_HOME || path.join(home, '.loop'), 'relay');
+}
+
+/** True when the relay of this computer has a pairing on disk (`loop-connect.json`), if it runs or not. */
+function relayHasPairing({ home, env }) {
+  return existsSync(path.join(relayDirOf({ home, env }), 'loop-connect.json'));
+}
+
+const hostOf = (url) => {
+  try {
+    return new URL(String(url)).host;
+  } catch {
+    return String(url || '');
+  }
+};
+
+/** The origin of a Loop address that this command can use: https, or http on this computer. Else null. */
+function cloudOriginOrNull(raw) {
+  try {
+    const parsed = new URL(String(raw || '').trim());
+    if (parsed.username || parsed.password) return null;
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname))) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function requireCloudOrigin(raw) {
+  const origin = cloudOriginOrNull(raw);
+  if (!origin) throw new Error(`"${String(raw).slice(0, 200)}" is not a Loop address. Use https://useloop.sh (or http:// on this computer).`);
+  return origin;
+}
+
+async function tailOfFile(file, lines = 12) {
+  try {
+    return (await readFile(file, 'utf8')).trim().split('\n').filter(Boolean).slice(-lines).join('\n').slice(-1500);
+  } catch {
+    return '';
+  }
+}
+
+// The login service of the relay (lib/relay-service.mjs): launchd on macOS, systemd of the user on Linux. It
+// starts the relay again at each login, and after a crash. `service` holds the parts that a test gives in
+// place of the real system: { platform, uid, execService, nodePath, sleep }.
+function relayServiceArgs({ home, env, service = null }) {
+  return { home, env, relayDir: path.resolve(relayDirOf({ home, env })), ...(service || {}) };
+}
+
+/** True when the login service of this relay is enabled for login. */
+async function relayStartsAtLogin({ home, env, service = null }) {
+  const args = relayServiceArgs({ home, env, service });
+  const linux = (args.platform || process.platform) === 'linux';
+  const status = await relayServiceStatus({ ...args, probe: linux });
+  return status.installed && status.forThisRelay === true && (!linux || !status.supported || status.loaded);
+}
+
+// True when the relay program of a release knows `--service`. The relay program of a release from before the
+// login service stops with "unknown argument", and the service would start it again and again.
+function relayProgramTakesService(script) {
+  try {
+    return readFileSync(script, 'utf8').includes("'--service'");
+  } catch {
+    return false;
+  }
+}
+
+/** What to tell the user about the next restart of the computer. */
+function loginLine(autoStart, platform = process.platform) {
+  if (!autoStart) return 'After a restart of this computer, run: loop start';
+  return platform === 'linux'
+    ? 'The relay starts again each time you log in to this computer. On a server with no login, run one time: loginctl enable-linger'
+    : 'The relay starts again each time you log in to this computer.';
+}
+
+/**
+ * Makes sure that the relay of this computer runs. It asks the relay over its socket; when nothing answers it
+ * starts `scripts/loop-relay.mjs` and waits until the relay answers. Where this command can manage the login
+ * service of the relay, the service starts the relay, so the relay also runs again after a restart of the
+ * computer. Else (another system, no service manager, a test with its own home folder) the relay starts as a
+ * background program; its log is `relay.log` in the relay folder. It never opens or asks a port, never asks
+ * for the owner password, and never reads `local-cli.key`.
+ *
+ * `installService`: when the relay runs already, also make sure that its login service is installed. The
+ * relay that runs is not stopped for that. `loop pair`, `loop share` and `loop relay start` ask for it.
+ *
+ * Returns { started, running, socketPath, health, logFile, autoStart }.
+ */
+export async function ensureRelayDaemonRuns({ env = process.env, home = os.homedir(), serverDir = null, log = () => {}, timeoutMs = 15_000, spawnImpl = spawn, installService = false, service = null } = {}) {
+  const relay = await relayLib();
+  const first = await relay.probeRelayDaemon({ home, env });
+  const dir = path.resolve(relay.defaultRelayDir({ home, env }));
+  const logFile = path.join(dir, 'relay.log');
+  const root = serverDir || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const script = path.join(root, 'scripts', 'loop-relay.mjs');
+  const serviceArgs = relayServiceArgs({ home, env, service });
+  const canUseService = relayProgramTakesService(script);
+  const startsAtLogin = () => relayStartsAtLogin({ home, env, service });
+  if (first.running) {
+    if (installService && canUseService) {
+      await installAndStartRelayService({ ...serviceArgs, relayScript: script, logFile, reload: false }).catch(() => null);
+    }
+    return { started: false, running: true, socketPath: first.socketPath, health: first.health, logFile, autoStart: await startsAtLogin() };
+  }
+
+  if (!existsSync(script)) throw new Error(`This Loop install has no relay program (${script}). Run: loop update`);
+  await relay.prepareRelayDir(dir);
+  const waitMs = Math.max(1000, Number(timeoutMs) || 15_000);
+
+  if (canUseService) {
+    // The login service first: it starts the relay now, and again at each login.
+    const installed = await installAndStartRelayService({ ...serviceArgs, relayScript: script, logFile });
+    if (installed.managed) {
+      const until = Date.now() + Math.min(8000, waitMs);
+      for (;;) {
+        const probe = await relay.probeRelayDaemon({ home, env, timeoutMs: 1000 });
+        if (probe.running) {
+          log(`The Loop relay of this computer runs now (process ${probe.health?.pid || 'unknown'}).`);
+          return { started: true, running: true, socketPath: probe.socketPath, health: probe.health, logFile, autoStart: true };
+        }
+        if (Date.now() >= until) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      // The service did not bring the relay up. Remove it, or the system tries again without end; the relay
+      // starts as a background program below.
+      await stopAndRemoveRelayService(serviceArgs);
+      log('The login service of this computer did not start the Loop relay. Loop starts the relay without it.');
+    }
+  } else if (await startsAtLogin()) {
+    // The relay program of this release is from before the login service: a service cannot run it.
+    await stopAndRemoveRelayService(serviceArgs);
+  }
+
+  let child = null;
+  let spawnErr = null;
+  let exitInfo = null;
+  const out = openSync(logFile, 'a', 0o600);
+  try {
+    child = spawnImpl(process.execPath, [script, '--dir', dir], {
+      cwd: root,
+      detached: true,
+      stdio: ['ignore', out, out],
+      // A caller with a home folder of its own (a test) gives it to the relay too: the agents are there.
+      env: { ...env, ...(home !== os.homedir() ? { HOME: home } : {}) },
+    });
+  } finally {
+    closeSync(out);
+  }
+  child.on('error', (err) => {
+    spawnErr = err;
+  });
+  child.on('exit', (code, signal) => {
+    exitInfo = { code, signal };
+  });
+  child.unref();
+
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const probe = await relay.probeRelayDaemon({ home, env, timeoutMs: 1000 });
+    if (probe.running) {
+      child.removeAllListeners('error');
+      child.removeAllListeners('exit');
+      log(`The Loop relay of this computer runs now (process ${probe.health?.pid || child.pid}).`);
+      return { started: true, running: true, socketPath: probe.socketPath, health: probe.health, logFile, autoStart: await startsAtLogin() };
+    }
+    if (spawnErr) throw new Error(`The Loop relay did not start: ${spawnErr.message}`);
+    // Exit code 3: another start of the relay took the socket in the same moment. The next probe finds it.
+    if (exitInfo && exitInfo.code !== 3) {
+      const why = exitInfo.signal ? `signal ${exitInfo.signal}` : `code ${exitInfo.code ?? 'unknown'}`;
+      const tail = await tailOfFile(logFile);
+      throw new Error(`The Loop relay stopped when it started (${why}).${tail ? `\n--- ${logFile} ---\n${tail}` : ` Read ${logFile}.`}`);
+    }
+    if (Date.now() >= deadline) {
+      const tail = await tailOfFile(logFile);
+      throw new Error(`The Loop relay did not start in time.${tail ? `\n--- ${logFile} ---\n${tail}` : ` Read ${logFile}.`}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+/**
+ * Stops the relay of this computer: its login service first (else the system starts the relay again), then
+ * the relay that still answers on the socket. The login service is removed, so the relay stays off after a
+ * restart of the computer. Returns what `stopRelayDaemon` returns, and `serviceRemoved`.
+ */
+async function stopRelayAndService({ home, env, service = null }) {
+  const relay = await relayLib();
+  const before = await relay.probeRelayDaemon({ home, env });
+  const removed = await stopAndRemoveRelayService(relayServiceArgs({ home, env, service }));
+  if (!removed.managed && removed.reason === 'disabled' && await relayStartsAtLogin({ home, env, service })) {
+    throw new Error('Unset LOOP_NO_RELAY_SERVICE and run loop relay stop to remove the installed login service.');
+  }
+  const onSocket = await relay.stopRelayDaemon({ home, env, timeoutMs: 8000 });
+  // The service manager stopped the relay before the request on the socket: it ran, and it stopped.
+  const byService = before.running && !onSocket.wasRunning;
+  return {
+    ...onSocket,
+    wasRunning: before.running || onSocket.wasRunning,
+    stopped: onSocket.stopped || byService,
+    ...(byService ? { method: 'service' } : {}),
+    serviceRemoved: Boolean(removed.managed && removed.wasInstalled),
+  };
+}
+
+/** Requests to the relay that runs, with errors that a person can act on. */
+async function relayApi({ home, env }) {
+  const relay = await relayLib();
+  const socketPath = relay.relaySocketPath({ home, env });
+  const call = async (method, pathName, body = undefined, timeoutMs = 15_000) => {
+    try {
+      return await relay.relayRequest(socketPath, { method, path: pathName, body, timeoutMs });
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ECONNREFUSED') {
+        throw new Error('The Loop relay of this computer does not run. Run: loop relay start');
+      }
+      if (err?.code === 'RELAY_TIMEOUT') {
+        throw new Error('The Loop relay of this computer did not answer in time. Try again, or run: loop relay restart');
+      }
+      if (err?.code === 'RELAY_SOCKET_NOT_OWNED') {
+        throw new Error(`${err.message} Loop did not use it. Set LOOP_RELAY_DIR to a folder of your own.`);
+      }
+      throw err;
+    }
+  };
+  return { socketPath, call };
+}
+
+/** The error of a relay answer that is not a success: the message of the relay, with its code. */
+function relayFailure(res, fallback) {
+  const message = typeof res?.data?.error === 'string' && res.data.error.trim() ? res.data.error.trim() : fallback;
+  return Object.assign(new Error(message), { code: res?.data?.code || 'RELAY_ERROR', status: res?.status || 0 });
+}
+
+/**
+ * The state of the relay of this computer, read only (it starts nothing):
+ *   null                         this computer never had a relay
+ *   { running: false, ... }      a relay folder is there, and no relay answers (`hasPairing`: it is paired)
+ *   { running: true, linked, cloudUrl, deviceName, deviceId, toolCount, cliCount, pid, socketPath, ... }
+ * `autoStart` is in each state: true when the login service of the relay is installed.
+ */
+async function readRelayState({ home, env, service = null }) {
+  const dir = relayDirOf({ home, env });
+  const autoStart = await relayStartsAtLogin({ home, env, service });
+  if (!autoStart && !existsSync(dir)) return null;
+  const hasPairing = relayHasPairing({ home, env });
+  const off = { running: false, dir, hasPairing, autoStart, linked: false, cloudUrl: null, deviceName: null, deviceId: null, toolCount: 0, cliCount: 0, pid: null, socketPath: null, lastSyncAt: null, lastError: null };
+  let relay;
+  try {
+    relay = await relayLib();
+  } catch {
+    // An old Node.js cannot load the relay module: `loop status` then says what is wrong with Node.js.
+    return off;
+  }
+  const probe = await relay.probeRelayDaemon({ home, env }).catch(() => ({ running: false, socketPath: null }));
+  if (!probe.running) return { ...off, socketPath: probe.socketPath || null };
+  let status = null;
+  let tools = null;
+  try {
+    const res = await relay.relayRequest(probe.socketPath, { path: '/status', timeoutMs: 5000 });
+    if (res.ok && res.data && typeof res.data === 'object') status = res.data;
+    const list = await relay.relayRequest(probe.socketPath, { path: '/tools', timeoutMs: 5000 });
+    if (list.ok && Array.isArray(list.data?.tools)) tools = list.data.tools;
+  } catch {
+    // The relay stopped between the two requests: what the probe said still holds.
+  }
+  const linked = Boolean(status ? status.linked : probe.health?.linked);
+  return {
+    running: true,
+    dir,
+    hasPairing,
+    autoStart,
+    linked,
+    cloudUrl: linked ? cloudOriginOrNull(status?.cloudUrl || probe.health?.cloudUrl) : null,
+    deviceName: linked ? status?.deviceName || probe.health?.deviceName || null : null,
+    deviceId: linked ? status?.deviceId || probe.health?.deviceId || null : null,
+    // Each tool that this computer shares, and how many of them are command-line programs.
+    toolCount: Number.isInteger(status?.toolCount) ? status.toolCount : tools ? tools.length : 0,
+    cliCount: tools ? tools.filter((tool) => tool?.kind === 'cli').length : 0,
+    pid: probe.health?.pid || status?.pid || null,
+    socketPath: probe.socketPath,
+    lastSyncAt: status?.lastSyncAt || null,
+    lastError: status?.lastError || null,
+  };
+}
+
+/**
+ * Starts the relay again from `serverDir` when it runs, or when its login service is installed. The login
+ * service is written again, so it starts the relay program of `serverDir`. A relay that does not run and has
+ * no login service is left alone.
+ */
+async function restartRelayIfRunning({ home, env, serverDir, log = () => {}, service = null }) {
+  const relay = await relayLib();
+  const probe = await relay.probeRelayDaemon({ home, env });
+  if (!probe.running && !(await relayStartsAtLogin({ home, env, service }))) return { restarted: false, wasRunning: false };
+  const stopped = await stopRelayAndService({ home, env, service });
+  if (stopped.wasRunning && !stopped.stopped) throw new Error('The Loop relay did not stop. Run: loop relay stop');
+  const started = await ensureRelayDaemonRuns({ env, home, serverDir, log, installService: true, service });
+  return { restarted: true, wasRunning: stopped.wasRunning, pid: started.health?.pid || null, socketPath: started.socketPath, autoStart: started.autoStart };
+}
+
+/** `loop relay start | stop | restart | status | unlink [--json]` */
+async function runRelayCommand(opts, { log, tell, home, env, relayServerDir, relayService: service = null }) {
+  const usage = 'Usage: loop relay start | stop | restart | status | unlink [--json]';
+  if (opts.rest.length > 1) throw new Error(usage);
+  const sub = String(opts.rest[0] || 'status').toLowerCase();
+  const say = (out, lines) => {
+    if (opts.json) log(JSON.stringify(out, null, 2));
+    else lines();
+    return out;
+  };
+  const tellState = (state) => {
+    if (state.linked) {
+      tell('ok', `${thisComputer()} is in your Loop at ${hostOf(state.cloudUrl)}${state.deviceName ? ` as "${state.deviceName}"` : ''}`);
+      tell('more', `Open ${state.cloudUrl} to use it. It shares ${state.cliCount} ${state.cliCount === 1 ? 'program' : 'programs'} (loop shares).`);
+    } else {
+      tell('news', `${thisComputer()} is not in your Loop yet. Run: loop pair <code> (the code is in Loop: Add a computer)`);
+    }
+    if (state.lastError) tell('warn', `Loop did not take the last update of this computer: ${state.lastError}`);
+  };
+
+  if (sub === 'status') {
+    const state = (await readRelayState({ home, env, service })) || { running: false, hasPairing: false, autoStart: false, linked: false };
+    // `ok` is false when no relay runs, so that a script can test it (`loop relay status && ...`).
+    return say({ ok: Boolean(state.running), command: 'relay', ...state }, () => {
+      if (state.running) {
+        tell('ok', `The Loop relay runs (process ${state.pid || 'unknown'}). It uses no port.`);
+        tellState(state);
+        tell('more', loginLine(state.autoStart, service?.platform));
+      } else if (state.hasPairing) {
+        tell('warn', `${thisComputer()} is in your Loop, but its relay does not run. Run: loop start`);
+      } else {
+        tell('news', 'The Loop relay does not run on this computer. Run: loop relay start');
+      }
+    });
+  }
+
+  if (sub === 'start') {
+    const started = await ensureRelayDaemonRuns({ env, home, serverDir: relayServerDir, installService: true, service });
+    const state = (await readRelayState({ home, env, service })) || { running: true, linked: false, autoStart: started.autoStart };
+    return say({ ok: true, command: 'relay', started: started.started, alreadyRunning: !started.started, logFile: started.logFile, ...state }, () => {
+      tell('ok', started.started
+        ? `The Loop relay runs now (process ${state.pid || 'unknown'}). It uses no port.`
+        : `The Loop relay runs already (process ${state.pid || 'unknown'}).`);
+      tellState(state);
+      if (started.started || state.autoStart) tell('more', loginLine(state.autoStart, service?.platform));
+    });
+  }
+
+  if (sub === 'stop') {
+    // The login service goes too: a relay that the user stopped stays off after a restart of the computer.
+    const stopped = await stopRelayAndService({ home, env, service });
+    return say({ ok: stopped.stopped || !stopped.wasRunning, command: 'relay', ...stopped, autoStart: await relayStartsAtLogin({ home, env, service }) }, () => {
+      if (stopped.stopped) tell('ok', 'The Loop relay stopped. Your Loop cannot use this computer until you run: loop start');
+      else if (!stopped.wasRunning) tell('news', 'The Loop relay does not run.');
+      else tell('warn', 'The Loop relay did not stop. Try again.');
+      if (stopped.serviceRemoved) tell('more', 'It does not start at login now.');
+    });
+  }
+
+  if (sub === 'restart') {
+    // The login service is written again: it starts the relay program of this release.
+    const stopped = await stopRelayAndService({ home, env, service });
+    if (stopped.wasRunning && !stopped.stopped) throw new Error('The Loop relay did not stop. Try again.');
+    const started = await ensureRelayDaemonRuns({ env, home, serverDir: relayServerDir, installService: true, service });
+    const state = (await readRelayState({ home, env, service })) || { running: true, linked: false, autoStart: started.autoStart };
+    return say({ ok: true, command: 'relay', restarted: true, wasRunning: stopped.wasRunning, logFile: started.logFile, ...state }, () => {
+      tell('ok', `The Loop relay runs again (process ${state.pid || 'unknown'}).`);
+      tellState(state);
+      tell('more', loginLine(state.autoStart, service?.platform));
+    });
+  }
+
+  if (sub === 'unlink') {
+    const api = await relayApi({ home, env });
+    const res = await api.call('POST', '/unlink', {}, 30_000);
+    if (!res.ok) throw relayFailure(res, 'The relay could not take this computer out of your Loop.');
+    // A computer that is in no Loop has no reason to start its relay at each login. The service manager
+    // also stops a relay that it started; `loop pair` and `loop share` start the relay again.
+    const stopped = await stopRelayAndService({ home, env, service });
+    if (stopped.wasRunning && !stopped.stopped) throw new Error('The computer was unlinked, but the relay is still running. Run: loop relay stop');
+    return say({ ok: true, command: 'relay', unlinked: true, autoStart: await relayStartsAtLogin({ home, env, service }) }, () => {
+      tell('ok', `${thisComputer()} is not in your Loop now. The programs that it shared stay in its list.`);
+      if (stopped.serviceRemoved) tell('more', 'Its relay does not start at login now.');
+      tell('more', 'To add it again: loop pair <code>');
+    });
+  }
+
+  throw new Error(usage);
+}
+
+/**
+ * One Loop for each person: points the agents of this computer at the Loop that it is paired with. Each
+ * installed agent gets (or keeps) the entry named `loop` at `<cloudUrl>/mcp`, with OAuth: the agent asks for
+ * the sign-in the next time it uses Loop. An entry named `loop` that points at an older Loop on this computer
+ * moves; each other entry (`loop-dev`, other servers) stays. The skill and the hooks become the released
+ * files of that Loop. Returns { ok, url, configured, kept, moved, failed, filesError }.
+ */
+async function pointAgentsAtLoop({ cloudUrl, agents = null, noFiles = false, fetchImpl, home, env, port, activeDir, findPortOwner }) {
+  const mcpUrl = `${cloudUrl}/mcp`;
+  let result;
+  try {
+    result = await runInstallCommand(
+      { ...parseLoopCliArgs(['install']), url: cloudUrl, urlSpecified: true, agents, noFiles, json: true },
+      { fetchImpl, log: () => {}, home, env, port, portStated: false, activeDir, findPortOwner, urlSource: 'relay' },
+    );
+  } catch (err) {
+    return { ok: false, url: mcpUrl, configured: [], kept: [], moved: [], failed: [], error: err?.message || String(err) };
+  }
+  const rows = Array.isArray(result.mcp) ? result.mcp : [];
+  const nameOf = (row) => row.name || row.id;
+  const failed = rows.filter((row) => row.ok === false || row.action === 'error');
+  return {
+    ok: failed.length === 0 && result.files?.ok !== false,
+    url: result.url || mcpUrl,
+    configured: rows.filter((row) => !failed.includes(row) && !['skip', 'keep'].includes(row.action)).map(nameOf),
+    kept: rows.filter((row) => row.action === 'keep').map(nameOf),
+    moved: rows.filter((row) => row.endpointChanged && row.previousUrl).map((row) => ({ name: nameOf(row), from: row.previousUrl })),
+    failed: failed.map((row) => ({ name: nameOf(row), error: row.error || 'Loop could not write its settings.' })),
+    // The skill and the hooks come from the release of that Loop. Without them the MCP entries still work.
+    ...(result.files?.ok === false ? { filesError: result.files.error || 'The Loop files for your agents are not available.' } : {}),
+  };
+}
+
+/** The one line (and its notes) that says what `pointAgentsAtLoop` did. */
+function tellAgentsPointed(pointed, cloudUrl, tell) {
+  const host = hostOf(cloudUrl);
+  const have = [...pointed.configured, ...pointed.kept];
+  if (pointed.error) {
+    tell('warn', `Loop could not point your agents at ${host}: ${pointed.error} Run: loop install --url ${cloudUrl}`);
+    return;
+  }
+  if (pointed.configured.length) {
+    tell('ok', `${namesOf(pointed.configured)} ${pointed.configured.length === 1 ? 'uses' : 'use'} your Loop at ${host} now${pointed.kept.length ? ` (${namesOf(pointed.kept)} did already)` : ''}. Restart ${pointed.configured.length === 1 ? 'it' : 'them'}, then sign in one time when ${pointed.configured.length === 1 ? 'it asks' : 'they ask'}.`);
+  } else if (have.length) {
+    tell('ok', `${namesOf(have)} ${have.length === 1 ? 'uses' : 'use'} your Loop at ${host} already.`);
+  } else {
+    tell('news', `Loop found no agent on this computer. After you install one, run: loop install --url ${cloudUrl}`);
+  }
+  for (const item of pointed.failed) tell('warn', `Loop could not change ${item.name}: ${item.error}`);
+  if (pointed.filesError) tell('warn', `${pointed.filesError} Run later: loop install --url ${cloudUrl}`);
+}
+
+/**
+ * `loop pair <CODE> [--cloud <url>] [--name <device-name>] [--no-agents] [--dry-run] [--json]`
+ * Puts this computer in a Loop: starts the relay when it does not run (with its login service, so it also
+ * runs after a restart of the computer), pairs it with the code over its socket, and points the agents of
+ * this computer at that Loop. No port and no password. The relay is the only way to pair a computer.
+ */
+async function runPairCommand(opts, { fetchImpl, log, warn = () => {}, tell: tellGiven = null, home = os.homedir(), env, port, activeDir, findPortOwner = () => null, relayServerDir, relayService: service = null }) {
+  const tell = tellGiven || teller(log, false);
+  const code = String(opts.rest[0] || '').trim();
+  if (opts.rest.length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(code)) {
+    throw new Error('Usage: loop pair <CODE> [--cloud <url>] [--name <device-name>] [--no-agents] [--dry-run] [--json]');
+  }
+  const cloudUrl = requireCloudOrigin(opts.cloud || (opts.urlSpecified ? opts.url : env.LOOP_ORIGIN || DEFAULT_ORIGIN));
+  const deviceName = String(opts.name || os.hostname() || 'This Computer').trim().slice(0, 80);
+
+  if (opts.dryRun) {
+    const out = { ok: true, dryRun: true, mode: 'relay', pairing: { dryRun: true, wouldLink: true, cloudUrl, deviceName }, agents: { url: `${cloudUrl}/mcp`, wouldPoint: !opts.noAgents } };
+    if (opts.json) log(JSON.stringify(out, null, 2));
+    else {
+      log(`Dry run: would start the Loop relay, pair "${deviceName}" with ${cloudUrl}${opts.noAgents ? '' : `, and point the agents of this computer at ${cloudUrl}/mcp`}. No changes were made.`);
+    }
+    return out;
+  }
+
+  const legacyStatus = await fetchLocalConnectStatus(fetchImpl, `http://127.0.0.1:${port}`, env).catch(() => null);
+  const legacyPairedOrigin = pairedCloudOrigin(legacyStatus);
+  if (legacyPairedOrigin) {
+    const msg = `A legacy Local Loop on port ${port} is already paired with ${hostOf(legacyPairedOrigin)}. Stop or unlink it so this computer does not keep two pairings.`;
+    if (opts.json) warn(`Warning: ${msg}`);
+    else tell('warn', msg);
+  }
+
+  const ensured = await ensureRelayDaemonRuns({ env, home, serverDir: relayServerDir, installService: true, service });
+  const api = await relayApi({ home, env });
+  const before = await api.call('GET', '/status');
+  if (!before.ok) throw relayFailure(before, 'The relay did not give its pairing status.');
+  const pairedWith = before.data?.linked ? cloudOriginOrNull(before.data.cloudUrl) : null;
+  if (pairedWith && pairedWith !== cloudUrl) {
+    throw new Error(`This computer is in the Loop at ${hostOf(pairedWith)} already. To move it to ${hostOf(cloudUrl)}, run "loop relay unlink" first, then this command again.`);
+  }
+  // The first pairing also sends the list of shared tools to Loop: give it time.
+  const linked = await api.call('POST', '/link', { cloudUrl, code, deviceName }, 45_000);
+  if (!linked.ok || !linked.data?.linked) throw relayFailure(linked, `Loop did not pair this computer (HTTP ${linked.status}).`);
+  const pairedCloudUrl = cloudOriginOrNull(linked.data.cloudUrl) || cloudUrl;
+  const pairedDeviceName = String(linked.data.deviceName || deviceName);
+
+  const pointed = opts.noAgents
+    ? null
+    : await pointAgentsAtLoop({ cloudUrl: pairedCloudUrl, agents: opts.agents, noFiles: opts.noFiles, fetchImpl, home, env, port, activeDir, findPortOwner });
+  const out = {
+    ok: true,
+    mode: 'relay',
+    pairing: linked.data,
+    relay: { started: ensured.started, socketPath: api.socketPath, pid: ensured.health?.pid || null, autoStart: ensured.autoStart },
+    ...(pointed ? { agents: pointed } : {}),
+    ...(legacyPairedOrigin ? { legacyLocalLoopPaired: legacyPairedOrigin } : {}),
+  };
+  if (opts.json) {
+    log(JSON.stringify(out, null, 2));
+    return out;
+  }
+  tell('ok', `"${pairedDeviceName}" is in your Loop at ${hostOf(pairedCloudUrl)}.`);
+  if (pointed) tellAgentsPointed(pointed, pairedCloudUrl, tell);
+  tell('more', `Open ${pairedCloudUrl} to use it. To share a program of this computer: loop share <program>`);
+  if (ensured.started || ensured.autoStart) tell('more', loginLine(ensured.autoStart, service?.platform));
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// loop share <program> · loop shares · loop unshare <name-or-id>
+// ---------------------------------------------------------------------------------------------------------
+
+const SHARE_USAGE = 'Usage: loop share <program> [--name <label>] [--allow "<subcommand>"]... [--remote ask_approval|local_only|remote_auto] [--timeout <seconds>] [--description "<text>"] [--cloud <url>] [--name-device <name>] [--no-agents] [--no-open] [--dry-run] [--json]';
+const REMOTE_ACCESS_TEXT = Object.freeze({
+  local_only: 'only agents on this computer',
+  ask_approval: 'each agent; an agent on another computer asks you first',
+  remote_auto: 'each agent, with no question',
+});
+
+// What the user typed as a full path when it is one: "~/bin/orca" and "./orca" become full paths. A name
+// ("orca") stays a name: the relay module finds it in the PATH of this shell.
+function programGiven(given, { home, cwd = process.cwd() }) {
+  if (given === '~' || given.startsWith('~/')) return path.join(home, given.slice(1));
+  const hasSeparator = given.includes('/') || (process.platform === 'win32' && given.includes('\\'));
+  return hasSeparator && !path.isAbsolute(given) ? path.resolve(cwd, given) : given;
+}
+
+function sameStringList(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
+/**
+ * Waits for the owner's answer to a device approval (RFC 8628). Returns the token answer of Loop. Throws with
+ * `code` 'access_denied' or 'expired_token' when the owner said no or did not answer in time.
+ */
+async function waitForDeviceApproval({ fetchImpl, cloudUrl, start, sleep }) {
+  const deadline = Date.now() + Math.min(1800, Math.max(30, Number(start.expires_in) || 600)) * 1000;
+  let intervalMs = Math.max(1000, (Number(start.interval) || 5) * 1000);
+  let faults = 0;
+  while (Date.now() < deadline) {
+    await sleep(intervalMs);
+    let res;
+    try {
+      res = await fetchImpl(`${cloudUrl}/oauth/device/token`, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(20_000),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: start.device_code }),
+      });
+    } catch {
+      // A short network fault must not lose the approval that the owner gives in the browser.
+      faults += 1;
+      if (faults >= 5) throw new Error(`Loop does not answer at ${cloudUrl}. Make sure that this computer is online, then run the command again.`);
+      continue;
+    }
+    faults = 0;
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) return json && typeof json === 'object' ? json : {};
+    if (json?.error === 'authorization_pending') continue;
+    if (json?.error === 'slow_down') {
+      intervalMs = Math.max(intervalMs + 2000, (Number(json.interval) || 0) * 1000);
+      continue;
+    }
+    if (json?.error === 'access_denied') {
+      throw Object.assign(new Error('You said no in the browser. Nothing was shared.'), { code: 'access_denied' });
+    }
+    if (json?.error === 'expired_token') {
+      throw Object.assign(new Error('The approval code expired before you answered. Nothing was shared. Run the command again.'), { code: 'expired_token' });
+    }
+    throw Object.assign(new Error(`${json?.error_description || json?.error || `Loop refused the approval (HTTP ${res.status}).`} Nothing was shared.`), { code: json?.error || 'approval_failed' });
+  }
+  throw Object.assign(new Error('The approval code expired before you answered. Nothing was shared. Run the command again.'), { code: 'expired_token' });
+}
+
+/** `loop shares [--json]` (also `loop share --list`): the tools that this computer shares. */
+async function runSharesCommand(opts, { log, tell, home, env, relayServerDir, relayService = null }) {
+  if (opts.rest.length) throw new Error('Usage: loop shares [--json]');
+  let tools = [];
+  // A computer that never had a relay shares nothing: do not start one only to say so.
+  if (existsSync(relayDirOf({ home, env }))) {
+    await ensureRelayDaemonRuns({ env, home, serverDir: relayServerDir, service: relayService });
+    const api = await relayApi({ home, env });
+    const res = await api.call('GET', '/tools');
+    if (!res.ok) throw relayFailure(res, 'The relay did not give its list.');
+    tools = Array.isArray(res.data?.tools) ? res.data.tools : [];
+  }
+  const out = { ok: true, command: 'shares', tools };
+  if (opts.json) {
+    log(JSON.stringify(out, null, 2));
+    return out;
+  }
+  if (tools.length === 0) {
+    tell('news', `${thisComputer()} shares no program. To share one: loop share <program>`);
+    return out;
+  }
+  for (const tool of tools) {
+    const what = tool.kind === 'cli' ? tool.resolvedPath || tool.program || 'a command-line program' : `${tool.transport || 'mcp'} server`;
+    tell(tool.enabled === false || tool.lastError ? 'warn' : 'ok', `${tool.name} (${what})`);
+    tell('more', `For ${REMOTE_ACCESS_TEXT[tool.remoteAccess] || tool.remoteAccess}${tool.allow?.length ? `. Only: ${tool.allow.join(', ')}` : ''}${tool.enabled === false ? '. It is off' : ''}`);
+    if (tool.lastError) tell('more', `It did not start: ${tool.lastError}`);
+  }
+  tell('more', 'To stop sharing one: loop unshare <name>');
+  return out;
+}
+
+/** `loop unshare <name-or-id> [--json]`: finds the tool by its id, its name or the file name of its program. */
+async function runUnshareCommand(opts, { log, tell, home, env, relayServerDir, relayService = null }) {
+  if (opts.rest.length !== 1) throw new Error('Usage: loop unshare <name-or-id>');
+  const wanted = String(opts.rest[0] || '').trim();
+  if (!wanted) throw new Error('Usage: loop unshare <name-or-id>   (the names are in: loop shares)');
+  if (!existsSync(relayDirOf({ home, env }))) throw new Error(`${thisComputer()} shares no program.`);
+  await ensureRelayDaemonRuns({ env, home, serverDir: relayServerDir, service: relayService });
+  const api = await relayApi({ home, env });
+  const list = await api.call('GET', '/tools');
+  if (!list.ok) throw relayFailure(list, 'The relay did not give its list.');
+  const tools = Array.isArray(list.data?.tools) ? list.data.tools : [];
+  const lower = wanted.toLowerCase();
+  const baseOf = (value) => (typeof value === 'string' && value ? path.basename(value).toLowerCase() : '');
+  // The most exact match wins: the id, then the name, then the file name of the program.
+  const matches = [
+    tools.filter((tool) => tool.id === wanted),
+    tools.filter((tool) => String(tool.name || '').toLowerCase() === lower),
+    tools.filter((tool) => baseOf(tool.program) === baseOf(wanted) || baseOf(tool.resolvedPath) === baseOf(wanted)),
+  ].find((found) => found.length > 0) || [];
+  if (matches.length === 0) {
+    throw new Error(`${thisComputer()} shares no program with the name "${wanted}". ${tools.length ? `It shares: ${tools.map((tool) => tool.name).join(', ')}.` : 'It shares no program.'}`);
+  }
+  if (matches.length > 1) {
+    throw new Error(`"${wanted}" is the name of ${matches.length} shared programs. Give the id of one: ${matches.map((tool) => `${tool.id} (${tool.name})`).join(', ')}.`);
+  }
+  const target = matches[0];
+  const removed = await api.call('DELETE', `/tools/${encodeURIComponent(target.id)}`, undefined, 45_000);
+  if (!removed.ok) throw relayFailure(removed, `The relay could not stop sharing "${target.name}".`);
+  const out = { ok: true, command: 'unshare', removed: target.id, name: target.name, synced: removed.data?.synced === true, ...(removed.data?.syncError ? { syncError: removed.data.syncError } : {}) };
+  if (opts.json) {
+    log(JSON.stringify(out, null, 2));
+    return out;
+  }
+  tell('ok', `${thisComputer()} does not share "${target.name}" now.`);
+  if (removed.data?.syncError) tell('warn', `Loop did not get the new list yet (${removed.data.syncError}). It gets it when this computer is online again.`);
+  return out;
+}
+
+/**
+ * `loop share <program>`: one command, one approval.
+ *   1. Checks the program on this computer (a shell or an interpreter is refused; the file must be there).
+ *   2. Makes sure that the relay runs, and reads if this computer is paired.
+ *   3. Asks the owner in the browser (RFC 8628). A computer that is not paired asks to be paired in the same
+ *      request; a paired computer signs the request inside the relay.
+ *   4. Fails closed: with no `share_cli.approved === true` in the answer, nothing is shared.
+ *   5. Completes the pairing (when new), then shares the program with the values that the owner approved.
+ */
+async function runShareCommand(opts, ctx) {
+  const { fetchImpl, log, tell, warn, home, env, port, activeDir, findPortOwner, relayServerDir, openUrl, sleep, relayService = null } = ctx;
+  if (opts.list && opts.rest.length) throw new Error('Usage: loop share --list');
+  if (opts.list) return runSharesCommand(opts, ctx);
+  const given = String(opts.rest[0] || '');
+  if (!given) throw new Error(SHARE_USAGE);
+  if (opts.rest.length > 1) {
+    throw new Error(`loop share takes one program. To allow only some of its subcommands, use --allow: loop share ${given} --allow "${opts.rest.slice(1).join(' ')}"`);
+  }
+
+  // 1. The check on this computer, before the relay starts and before a browser opens.
+  const relay = await relayLib();
+  let spec;
+  try {
+    spec = await relay.validateCliShareSpec({
+      program: programGiven(given, { home }),
+      ...(opts.name ? { name: opts.name } : {}),
+      ...(opts.allow.length ? { allow: opts.allow } : {}),
+      ...(opts.timeout !== null ? { timeout: opts.timeout } : {}),
+      ...(opts.remote ? { remoteAccess: opts.remote } : {}),
+      ...(opts.description !== null ? { description: opts.description } : {}),
+    }, { env });
+  } catch (err) {
+    if (err?.name === 'RelayError') throw Object.assign(new Error(err.message), { code: err.code });
+    throw err;
+  }
+  const fileName = path.basename(spec.resolvedPath);
+  const shareCli = {
+    // The name that the owner reads on the approval page, and the exact file that runs.
+    program: (given.includes('/') || given.includes('\\') ? fileName : given).slice(0, 120),
+    resolvedPath: spec.resolvedPath,
+    name: spec.name,
+    allow: spec.allow,
+    remoteAccess: spec.remoteAccess,
+    description: spec.description || `The "${fileName}" command-line program of this computer.`,
+    ...(opts.timeout !== null ? { timeoutS: spec.timeoutS } : {}),
+  };
+  if (opts.dryRun) {
+    const out = { ok: true, dryRun: true, command: 'share', share: shareCli };
+    if (opts.json) log(JSON.stringify(out, null, 2));
+    else log(`Dry run: would ask you to share "${shareCli.name}" (${shareCli.resolvedPath}) for ${REMOTE_ACCESS_TEXT[shareCli.remoteAccess]}. No changes were made.`);
+    return out;
+  }
+  // With --json the result alone goes to the standard output: the link to approve goes to the error output.
+  const note = (tone, text) => (opts.json ? warn(text) : tell(tone, text));
+
+  // 2. The relay, and the pairing of this computer.
+  await ensureRelayDaemonRuns({ env, home, serverDir: relayServerDir, installService: true, service: relayService });
+  const api = await relayApi({ home, env });
+  const statusRes = await api.call('GET', '/status');
+  if (!statusRes.ok) throw relayFailure(statusRes, 'The relay did not give its state.');
+  const status = statusRes.data || {};
+  const wantedCloud = opts.cloud || (opts.urlSpecified ? opts.url : '');
+  const hostLabel = os.hostname().replace(/\.local$/i, '').slice(0, 40) || 'this computer';
+
+  // 3. The request for the owner's approval.
+  let cloudUrl;
+  let start;
+  let deviceName;
+  const wasPaired = Boolean(status.linked);
+  if (wasPaired) {
+    cloudUrl = requireCloudOrigin(status.cloudUrl);
+    if (wantedCloud && requireCloudOrigin(wantedCloud) !== cloudUrl) {
+      throw new Error(`This computer is in the Loop at ${hostOf(cloudUrl)}, not at ${hostOf(wantedCloud)}. Leave --cloud out, or run "loop relay unlink" first.`);
+    }
+    deviceName = String(status.deviceName || hostLabel);
+    // The relay signs the request as this computer: its token and its key stay inside the relay.
+    const grant = await api.call('POST', '/device-grant', { agents: [], client_name: `Loop CLI (${deviceName})`.slice(0, 80), share_cli: shareCli }, 30_000);
+    if (!grant.ok) throw relayFailure(grant, 'Loop did not start the approval.');
+    start = grant.data || {};
+  } else {
+    cloudUrl = requireCloudOrigin(wantedCloud || env.LOOP_ORIGIN || DEFAULT_ORIGIN);
+    const infoRes = await api.call('GET', '/pair-info');
+    if (!infoRes.ok || !infoRes.data?.publicKeyPem) throw relayFailure(infoRes, 'The relay did not give the key of this computer.');
+    const info = infoRes.data;
+    deviceName = String(opts.nameDevice || hostLabel).trim().slice(0, 80) || hostLabel;
+    let res;
+    try {
+      res = await fetchImpl(`${cloudUrl}/oauth/device/code`, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: `Loop CLI (${deviceName})`.slice(0, 80),
+          agents: [],
+          pair_computer: true,
+          device_name: deviceName,
+          ...(info.platform ? { device_platform: info.platform } : {}),
+          device_public_key: info.publicKeyPem,
+          ...(info.deviceId ? { device_id: info.deviceId } : {}),
+          share_cli: shareCli,
+        }),
+      });
+    } catch {
+      throw new Error(`Loop does not answer at ${cloudUrl}. Make sure that this computer is online, then run the command again.`);
+    }
+    start = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw Object.assign(new Error(start?.error_description || start?.error || `Loop did not start the approval (HTTP ${res.status}).`), { code: start?.error || 'approval_failed' });
+    }
+  }
+  if (!start.device_code || !start.user_code) throw new Error('Loop did not start the approval.');
+  let verifyUrl;
+  try {
+    verifyUrl = new URL(String(start.verification_uri_complete || start.verification_uri));
+  } catch {
+    throw new Error('Loop gave no address for the approval.');
+  }
+  if (verifyUrl.origin !== cloudUrl || verifyUrl.username || verifyUrl.password) throw new Error('Loop gave an approval address that is not its own. Nothing was shared.');
+
+  note('news', wasPaired
+    ? `Approve the share of "${shareCli.name}" in your browser: ${verifyUrl.href}`
+    : `Approve in your browser, one time: add this computer to your Loop and share "${shareCli.name}": ${verifyUrl.href}`);
+  note('news', `Your code is ${start.user_code}. Loop waits for you.`);
+  if (!opts.noOpen) openUrl(verifyUrl.href);
+
+  // 4. The answer. Fail closed: only an explicit yes to this exact program shares it.
+  const grant = await waitForDeviceApproval({ fetchImpl, cloudUrl, start, sleep });
+  const approved = grant.share_cli;
+  if (!approved || typeof approved !== 'object' || approved.approved !== true) {
+    throw Object.assign(new Error(`Loop at ${hostOf(cloudUrl)} did not approve the share of "${shareCli.name}". Nothing was shared.`), { code: 'share_not_approved' });
+  }
+  if (approved.resolvedPath !== spec.resolvedPath || approved.program !== shareCli.program) {
+    throw Object.assign(new Error(`Loop approved a different program (${String(approved.resolvedPath).slice(0, 200)}) than the one that you asked for (${spec.resolvedPath}). Nothing was shared.`), { code: 'share_mismatch' });
+  }
+  if (!Array.isArray(approved.allow) || approved.allow.some((item) => typeof item !== 'string') || typeof approved.remoteAccess !== 'string' || !Object.hasOwn(REMOTE_ACCESS_TEXT, approved.remoteAccess)) {
+    throw Object.assign(new Error('Loop gave an approval that this command cannot read. Nothing was shared. Run: loop update'), { code: 'share_not_approved' });
+  }
+
+  if (grant.share_user_code !== start.user_code || approved.name !== shareCli.name ||
+      approved.description !== shareCli.description || approved.timeoutS !== shareCli.timeoutS) {
+    throw Object.assign(new Error('Loop returned different approval details. Nothing was shared.'), { code: 'share_mismatch' });
+  }
+  if (!withinSharePermissions(spec, approved)) throw new Error('The approved permissions exceed the limits given on this computer. Nothing was shared.');
+  const checked = await relay.validateCliShareSpec({ program: spec.resolvedPath, allow: approved.allow }, { env });
+  if (checked.realPath !== spec.realPath) throw new Error('The executable changed during approval. Nothing was shared.');
+
+  // 5. The pairing of a new computer, then the share itself.
+  let pairedNow = null;
+  let pointed = null;
+  if (!wasPaired) {
+    const direct = grant.paired_computer;
+    let linked;
+    if (direct && typeof direct === 'object' && typeof direct.token === 'string' && direct.device?.id) {
+      linked = await api.call('POST', '/complete-link', {
+        cloudUrl,
+        token: direct.token,
+        device: direct.device,
+        mcpUrl: typeof direct.mcp_url === 'string' && direct.mcp_url ? direct.mcp_url : `${cloudUrl}/mcp`,
+        deviceName,
+      }, 45_000);
+    } else if (typeof grant.pair_code === 'string' && grant.pair_code) {
+      linked = await api.call('POST', '/link', { cloudUrl, code: grant.pair_code, deviceName }, 45_000);
+    } else {
+      throw Object.assign(new Error(`You approved the share, but Loop did not add this computer (your plan can have no place for one more computer). Nothing was shared. Add this computer in Loop at ${cloudUrl}, then run the command again.`), { code: 'not_paired' });
+    }
+    if (!linked.ok || !linked.data?.linked) {
+      throw relayFailure(linked, `Loop approved, but this computer could not complete the pairing (HTTP ${linked.status}). Nothing was shared.`);
+    }
+    pairedNow = { deviceName: String(linked.data.deviceName || deviceName), deviceId: linked.data.deviceId || null, cloudUrl };
+    // One Loop for each person: the agents of this computer use the Loop that it is in now.
+    if (!opts.noAgents) {
+      pointed = await pointAgentsAtLoop({ cloudUrl, agents: opts.agents, noFiles: opts.noFiles, fetchImpl, home, env, port, activeDir, findPortOwner });
+    }
+  }
+  // The values that the owner approved: the owner can change who can run it and which subcommands.
+  const shared = await api.call('POST', '/share-cli', {
+    expectedPairing: { cloudUrl, deviceId: pairedNow?.deviceId || status.deviceId },
+    expectedRealPath: spec.realPath,
+    program: approved.resolvedPath,
+    name: typeof approved.name === 'string' && approved.name ? approved.name : spec.name,
+    allow: approved.allow,
+    remoteAccess: approved.remoteAccess,
+    description: typeof approved.description === 'string' ? approved.description : shareCli.description,
+    ...(Number.isInteger(approved.timeoutS) ? { timeout: approved.timeoutS } : {}),
+  }, 45_000);
+  if (!shared.ok || !shared.data?.connection) {
+    throw relayFailure(shared, `The relay could not share "${shareCli.name}" (HTTP ${shared.status}).${pairedNow ? ' This computer is in your Loop.' : ''}`);
+  }
+  const conn = shared.data.connection;
+  const changed = {
+    ...(conn.remoteAccess !== shareCli.remoteAccess ? { remoteAccess: { asked: shareCli.remoteAccess, approved: conn.remoteAccess } } : {}),
+    ...(!sameStringList(conn.allow, shareCli.allow) ? { allow: { asked: shareCli.allow, approved: conn.allow } } : {}),
+  };
+  const out = {
+    ok: true,
+    command: 'share',
+    cloudUrl,
+    paired: pairedNow ? { ...pairedNow, new: true } : { deviceName, new: false },
+    shared: {
+      id: conn.id,
+      name: conn.name,
+      program: conn.program,
+      resolvedPath: conn.resolvedPath,
+      allow: conn.allow,
+      remoteAccess: conn.remoteAccess,
+      description: conn.description,
+      timeoutS: conn.timeoutS,
+      tools: Array.isArray(shared.data.tools) ? shared.data.tools.map((tool) => tool.name) : [],
+    },
+    synced: shared.data.synced === true,
+    ...(shared.data.syncError ? { syncError: shared.data.syncError } : {}),
+    ...(Object.keys(changed).length ? { changedByOwner: changed } : {}),
+    ...(pointed ? { agents: pointed } : {}),
+    unshare: `loop unshare ${/^[A-Za-z0-9._-]+$/.test(conn.name) ? conn.name : conn.id}`,
+  };
+  if (opts.json) {
+    log(JSON.stringify(out, null, 2));
+    return out;
+  }
+  if (pairedNow) tell('ok', `"${pairedNow.deviceName}" is in your Loop at ${hostOf(cloudUrl)}.`);
+  if (pointed) tellAgentsPointed(pointed, cloudUrl, tell);
+  tell('ok', `Your Loop can use "${conn.name}" (${conn.resolvedPath}) now.`);
+  tell('more', `For ${REMOTE_ACCESS_TEXT[conn.remoteAccess] || conn.remoteAccess}${conn.allow.length ? `. Only: ${conn.allow.join(', ')}` : '. Each subcommand'}`);
+  if (changed.remoteAccess || changed.allow) tell('more', 'You changed these settings on the approval page: Loop uses what you approved.');
+  if (out.synced) tell('more', `Loop at ${hostOf(cloudUrl)} has it in its list.`);
+  else tell('warn', `Loop did not get the new list yet${shared.data.syncError ? ` (${shared.data.syncError})` : ''}. It gets it when this computer is online again.`);
+  tell('more', `To stop: ${out.unshare}`);
+  return out;
+}
+
+// Each option of the CLI is in one of these two tables. An argument that starts with "-" and is in neither is
+// an error: before, it became a positional leftover and the command ran without it.
+// An option with a value: `--flag <value>` or `--flag=<value>`.
+const CLI_VALUE_FLAGS = Object.freeze({
+  '--url': 'url',
+  '--token': 'token',
+  '--actor': 'actor',
+  '--role': 'role',
+  '--args': 'argsJson',
+  '--agents': 'agents',
+  '--pair': 'pair',
+  '--claim': 'claim',
+  '--profile': 'profile',
+  '--note': 'note',
+  '--name': 'name',
+  '--server-name': 'serverName',
+  '--cloud': 'cloud',
+  '--port': 'port',
+  '--data-dir': 'dataDir',
+  '--agent': 'agent',
+  '--limit': 'limit',
+  '--outcome': 'outcome',
+  '--call-id': 'callId',
+  '--ref': 'callId',
+  '--filter': 'filter',
+  '--before': 'before',
+  '--allow': 'allow',
+  '--remote': 'remote',
+  '--timeout': 'timeout',
+  '--description': 'description',
+  '--name-device': 'nameDevice',
+});
+// An option that is on or off.
+const CLI_SWITCHES = Object.freeze({
+  '--agents-only': 'agentsOnly',
+  '--check': 'checkOnly',
+  '--force': 'force',
+  '--no-restart': 'noRestart',
+  '--no-hooks': 'noHooks',
+  '--no-files': 'noFiles',
+  '--no-open': 'noOpen',
+  '--headless': 'noOpen',
+  '--no-pair': 'noPair',
+  '--oauth': 'oauth',
+  '--unify-scopes': 'unifyScopes',
+  '--remove': 'remove',
+  '--all': 'all',
+  '--dry-run': 'dryRun',
+  '--update': 'update',
+  '--local': 'local',
+  '--relay': 'relay',
+  '--no-agents': 'noAgents',
+  '--list': 'list',
+});
+
+const CONNECT_OPTIONS = Object.freeze([
+  '--oauth', '--claim', '--pair', '--no-pair', '--url', '--agents', '--all', '--profile', '--name', '--server-name',
+  '--no-files', '--no-open', '--headless', '--dry-run', '--json', '--token', '--remove', '--force',
+  '--unify-scopes', '--port', '--cloud', '--update', '--check', '--no-agents',
+]);
+const LOCAL_API_OPTIONS = Object.freeze(['--url', '--port', '--json']);
+// The options and the number of positional arguments that each command reads. `options: null` is a command
+// that gives its arguments to another program, which reads them itself.
+const CLI_COMMANDS = Object.freeze({
+  help: { options: [], rest: Infinity },
+  version: { options: ['--json'], rest: 0 },
+  status: { options: ['--all', '--json', '--port', '--name', '--server-name'], rest: 0 },
+  check: { options: ['--url', '--json'], rest: 0 },
+  update: { options: ['--url', '--agents-only', '--check', '--force', '--no-restart', '--no-hooks', '--json'], rest: 0 },
+  rollback: { options: ['--no-restart', '--no-hooks', '--json'], rest: 0 },
+  start: { options: ['--local', '--relay', '--port', '--no-open'], rest: 0 },
+  restart: { options: ['--local', '--json'], rest: 0 },
+  pair: { options: ['--cloud', '--url', '--name', '--dry-run', '--no-agents', '--json'], rest: 1 },
+  relay: { options: ['--json'], rest: 1 },
+  share: {
+    options: [
+      '--name', '--allow', '--remote', '--timeout', '--description', '--cloud', '--url', '--name-device',
+      '--no-agents', '--no-open', '--headless', '--dry-run', '--list', '--json',
+    ],
+    rest: Infinity,
+  },
+  shares: { options: ['--json'], rest: 0 },
+  unshare: { options: ['--json'], rest: 1 },
+  install: {
+    options: [
+      '--all', '--url', '--name', '--server-name', '--agents', '--oauth', '--token', '--no-files', '--unify-scopes',
+      '--force', '--dry-run', '--remove', '--port', '--json',
+    ],
+    rest: 0,
+    agents: true,
+    help: 'loop install --help',
+  },
+  connect: { options: CONNECT_OPTIONS, rest: 2, agents: true, help: 'loop connect --help' },
+  add: { options: CONNECT_OPTIONS, rest: 2, agents: true, help: 'loop add --help' },
+  hooks: { options: ['--dry-run', '--json'], rest: 1 },
+  skills: { options: [...LOCAL_API_OPTIONS, '--all', '--dry-run', '--data-dir', '--token'], rest: 2 },
+  profile: { options: [...LOCAL_API_OPTIONS, '--dry-run', '--profile'], rest: 2 },
+  profiles: { options: [...LOCAL_API_OPTIONS, '--dry-run', '--profile'], rest: 2 },
+  defaults: { options: [...LOCAL_API_OPTIONS, '--profile', '--note'], rest: 3 },
+  default: { options: [...LOCAL_API_OPTIONS, '--profile', '--note'], rest: 3 },
+  'capability-map': { options: [...LOCAL_API_OPTIONS, '--profile', '--agent'], rest: 0 },
+  'cap-map': { options: [...LOCAL_API_OPTIONS, '--profile', '--agent'], rest: 0 },
+  tools: { options: [...LOCAL_API_OPTIONS, '--token', '--actor', '--role'], rest: 0 },
+  call: { options: [...LOCAL_API_OPTIONS, '--token', '--actor', '--role', '--args'], rest: 2 },
+  policy: { options: [...LOCAL_API_OPTIONS, '--args'], rest: 3 },
+  activity: {
+    options: [...LOCAL_API_OPTIONS, '--agent', '--outcome', '--filter', '--limit', '--all', '--call-id', '--ref', '--before', '--actor'],
+    rest: 1,
+  },
+});
+
+// "-", a negative number and JSON are values, not options.
+const looksLikeOption = (arg) => arg.length > 1 && arg.startsWith('-') && !/^-\d/.test(arg);
+
 export function parseLoopCliArgs(argv) {
-  const args = Array.isArray(argv) ? [...argv] : [];
-  const command = args[0] && !args[0].startsWith('-') ? args.shift().toLowerCase() : 'help';
+  const args = Array.isArray(argv) ? argv.map((a) => String(a)) : [];
+  // `loop --version` and `loop -v` are the `version` command, as in most command-line programs.
+  const versionFlag = args[0] === '--version' || args[0] === '-v' || args[0] === '-V';
+  if (versionFlag) args.shift();
+  const commandGiven = !versionFlag && Boolean(args[0]) && !args[0].startsWith('-');
+  const command = versionFlag ? 'version' : commandGiven ? args.shift().toLowerCase() : 'help';
   const opts = {
     command,
+    // True when the arguments had no command word (`loop`, `loop --help`).
+    commandImplied: !versionFlag && !commandGiven,
     help: false,
     rest: [],
+    // The options that the arguments stated, by their names, and what is wrong with the arguments. The parser
+    // does not throw: validateLoopCliOptions decides, after it knows if the user asked for help.
+    seen: [],
+    errors: [],
     url: DEFAULT_ORIGIN,
     urlSpecified: false,
     token: null,
@@ -331,10 +1384,13 @@ export function parseLoopCliArgs(argv) {
     noHooks: false,
     noFiles: false,
     noOpen: false,
+    noPair: false,
     oauth: false,
     unifyScopes: false,
     remove: false,
+    update: false,
     pair: null,
+    claim: null,
     profile: null,
     note: null,
     name: null,
@@ -343,8 +1399,15 @@ export function parseLoopCliArgs(argv) {
     dryRun: false,
     dataDir: null,
     cloud: null,
-    importToCloud: false,
-    startLocal: false,
+    local: false,
+    relay: false,
+    noAgents: false,
+    list: false,
+    allow: [],
+    remote: null,
+    timeout: null,
+    description: null,
+    nameDevice: null,
     port: null,
     agent: null,
     limit: null,
@@ -360,71 +1423,145 @@ export function parseLoopCliArgs(argv) {
       if (command !== 'connect' && command !== 'add' && command !== 'hooks' && command !== 'install') {
         opts.command = 'help';
       }
-    } else if (arg === '--url' && args[i + 1]) { opts.url = args[++i]; opts.urlSpecified = true; }
-    else if (arg.startsWith('--url=')) { opts.url = arg.slice(6); opts.urlSpecified = true; }
-    else if (arg === '--token' && args[i + 1]) opts.token = args[++i];
-    else if (arg.startsWith('--token=')) opts.token = arg.slice(8);
-    else if (arg === '--actor' && args[i + 1]) opts.actor = args[++i];
-    else if (arg.startsWith('--actor=')) opts.actor = arg.slice(8);
-    else if (arg === '--role' && args[i + 1]) opts.role = args[++i];
-    else if (arg.startsWith('--role=')) opts.role = arg.slice(7);
-    else if (arg === '--args' && args[i + 1]) opts.argsJson = args[++i];
-    else if (arg.startsWith('--args=')) opts.argsJson = arg.slice(7);
-    else if (arg === '--agents' && args[i + 1]) { opts.agents = args[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean); }
-    else if (arg.startsWith('--agents=')) { opts.agents = arg.slice(9).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean); }
-    else if (arg === '--agents-only') opts.agentsOnly = true;
-    else if (arg === '--check') opts.checkOnly = true;
-    else if (arg === '--force') opts.force = true;
-    else if (arg === '--json') {
-      if (command === 'call' && args[i + 1] && args[i + 1].trim().startsWith('{')) {
+      continue;
+    }
+    if (!looksLikeOption(arg)) {
+      opts.rest.push(arg);
+      continue;
+    }
+    const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    const inline = eq === -1 ? null : arg.slice(eq + 1);
+
+    if (flag === '--json') {
+      opts.seen.push(flag);
+      // `loop call <tool> --json '{...}'` gives the arguments of the tool; elsewhere --json asks for JSON output.
+      if (inline !== null) {
+        if (command === 'call') opts.argsJson = inline;
+        else opts.errors.push('Option "--json" takes no value.');
+      } else if (command === 'call' && args[i + 1] && args[i + 1].trim().startsWith('{')) {
         opts.argsJson = args[++i];
       } else {
         opts.json = true;
       }
-    } else if (arg.startsWith('--json=')) opts.argsJson = arg.slice(7);
-    else if (arg === '--pair' && args[i + 1]) opts.pair = args[++i];
-    else if (arg.startsWith('--pair=')) opts.pair = arg.slice(7);
-    else if (arg === '--profile' && args[i + 1]) opts.profile = args[++i];
-    else if (arg.startsWith('--profile=')) opts.profile = arg.slice(10);
-    else if (arg === '--note' && args[i + 1]) opts.note = args[++i];
-    else if (arg.startsWith('--note=')) opts.note = arg.slice(7);
-    else if (arg === '--name' && args[i + 1]) opts.name = args[++i];
-    else if (arg.startsWith('--name=')) opts.name = arg.slice(7);
-    else if (arg === '--server-name' && args[i + 1]) opts.serverName = args[++i];
-    else if (arg.startsWith('--server-name=')) opts.serverName = arg.slice(14);
-    else if (arg === '--no-restart') opts.noRestart = true;
-    else if (arg === '--no-hooks') opts.noHooks = true;
-    else if (arg === '--no-files') opts.noFiles = true;
-    else if (arg === '--no-open') opts.noOpen = true;
-    else if (arg === '--oauth') opts.oauth = true;
-    else if (arg === '--unify-scopes') opts.unifyScopes = true;
-    else if (arg === '--remove') opts.remove = true;
-    else if (arg === '--all') opts.all = true;
-    else if (arg === '--dry-run') opts.dryRun = true;
-    else if (arg === '--import') opts.importToCloud = true;
-    else if (arg === '--start') opts.startLocal = true;
-    else if (arg === '--cloud' && args[i + 1]) opts.cloud = args[++i];
-    else if (arg.startsWith('--cloud=')) opts.cloud = arg.slice(8);
-    else if (arg === '--port' && args[i + 1]) opts.port = args[++i];
-    else if (arg.startsWith('--port=')) opts.port = arg.slice(7);
-    else if (arg === '--data-dir' && args[i + 1]) opts.dataDir = args[++i];
-    else if (arg.startsWith('--data-dir=')) opts.dataDir = arg.slice(11);
-    else if (arg === '--agent' && args[i + 1]) opts.agent = args[++i];
-    else if (arg.startsWith('--agent=')) opts.agent = arg.slice(8);
-    else if (arg === '--limit' && args[i + 1]) opts.limit = args[++i];
-    else if (arg.startsWith('--limit=')) opts.limit = arg.slice(8);
-    else if (arg === '--outcome' && args[i + 1]) opts.outcome = args[++i];
-    else if (arg.startsWith('--outcome=')) opts.outcome = arg.slice(10);
-    else if ((arg === '--call-id' || arg === '--ref') && args[i + 1]) opts.callId = args[++i];
-    else if (arg.startsWith('--call-id=')) opts.callId = arg.slice(10);
-    else if (arg.startsWith('--ref=')) opts.callId = arg.slice(6);
-    else if (arg === '--filter' && args[i + 1]) opts.filter = args[++i];
-    else if (arg.startsWith('--filter=')) opts.filter = arg.slice(9);
-    else if (arg === '--before' && args[i + 1]) opts.before = args[++i];
-    else if (arg.startsWith('--before=')) opts.before = arg.slice(9);
-    else opts.rest.push(arg);
+      continue;
+    }
+
+    if (Object.hasOwn(CLI_SWITCHES, flag)) {
+      opts.seen.push(flag);
+      if (inline !== null) opts.errors.push(`Option "${flag}" takes no value.`);
+      else opts[CLI_SWITCHES[flag]] = true;
+      continue;
+    }
+
+    if (Object.hasOwn(CLI_VALUE_FLAGS, flag)) {
+      opts.seen.push(flag);
+      let value = inline;
+      if (value === null) {
+        const next = args[i + 1];
+        // The next argument is the value, unless it is an option itself: `--url --json` has no URL.
+        if (next !== undefined && !next.startsWith('--') && next !== '-h') {
+          value = next;
+          i += 1;
+        }
+      }
+      const key = CLI_VALUE_FLAGS[flag];
+      if (value === null || (value === '' && key !== 'description')) {
+        opts.errors.push(`Option "${flag}" needs a value.`);
+        continue;
+      }
+      if (key === 'agents') {
+        opts.agents = value.split(',').map((part) => part.trim().toLowerCase()).filter(Boolean);
+        if (opts.agents.length === 0) opts.errors.push('Option "--agents" needs at least one agent id.');
+      } else if (key === 'allow') {
+        opts.allow.push(value);
+      } else {
+        opts[key] = value;
+        if (key === 'url') opts.urlSpecified = true;
+      }
+      continue;
+    }
+
+    // Kept in `rest` for a command that gives its arguments to another program (`loop hooks`).
+    opts.rest.push(arg);
+    opts.errors.push(`Unknown option "${arg}".`);
   }
   return opts;
+}
+
+/**
+ * Stops a command line that Loop does not fully understand: an unknown command or option, an option that the
+ * command does not read, an option with no value, an argument too many, an unknown agent id. It runs before
+ * any discovery, sign-in or write, so a wrong command changes nothing.
+ */
+export function validateLoopCliOptions(opts) {
+  // A request for help changes nothing, so it always gets the help text.
+  if (opts.help) return;
+  const spec = Object.hasOwn(CLI_COMMANDS, opts.command) ? CLI_COMMANDS[opts.command] : null;
+  if (!spec) throw new Error(`Unknown command "${opts.command}". Run "loop help" for usage.`);
+  // The other program reads the arguments itself.
+  if (spec.options === null) return;
+
+  const title = opts.commandImplied ? 'loop' : `loop ${opts.command}`;
+  const problems = [...opts.errors];
+  for (const flag of new Set(opts.seen)) {
+    if (!spec.options.includes(flag)) problems.push(`Option "${flag}" does not apply to "${title}".`);
+  }
+  const positional = opts.rest.filter((arg) => !looksLikeOption(arg));
+  if (positional.length > spec.rest) {
+    problems.push(`Unexpected argument "${positional[spec.rest]}" for "${title}".`);
+  }
+  // `loop connect pair <CODE>` is the only form of connect with positional arguments.
+  if ((opts.command === 'connect' || opts.command === 'add') && positional.length > 0 && positional[0].toLowerCase() !== 'pair') {
+    problems.push(`Unexpected argument "${positional[0]}" for "${title}".`);
+  }
+  if (spec.agents && Array.isArray(opts.agents)) {
+    const unknown = opts.agents.filter((id) => !INSTALLABLE_HARNESSES.includes(id));
+    if (unknown.length > 0) {
+      problems.push(`Unknown agent ${unknown.map((id) => `"${id}"`).join(', ')}. The agent ids that Loop knows: ${INSTALLABLE_HARNESSES.join(', ')}.`);
+    }
+  }
+  if (opts.local && opts.relay) {
+    problems.push('Options "--local" and "--relay" cannot be used together.');
+  }
+  if (opts.relay && opts.port !== null && opts.port !== undefined) {
+    problems.push('Options "--relay" and "--port" cannot be used together.');
+  }
+  if (opts.command === 'share' && opts.list) {
+    const shareWriteFlags = [
+      '--name', '--allow', '--remote', '--timeout', '--description', '--cloud', '--url',
+      '--name-device', '--no-agents', '--no-open', '--headless', '--dry-run',
+    ];
+    const conflicting = [...new Set(opts.seen)].filter((flag) => shareWriteFlags.includes(flag));
+    if (conflicting.length > 0) {
+      problems.push(`Option "--list" cannot be combined with ${conflicting.map((flag) => `"${flag}"`).join(', ')}.`);
+    }
+  }
+  if (opts.command === 'update' && opts.agentsOnly) {
+    const tarballFlags = ['--force', '--no-restart', '--no-hooks', '--check'];
+    const conflicting = [...new Set(opts.seen)].filter((flag) => tarballFlags.includes(flag));
+    if (conflicting.length > 0) {
+      problems.push(`Option "--agents-only" cannot be combined with ${conflicting.map((flag) => `"${flag}"`).join(', ')}.`);
+    }
+  }
+  if (problems.length === 0) return;
+  throw new Error(`${[...new Set(problems)].join(' ')} Nothing was changed. Run "${spec.help || 'loop help'}" for usage.`);
+}
+
+/**
+ * The exit status of the process for the result that a command returned. A command that fails without a thrown
+ * error returns `ok: false`: with `status`, the exit code of a child program, or `signal`, the signal that
+ * stopped the child. Each of them must be non-zero. (A thrown error is exit 1 at the caller.)
+ */
+export function exitCodeForCliResult(result) {
+  if (!result || typeof result !== 'object' || result.ok !== false) return 0;
+  if (Number.isInteger(result.status) && result.status > 0 && result.status <= 255) return result.status;
+  if (typeof result.signal === 'string' && result.signal) {
+    // The shell convention for a program that a signal stopped: 128 + the number of the signal.
+    const number = os.constants.signals[result.signal];
+    return Number.isInteger(number) && number > 0 && number < 128 ? 128 + number : 1;
+  }
+  return 1;
 }
 
 function clientSignInHint(agentId, serverName = 'loop') {
@@ -501,8 +1638,11 @@ function agentConnectionSummary(agent, serverName = 'loop') {
 export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
   const fetchImpl = deps.fetch || globalThis.fetch;
   const log = deps.log || ((line) => console.log(line));
+  // Progress and warnings of a command that prints JSON: they go to stderr, so stdout is only the JSON.
+  const warn = deps.warn || ((line) => console.error(line));
   const home = deps.home || os.homedir();
   const env = deps.env || process.env;
+  const tell = teller(log, !deps.log && Boolean(process.stdout.isTTY) && !env.NO_COLOR);
   const currentRepoRoot = deps.appDir || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const installRoot = deps.installRoot || path.join(env.LOOP_HOME || path.join(home, '.loop'), 'app');
   const currentLink = path.join(installRoot, 'current');
@@ -511,6 +1651,10 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
   const binDir = deps.binDir !== undefined ? deps.binDir : (env.LOOP_BIN_DIR || path.join(home, '.local', 'bin'));
 
   const opts = parseLoopCliArgs(argv);
+  // Before anything else: a command line with an error does no discovery, no sign-in and no write.
+  validateLoopCliOptions(opts);
+  // What a person reads but a program does not: the terminal, or stderr when stdout must be JSON.
+  const diag = opts.json ? warn : log;
   // Each command that reads the data of Loop or starts it needs the Node.js that Loop needs. `help`,
   // `version` and `status` run on an older one: `status` says what is wrong.
   const nodeVersion = deps.nodeVersion || process.versions.node;
@@ -534,23 +1678,41 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
     log('Usage: loop <command> [options]');
     log('  add | connect [options]     Sign in via OAuth, link local agents, or pair this computer');
     log('                              [--oauth] [--claim <CODE>] [--pair <CODE>] [--url <url>] [--agents <a,b>] [--profile <id>]');
-    log('                              [--name <device-or-server>] [--import] [--no-files] [--no-open] [--dry-run] [--json]');
-    log('  install [options]           Configure Loop MCP, canonical skill, and hooks across local AI agents');
+    log('                              [--name <device-or-server>] [--no-files] [--no-open] [--dry-run] [--json]');
+    log('  install [options]           Configure Loop MCP and canonical skill across local AI agents');
     log('                              [--all] [--url <mcp-url>] [--name <server-name>] [--agents <a,b>]');
     log('                              [--oauth] [--token <loop_...>] [--no-files] [--force] [--dry-run] [--json] [--remove]');
-    log('  version                     Show installed Loop release and directory');
-    log('  status                      Show version, local health, Cloud pairing, and agent config checks');
-    log('  check [--url <origin>]      Check whether a newer Loop release exists');
-    log('  update [--url <origin>]     Download, verify SHA-256, test, install, and restart');
-    log('  update --agents-only        Update only local agent skill and hook files (no re-login)');
-    log('  rollback                    Switch back to the previous installed release');
-    log('  start [--port <p>] [--no-open]  Start Local Loop');
-    log('  restart                     Restart the local launchd Loop service gracefully');
-    log('  pair <CODE> [--cloud <url>] [--name <device-name>] [--import] [--dry-run] [--port <port>] [--start]');
-    log('                              --start: start Loop on this computer first, if it does not run');
-    log('                              Pair Local Loop with Loop Cloud (and optionally import local data)');
-    log('  hooks [install|status|...]  Manage agent SessionStart hooks and loop skill');
-    log('  skills list|pin|unpin|sync  Manage pinned Loop skills and thin local stub links');
+    log('  version [--json]            Show installed Loop release and directory (also: loop --version, loop -v)');
+    log('  status [--all] [--json] [--name <server-name>] [--port <p>]');
+    log('                              Show what works, and what needs you. --all: version, pairing, and each agent');
+    log('  check [--url <origin>] [--json]   Check whether a newer Loop release exists');
+    log('  update [--url <origin>] [--force] [--no-restart] [--json]');
+    log('                              Download, verify SHA-256, test, install, and restart');
+    log('  update --agents-only        Update only the local loop skill (no re-login)');
+    log('  rollback [--no-restart] [--json]   Switch back to the previous installed release');
+    log('  start [--local] [--port <p>] [--no-open]');
+    log('                              A paired computer: start its relay (no port, no second dashboard). The relay');
+    log('                              also starts at each login (launchd on macOS, systemd of the user on Linux).');
+    log('                              Else, or with --local or --port: start Local Loop');
+    log('  restart [--local] [--json]  Restart the relay of this computer, and the Local Loop service (macOS launchd)');
+    log('  pair <CODE> [--cloud <url>] [--name <device-name>] [--no-agents] [--dry-run] [--json]');
+    log('                              Put this computer in your Loop: start its relay, pair it, and point its agents');
+    log('                              at your Loop. The code is in Loop: Add a computer. The relay starts again');
+    log('                              at each login of this computer.');
+    log('                              --no-agents: do not change the Loop address of the agents of this computer');
+    log('  relay start|stop|restart|status|unlink [--json]');
+    log('                              Control the relay of this computer (a background program with no port).');
+    log('                              stop and unlink also remove its login service: it stays off after a restart.');
+    log('                              LOOP_NO_RELAY_SERVICE=1: never install the login service');
+    log('  share <program> [--name <label>] [--allow "<subcommand>"]... [--remote ask_approval|local_only|remote_auto]');
+    log('                              [--timeout <seconds>] [--description "<text>"] [--cloud <url>] [--name-device <name>]');
+    log('                              [--no-agents] [--no-open] [--dry-run] [--json]');
+    log('                              Share a command-line program of this computer with your Loop. You approve it one time');
+    log('                              in the browser; a computer that is not in your Loop yet is added in the same step.');
+    log('  shares [--json]             List the programs that this computer shares (also: loop share --list)');
+    log('  unshare <name-or-id>        Stop sharing a program of this computer');
+    log('  skills list|pin|unpin|sync [--all] [--dry-run] [--data-dir <dir>] [--json]');
+    log('                              Manage pinned Loop skills and thin local stub links');
     log('  profile export <id> [--json]            Export a Profile as Markdown prompt + loop.profile.v1 bundle');
     log('  profile import <file-or-link> [--dry-run] [--json]');
     log('                                          Preview or import a Loop Profile bundle, link, or prompt');
@@ -558,13 +1720,17 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
     log('                                          Manage owner Job Defaults');
     log('  capability-map [--profile <p>] [--agent <id>] [--json]');
     log('                                          Show the startup Capability Map for a Profile or agent');
-    log('  tools [--url ...] [--token ...]         List available Loop tools via REST');
-    log('  call <tool> [--json \'{...}\']           Invoke a Loop tool via REST');
+    log('  tools [--url ...] [--token ...] [--json]   List available Loop tools via REST');
+    log('  call <tool> [--json \'{...}\'] [--url ...] [--token ...]   Invoke a Loop tool via REST');
     log('  policy check <connectionId> <tool> [--args \'{...}\'] [--json]');
     log('                                          Show the decision of the policy rules for one call, and each rule');
     log('                                          that took part. Owner only: LOOP_OWNER_PASSWORD or LOOP_OWNER_COOKIE');
-    log('  activity [callId] [--agent <id>] [--outcome ok|error|blocked|waiting] [--filter ...] [--limit <n>] [--json]');
-    log('                                          Show the 30-day activity log (owner only)');
+    log('  activity [callId] [--agent <id>] [--outcome ok|error|blocked|waiting] [--filter ...] [--limit <n>] [--all] [--json]');
+    log('                                          Show what your agents did (owner only). --all: with the technical names');
+    log('');
+    log('An unknown option, an option without its value, or an unknown agent id stops the command before it changes anything.');
+    log('With --json, the result is the only text on stdout; progress and warnings go to stderr.');
+    log('A command that fails exits with a status that is not 0.');
     return { ok: true, command: 'help' };
   }
 
@@ -575,15 +1741,30 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
   }
 
   if (opts.command === 'activity') {
-    return runActivityCommand(opts, { fetchImpl, log, env, baseUrl: localUrl() });
+    return runActivityCommand(opts, { fetchImpl, log, tell, env, baseUrl: localUrl() });
   }
 
   if (opts.command === 'skills') {
     return runSkillsCommand(opts, { fetchImpl, log, home, env, baseUrl: localUrl() });
   }
 
+  const resolvePairedOrLocalBaseUrl = async () => {
+    if (opts.urlSpecified) return String(opts.url).replace(/\/+$/, '');
+    if (env.LOOP_HUB_URL) return String(env.LOOP_HUB_URL).replace(/\/+$/, '');
+    const relayState = await readRelayState({ home, env, service: deps.relayService || null }).catch(() => null);
+    const relayOrigin = relayState?.running && relayState.linked ? cloudOriginOrNull(relayState.cloudUrl) : null;
+    if (relayOrigin) return relayOrigin;
+    const localBase = `http://127.0.0.1:${port}`;
+    const connectStatus = await fetchLocalConnectStatus(fetchImpl, localBase, env);
+    if (pairedCloudOrigin(connectStatus)) {
+      return String(connectStatus.cloudUrl).replace(/\/+$/, '');
+    }
+    return localBase;
+  };
+
   if (opts.command === 'profile' || opts.command === 'profiles') {
-    return runProfileCommand(opts, { fetchImpl, log, env, baseUrl: localUrl() });
+    const baseUrl = await resolvePairedOrLocalBaseUrl();
+    return runProfileCommand(opts, { fetchImpl, log, tell, toFile: !deps.log && Boolean(process.stdout.isTTY), env, baseUrl });
   }
 
   if (opts.command === 'defaults' || opts.command === 'default') {
@@ -592,16 +1773,6 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
 
   if (opts.command === 'capability-map' || opts.command === 'cap-map') {
     return runCapabilityMapCommand(opts, { fetchImpl, log, env, baseUrl: localUrl() });
-  }
-
-  if (opts.command === 'pair') {
-    return runPairCommand(opts, {
-      fetchImpl, log, env, port, home, findPortOwner,
-      // The folder that the background service runs: the `current` link of an install, so that an update keeps it.
-      serverDir: existsSync(path.join(currentLink, 'server.mjs')) ? currentLink : currentRepoRoot,
-      loopHome: env.LOOP_HOME || path.join(home, '.loop'),
-      startImpl: deps.startLocalLoop || null,
-    });
   }
 
   if (opts.command === 'tools' || opts.command === 'call') {
@@ -668,6 +1839,24 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
   const installedVersion = currentLoopVersion(activeDir, env);
   const installedFile = parseReleaseFile(activeDir);
 
+  // The folder that the relay runs from: the `current` link of an install, so that an update keeps it. The
+  // relay of an install that has no relay program yet runs from this folder.
+  const relayServerDir = existsSync(path.join(currentLink, 'scripts', 'loop-relay.mjs')) ? currentLink : currentRepoRoot;
+  const relayCtx = {
+    fetchImpl, log, diag, warn, tell, home, env, port, portStated, activeDir, findPortOwner, relayServerDir,
+    // The parts of the login service of the relay that a test gives in place of the real system.
+    relayService: deps.relayService || null,
+    openUrl: deps.openUrl || tryOpenBrowser,
+    sleep: deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+  };
+
+  if (opts.command === 'pair') return runPairCommand(opts, relayCtx);
+
+  if (opts.command === 'relay') return runRelayCommand(opts, relayCtx);
+  if (opts.command === 'share') return runShareCommand(opts, relayCtx);
+  if (opts.command === 'shares') return runSharesCommand(opts, relayCtx);
+  if (opts.command === 'unshare') return runUnshareCommand(opts, relayCtx);
+
   if (opts.command === 'version') {
     const out = { version: installedVersion, release: installedFile.release || null, commit: installedFile.commit || null, dir: activeDir };
     if (opts.json) log(JSON.stringify(out, null, 2));
@@ -683,25 +1872,35 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
     const nodeProblem = isNodeVersionSupported(nodeVersion)
       ? null
       : `Node.js ${nodeVersion} is too old for Loop (it needs ${MIN_NODE_VERSION} or newer). Other commands stop until you install a newer Node.js.`;
-    if (!opts.json) {
+    if (!opts.json && opts.all) {
       if (portConflict) log(`Warning: ${portConflict}`);
       if (nodeProblem) log(`Warning: ${nodeProblem}`);
       if (probe.state === 'loop' && probe.health?.ok !== true) log(`Warning: Loop runs on port ${port} but cannot use its data folder (${probe.health?.error || 'not ready'}).`);
     }
+    // The relay of a paired computer first, over its socket: it uses no port, so an unused port says nothing
+    // about it. Then the Local Loop on the port, when one runs.
+    const relayState = await readRelayState({ home, env, service: relayCtx.relayService });
+    const relayLinked = Boolean(relayState?.running && relayState.linked && relayState.cloudUrl);
     const connectStatus = health?.ok ? await fetchLocalConnectStatus(fetchImpl, localBase, env) : null;
-    const isPaired = Boolean(connectStatus && (connectStatus.linked || connectStatus.paired) && connectStatus.cloudUrl);
-    const pairedCloudUrl = isPaired ? String(connectStatus.cloudUrl).replace(/\/+$/, '') : null;
+    const pairingError = pairingDisconnectError(connectStatus);
+    const hubPaired = isActivelyPaired(connectStatus);
+    const isPaired = relayLinked || hubPaired;
+    const pairedCloudUrl = relayLinked
+      ? String(relayState.cloudUrl).replace(/\/+$/, '')
+      : hubPaired ? String(connectStatus.cloudUrl).replace(/\/+$/, '') : null;
+    const disconnectedCloudUrl = !relayLinked && pairingError && connectStatus?.cloudUrl
+      ? String(connectStatus.cloudUrl).replace(/\/+$/, '')
+      : null;
 
     // The endpoint that the name stands for, by the same rule as `loop install` with no --url. A `loop` entry
     // on a hosted Loop beside an unpaired Local Loop for development is correct, not a mismatch.
     const serverName = String(opts.serverName || opts.name || 'loop').trim() || 'loop';
-    const resolved = await resolveLoopEndpoint({ serverName, home, env, port, portStated, fetchImpl, connectStatus });
+    const resolved = await resolveLoopEndpoint({ serverName, home, env, port, portStated, fetchImpl, connectStatus, relayState });
     const endpointConflict = resolved.source === 'conflict' ? resolved.candidates : [];
     const activeEndpoint = resolved.source === 'paired' && serverName === 'loop' && connectStatus?.mcpUrl
       ? String(connectStatus.mcpUrl)
       : resolved.url;
-    const [hooks, detectedAgents, detectedDevAgents] = await Promise.all([
-      agentHookStatus({ home, env }).catch(() => []),
+    const [detectedAgents, detectedDevAgents] = await Promise.all([
       detectInstallableAgents({ home, env, endpoint: activeEndpoint || '', serverName }).catch(() => []),
       serverName === 'loop'
         ? detectInstallableAgents({ home, env, serverName: 'loop-dev' }).catch(() => [])
@@ -745,12 +1944,6 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
         }
       }
     }
-    // The hooks of `loop` on a hosted Loop must run the released hook file. A hook that runs from a checkout
-    // changes with each edit in that folder and does not update itself.
-    // A Local Loop that is paired with its Loop Cloud owns its hooks, so this check is not for that case.
-    const checkoutHooks = serverName === 'loop' && activeEndpoint && isHostedEndpoint(activeEndpoint) && resolved.source !== 'paired'
-      ? hooks.filter((h) => h.agentInstalled && h.partlyInstalled && !h.standalone)
-      : [];
     const nameFlag = serverName === 'loop' ? '' : ` --name ${serverName}`;
     const out = {
       version: installedVersion,
@@ -758,21 +1951,16 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
       serverName,
       running: Boolean(health?.ok),
       health,
+      // 'relay': the thin relay of a paired computer runs. 'local': a Local Loop runs on the port. Else null.
+      mode: relayState?.running ? 'relay' : health?.ok ? 'local' : null,
+      relay: relayState,
       paired: isPaired,
       cloudUrl: pairedCloudUrl,
+      ...(pairingError ? { pairingDisconnected: true, pairingError, disconnectedCloudUrl } : {}),
       activeEndpoint,
       endpointSource: resolved.source,
       endpointConflict,
       previousAvailable: Boolean(await readSymlinkTarget(previousLink)),
-      hooks: hooks.map((h) => ({
-        id: h.id,
-        installed: h.installed,
-        skill: h.skill,
-        skillPath: h.skillPath || null,
-        agentInstalled: h.agentInstalled,
-        standalone: h.standalone,
-        scripts: h.scripts || [],
-      })),
       agents: installedAgents.map((a) => {
         const summary = agentConnectionSummary(a, serverName);
         return {
@@ -791,32 +1979,54 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
       }),
       ...(serverName === 'loop' ? { devAgents } : {}),
       mismatches,
-      checkoutHooks: checkoutHooks.map((h) => h.id),
       ...(portConflict ? { portConflict } : {}),
       ...(nodeProblem ? { nodeProblem } : {}),
+      ...(probe.state === 'loop' && probe.health?.ok !== true
+        ? { serverProblem: `Loop runs on port ${port} but cannot use its data folder (${probe.health?.error || 'not ready'}).` }
+        : {}),
     };
     if (opts.json) {
       log(JSON.stringify(out, null, 2));
+    } else if (!opts.all) {
+      await tellStatus(out, { tell, fetchImpl, nodeProblem });
+      if (probe.state === 'loop' && probe.health?.ok !== true) tell('warn', `Loop runs but cannot use its data folder (${probe.health?.error || 'not ready'}).`);
     } else {
       log(`Loop ${installedVersion}`);
       log(`Install dir: ${activeDir}`);
       if (serverName !== 'loop') log(`Server name: ${serverName}`);
-      log(`Local server: ${out.running ? `running (${localBase}, ${health.version || installedVersion})` : portConflict ? `not running (another program holds port ${port})` : 'not running'}`);
-      if (out.running) {
-        log(`Loop Cloud pairing: ${isPaired ? `paired (${pairedCloudUrl})` : 'not paired (local only)'}`);
+      if (relayState?.running) {
+        log(`Loop relay: running (process ${relayState.pid || 'unknown'}, socket ${relayState.socketPath})`);
+        log(`Starts at login: ${relayState.autoStart ? 'yes (the login service of the relay is installed)' : 'no. After a restart of this computer, run `loop start`.'}`);
+        log(relayLinked
+          ? `Paired with: ${pairedCloudUrl} as "${relayState.deviceName || 'this computer'}"${relayState.deviceId ? ` (${relayState.deviceId})` : ''}`
+          : 'Paired with: no Loop yet. Run `loop pair <code>` with the code from "Add a computer" in Loop.');
+        log(`Shared local CLIs: ${relayState.cliCount} (${relayState.toolCount} shared ${relayState.toolCount === 1 ? 'tool' : 'tools'} in all). List them with \`loop shares\`.`);
+        if (relayState.lastError) log(`Last relay error: ${relayState.lastError}`);
+      } else if (relayState?.hasPairing) {
+        log('Loop relay: not running, and this computer is paired. Run `loop start`.');
+        log(`Starts at login: ${relayState.autoStart ? 'yes (the login service of the relay is installed)' : 'no'}`);
+      }
+      log(`Local server: ${out.running
+        ? `running (${localBase}, ${health.version || installedVersion})`
+        : portConflict
+          ? `not running (another program holds port ${port})`
+          : relayState?.running || relayState?.hasPairing ? 'not running (not needed: this computer uses the Loop relay)' : 'not running'}`);
+      if (relayLinked) {
+        log(`Loop Cloud pairing: paired (${pairedCloudUrl}, through the relay)`);
+      } else if (out.running) {
+        if (pairingError) {
+          log(`Loop Cloud pairing: disconnected (${disconnectedCloudUrl ? `${disconnectedCloudUrl} — ` : ''}${pairingError})`);
+          log('  Re-pair this computer with `loop pair <CODE>` or unlink it in Local Loop.');
+        } else {
+          log(`Loop Cloud pairing: ${isPaired ? `paired (${pairedCloudUrl})` : 'not paired (local only)'}`);
+        }
       } else {
-        log('Loop Cloud pairing: unknown (local server not running)');
+        log(`Loop Cloud pairing: ${relayState?.running ? 'not paired' : 'unknown (local server not running)'}`);
       }
       log(activeEndpoint
         ? `Active MCP endpoint: ${activeEndpoint}${ENDPOINT_SOURCE_TEXT[resolved.source] ? ` (${ENDPOINT_SOURCE_TEXT[resolved.source]})` : ''}`
         : 'Active MCP endpoint: not clear (your agents do not agree, see below)');
       log(`Rollback ready: ${out.previousAvailable ? 'yes' : 'no'}`);
-      for (const h of out.hooks) {
-        if (!h.agentInstalled) continue;
-        const hookFile = !h.scripts.length ? '' : h.standalone ? ' (released file)' : ` (${h.scripts[0]})`;
-        // Gemini CLI has no skill path next to its hooks, so there is no skill state to show for it.
-        log(`Agent ${h.id}: hook=${h.installed ? 'installed' : 'off'}${hookFile}${h.skillPath ? `, skill=${h.skill}` : ''}`);
-      }
       if (out.agents.length > 0) {
         log('');
         log(`Agents (${out.agents.length}):`);
@@ -853,30 +2063,80 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
         }
         log(`Run \`loop install${nameFlag} --url ${activeEndpoint}\` to move them to ${activeEndpoint}.`);
       }
-      if (checkoutHooks.length > 0) {
-        log('');
-        log(`WARNING: the Loop hooks of ${checkoutHooks.map((h) => h.id).join(', ')} run from a checkout (${checkoutHooks[0].scripts[0] || 'unknown path'}),`);
-        log(`not from the released files of ${new URL(activeEndpoint).origin}. Run \`loop install\` to put them back.`);
-      }
     }
     return { ok: true, ...out };
   }
 
   if (opts.command === 'install') {
-    return runInstallCommand(opts, { fetchImpl, log, home, env, port, portStated, activeDir, findPortOwner });
+    return runInstallCommand(opts, { fetchImpl, log, diag, tell, home, env, port, portStated, activeDir, findPortOwner });
   }
 
   if (opts.command === 'connect' || opts.command === 'add') {
-    return runConnectCommand(opts, argv.slice(1), { fetchImpl, log, home, env, port, portStated, activeDir, findPortOwner });
+    return runConnectCommand(opts, {
+      fetchImpl,
+      log,
+      diag,
+      warn,
+      tell,
+      home,
+      env,
+      port,
+      portStated,
+      activeDir,
+      findPortOwner,
+      relayServerDir,
+      relayService: relayCtx.relayService,
+      pairCtx: relayCtx,
+    });
   }
 
   if (opts.command === 'hooks') {
-    const hookScript = path.join(activeDir, 'scripts', 'agent-hooks.mjs');
-    const res = spawnSync(process.execPath, [hookScript, ...argv.slice(1)], { stdio: 'inherit', cwd: activeDir });
-    return { ok: res.status === 0, status: res.status };
+    const usage = 'Usage: loop hooks [status | uninstall | remove] [--dry-run] [--json]';
+    if (opts.help) {
+      log('Loop no longer uses agent hooks (MCP server instructions and the loop skill handle routing).');
+      log(usage);
+      return { ok: true, command: 'hooks', help: true };
+    }
+    const sub = String(opts.rest[0] || '').trim().toLowerCase();
+    if (sub === 'uninstall' || sub === 'remove') {
+      const results = await uninstallAgentHooks({ home, env, dryRun: opts.dryRun, skill: false });
+      const ok = !results.some((r) => r.status === 'error');
+      const out = { ok, command: 'hooks', subcommand: sub, dryRun: Boolean(opts.dryRun), results };
+      if (opts.json) {
+        log(JSON.stringify(out, null, 2));
+        return out;
+      }
+      for (const r of results) {
+        if (r.status === 'updated') log(`Removed legacy Loop hook from ${r.label} (${r.file}).`);
+        else if (r.status === 'would-update') log(`Would remove legacy Loop hook from ${r.label} (${r.file}).`);
+        else if (r.status === 'error') log(`Could not update ${r.label} (${r.file}): ${r.reason || 'error'}`);
+      }
+      log(opts.dryRun
+        ? 'Dry run: no files were changed.'
+        : 'Loop no longer uses agent hooks; any legacy Loop hook entries have been removed.');
+      return out;
+    }
+    if (sub === '' || sub === 'status') {
+      const message = 'Loop no longer uses agent hooks (MCP server instructions and the loop skill handle routing).';
+      const out = { ok: true, command: 'hooks', subcommand: sub || 'status', message };
+      if (opts.json) {
+        log(JSON.stringify(out, null, 2));
+        return out;
+      }
+      log(message);
+      log('Run `loop hooks uninstall` to remove any legacy Loop hook entries from older installs.');
+      return out;
+    }
+    throw new Error(usage);
   }
 
   if (opts.command === 'start') {
+    // One Loop for each person: a computer that is paired through the relay starts the relay only. It opens
+    // no port and no second dashboard. `--local` (or a stated --port) starts the Local Loop as before.
+    const statedPort = opts.port !== null && opts.port !== undefined;
+    if (!opts.local && !statedPort && (opts.relay || relayHasPairing({ home, env }))) {
+      return runRelayCommand({ ...opts, rest: ['start'] }, relayCtx);
+    }
     // The port can hold a Loop that runs already, or another program. Loop itself would only say that the
     // address is in use; this names the program.
     const probe = await probeLocalLoop(fetchImpl, port, { detail: true, timeoutMs: 2500, findOwner: findPortOwner });
@@ -899,24 +2159,50 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
       ...env,
       LOOP_HUB_PORT: String(port),
       ...(opts.noOpen ? { LOOP_NO_OPEN: '1' } : {}),
+      // `--local` asks for the Local Loop itself: its dashboard shows, also when it is paired with a Loop.
+      ...(opts.local ? { LOOP_SHOW_LOCAL_DASHBOARD: '1' } : {}),
     };
     const child = spawnImpl(process.execPath, [path.join(activeDir, 'server.mjs')], { cwd: activeDir, stdio: 'inherit', env: childEnv });
-    return new Promise((resolve) => child.on('exit', (code) => resolve({ ok: code === 0, status: code })));
+    // The command ends when Loop ends. A code that is not 0, or a signal that stopped Loop, is a failure:
+    // the caller makes the exit status of this command from `status` and `signal`.
+    return new Promise((resolve, reject) => {
+      child.on('error', (err) => reject(new Error(`Could not start Loop: ${err?.message || err}`)));
+      child.on('exit', (code, signal) => resolve({ ok: code === 0, status: code, ...(signal ? { signal } : {}) }));
+    });
   }
 
   if (opts.command === 'restart') {
-    const res = tryRestartLaunchd(activeDir);
-    if (res.restarted) log('Loop restarted cleanly.');
+    // The relay of a paired computer, when it runs. A Local Loop service can run beside it (an older setup).
+    const relayRestart = opts.local ? null : await restartRelayIfRunning({ home, env, serverDir: relayServerDir, log: diag, service: relayCtx.relayService });
+    const res = (deps.restartLoop || tryRestartLaunchd)(activeDir);
+    const benignNoService = res.reason === 'service-not-loaded' || res.reason === 'not-macos';
+    if (relayRestart?.restarted && !res.restarted && benignNoService) {
+      const out = { ok: true, restarted: true, relay: relayRestart, service: res };
+      if (opts.json) log(JSON.stringify(out, null, 2));
+      else log('The Loop relay of this computer restarted.');
+      return out;
+    }
+    // A restart that did not occur is a failed command (`ok: false`), so its exit status is not 0.
+    const out = {
+      ok: res.restarted === true,
+      ...res,
+      ...(relayRestart?.wasRunning || relayRestart?.restarted ? { relay: relayRestart } : {}),
+    };
+    if (opts.json) log(JSON.stringify(out, null, 2));
+    else if (res.restarted) {
+      if (relayRestart?.restarted) log('The Loop relay of this computer restarted.');
+      log('Loop restarted cleanly.');
+    }
     else if (res.reason === 'service-not-loaded' || res.reason === 'not-macos') {
       log('Loop does not run as a background service on this computer, so this command cannot restart it.');
       log('Stop Loop (Ctrl+C in the terminal where `loop start` runs), then run `loop start` again.');
     } else log(`Could not restart the Loop service (${res.reason}). Stop Loop (Ctrl+C in its terminal), then run \`loop start\` again.`);
-    return { ok: res.restarted, ...res };
+    return out;
   }
 
   if (opts.command === 'check' || (opts.command === 'update' && opts.checkOnly)) {
-    const origin = validateReleaseOrigin(opts.url);
-    const res = await fetchImpl(`${origin}/release.json`);
+    const origin = await resolveDefaultReleaseOrigin({ opts, installRoot, env });
+    const res = await fetchImpl(`${origin}/release.json`, { redirect: 'error' });
     if (!res.ok) throw new Error(`Could not read ${origin}/release.json (HTTP ${res.status}).`);
     const manifest = await res.json();
     const latest = String(manifest?.release || manifest?.version || '');
@@ -927,33 +2213,34 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
       installed: installedVersion,
       latest,
       updateAvailable,
-      hasTarball: Boolean(manifest?.tarball?.url && manifest?.tarball?.sha256),
+      hasTarball: Boolean((manifest?.tarball?.versionedUrl || manifest?.tarball?.url) && manifest?.tarball?.sha256),
       notes: manifest?.notes || '',
     };
     if (opts.json) {
       log(JSON.stringify(out, null, 2));
     } else if (updateAvailable) {
-      log(`Update available: ${installedVersion} -> ${latest}`);
-      if (out.notes) log(`Notes: ${out.notes}`);
-      log(out.hasTarball ? 'Run `loop update` to install it.' : 'Run `loop update --agents-only` to refresh agent files.');
+      tell('warn', `There is a new version, ${latest}. Run: ${out.hasTarball ? 'loop update' : 'loop update --agents-only'}`);
+      if (out.notes) tell('more', out.notes);
     } else {
-      log(`Loop is up to date (${installedVersion}).`);
+      tell('ok', `You have the newest version, ${installedVersion}.`);
     }
     return out;
   }
 
   if (opts.command === 'update') {
-    const origin = validateReleaseOrigin(opts.url);
+    const origin = await resolveDefaultReleaseOrigin({ opts, installRoot, env });
     if (opts.agentsOnly) {
       return runConnectCli(['--url', origin, '--update', ...(opts.json ? ['--json'] : [])], {
         fetch: fetchImpl,
         log,
+        warn,
+        tell,
         home,
         env,
       });
     }
 
-    const res = await fetchImpl(`${origin}/release.json`);
+    const res = await fetchImpl(`${origin}/release.json`, { redirect: 'error' });
     if (!res.ok) throw new Error(`Could not read ${origin}/release.json (HTTP ${res.status}).`);
     const manifest = await res.json();
     const latestRelease = String(manifest?.release || '').trim();
@@ -961,27 +2248,21 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
     if (!isNodeVersionSupported(process.versions.node, minNode)) {
       throw new Error(`Loop ${latestRelease || 'latest'} requires Node.js ${minNode} or newer (found ${process.versions.node}).`);
     }
-    if (!manifest?.tarball?.url || !/^[0-9a-f]{64}$/i.test(String(manifest?.tarball?.sha256 || ''))) {
+    const rawTarballUrl = manifest?.tarball?.versionedUrl || manifest?.tarball?.url;
+    if (!rawTarballUrl || !/^[0-9a-f]{64}$/i.test(String(manifest?.tarball?.sha256 || ''))) {
       throw new Error(`No downloadable release archive is published at ${origin}/release.json.`);
     }
 
     const currentTarget = await readSymlinkTarget(currentLink);
     if (!opts.force && currentTarget && latestRelease && (latestRelease === installedVersion || latestRelease === installedFile.release)) {
-      if (!opts.noHooks) {
-        await refreshAgentHooks({
-          home,
-          env,
-          script: path.join(currentLink, 'hooks', 'loop-hook.mjs'),
-          skillDir: path.join(currentLink, 'skills', 'loop'),
-        }).catch(() => {});
-      }
+      if (!opts.noHooks) await uninstallAgentHooks({ home, env, skill: false }).catch(() => {});
       const out = { ok: true, updated: false, version: installedVersion, dir: currentTarget };
       if (opts.json) log(JSON.stringify(out, null, 2));
-      else log(`Loop is already up to date (${installedVersion}).`);
+      else tell('ok', `You have the newest version, ${installedVersion}.`);
       return out;
     }
 
-    const tarballUrl = validateDownloadUrl(manifest.tarball.url, origin);
+    const tarballUrl = validateDownloadUrl(rawTarballUrl, origin);
     const expectedSha = manifest.tarball.sha256.toLowerCase();
     const stamp = `${Date.now()}-${process.pid}`;
     const stagingDir = path.join(releasesDir, `.staging-${stamp}`);
@@ -990,7 +2271,7 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
     await mkdir(extractDir, { recursive: true });
 
     try {
-      if (!opts.json) log(`Downloading Loop ${latestRelease || manifest.version} from ${origin}...`);
+      if (!opts.json) tell('news', 'Loop downloads the new version and tests it');
       await downloadFileTo(tarballUrl, archivePath, fetchImpl);
       const actualSha = await sha256File(archivePath);
       if (actualSha.toLowerCase() !== expectedSha) {
@@ -1000,7 +2281,6 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
       execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], { stdio: 'pipe' });
 
       if (!deps.skipNpmCi) {
-        if (!opts.json) log('Installing production dependencies...');
         const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
         const npmRes = spawnSync(npmCmd, ['ci', '--omit=dev', '--no-audit', '--no-fund'], {
           cwd: extractDir,
@@ -1033,18 +2313,16 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
       const shimPath = await writeCliShim(binDir, currentLink);
       await pruneOldReleases(releasesDir, [finalDir, currentTarget]);
 
-      if (!opts.noHooks) {
-        await refreshAgentHooks({
-          home,
-          env,
-          script: path.join(currentLink, 'hooks', 'loop-hook.mjs'),
-          skillDir: path.join(currentLink, 'skills', 'loop'),
-        }).catch(() => {});
-      }
+      if (!opts.noHooks) await uninstallAgentHooks({ home, env, skill: false }).catch(() => {});
 
       const restart = opts.noRestart || deps.skipRestart ? { restarted: false, reason: 'skipped' } : tryRestartLaunchd(finalDir);
+      // A relay that runs still has the code of the release before: start it again from the new one.
+      const relayRestart = opts.noRestart || deps.skipRestart
+        ? null
+        : await restartRelayIfRunning({ home, env, serverDir: currentLink, log: () => {}, service: relayCtx.relayService }).catch((err) => ({ restarted: false, error: err?.message || String(err) }));
+      const relayError = relayRestart?.error || null;
       const out = {
-        ok: true,
+        ok: !relayError,
         updated: true,
         previous: currentTarget ? installedVersion : null,
         version: latestRelease || currentLoopVersion(finalDir, env),
@@ -1053,16 +2331,18 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
         currentLink,
         shimPath,
         restarted: restart.restarted,
+        ...(relayRestart ? { relayRestarted: Boolean(relayRestart.restarted) } : {}),
+        ...(relayError ? { relayError } : {}),
       };
       if (opts.json) {
         log(JSON.stringify(out, null, 2));
       } else {
-        log(`Updated Loop to ${out.version} (SHA-256 verified).`);
-        log(`Active install: ${currentLink} -> ${finalDir}`);
-        if (restart.restarted) log('Restarted Local Loop service cleanly.');
-        else if (!opts.noRestart && !deps.skipRestart) {
-          log('To use the new release: if Loop runs now, stop it (Ctrl+C in the terminal where `loop start` runs). Then run `loop start`.');
+        tell('ok', `The new version works (${out.version}).`);
+        if (relayError) tell('warn', `The Loop relay of this computer did not start again (${relayError}). Run: loop relay restart`);
+        if (!restart.restarted && !relayRestart?.restarted && !opts.noRestart && !deps.skipRestart) {
+          tell('warn', 'Does Loop run in a terminal now? Stop it there with Ctrl+C. Then run: loop start');
         }
+        if (currentTarget) tell('more', 'To go back: loop rollback');
       }
       return out;
     } finally {
@@ -1076,7 +2356,7 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
       throw new Error('No previous Loop release is available to roll back to.');
     }
     if (!deps.skipSmokeTest) {
-      const smoke = smokeTestReleaseDir(prevTarget);
+      const smoke = smokeTestReleaseDir(prevTarget, { requireRelay: false });
       if (!smoke.ok) {
         throw new Error(`Previous release failed load check: ${smoke.detail}`);
       }
@@ -1086,19 +2366,40 @@ export async function runLoopCli(argv = process.argv.slice(2), deps = {}) {
     if (oldCurrent && oldCurrent !== prevTarget) {
       await atomicSymlink(oldCurrent, previousLink);
     }
-    if (!opts.noHooks) {
-      await refreshAgentHooks({
-        home,
-        env,
-        script: path.join(currentLink, 'hooks', 'loop-hook.mjs'),
-        skillDir: path.join(currentLink, 'skills', 'loop'),
-      }).catch(() => {});
-    }
+    const shimPath = await writeCliShim(binDir, currentLink);
+    if (!opts.noHooks) await uninstallAgentHooks({ home, env, skill: false }).catch(() => {});
     const restart = opts.noRestart || deps.skipRestart ? { restarted: false, reason: 'skipped' } : tryRestartLaunchd(prevTarget);
+    // The release before can have no relay program: leave a running relay untouched (do not stop/kill a
+    // running managed relay via stopAndRemoveRelayService); only remove an idle login service that would crash-loop.
+    const hasRelayProgram = existsSync(path.join(currentLink, 'scripts', 'loop-relay.mjs'));
+    if (!hasRelayProgram && !opts.noRestart && !deps.skipRestart && await relayStartsAtLogin({ home, env, service: relayCtx.relayService })) {
+      const relay = await relayLib().catch(() => null);
+      const runningNow = relay ? Boolean((await relay.probeRelayDaemon({ home, env }).catch(() => ({ running: false }))).running) : false;
+      if (!runningNow) {
+        await stopAndRemoveRelayService(relayServiceArgs({ home, env, service: relayCtx.relayService })).catch(() => {});
+      }
+    }
+    const relayRestart = opts.noRestart || deps.skipRestart || !hasRelayProgram
+      ? null
+      : await restartRelayIfRunning({ home, env, serverDir: currentLink, log: () => {}, service: relayCtx.relayService }).catch((err) => ({ restarted: false, error: err?.message || String(err) }));
+    const relayError = relayRestart?.error || null;
     const rolledVersion = currentLoopVersion(prevTarget, env);
-    const out = { ok: true, rolledBack: true, version: rolledVersion, dir: prevTarget, restarted: restart.restarted };
+    const out = {
+      ok: !relayError,
+      rolledBack: true,
+      version: rolledVersion,
+      dir: prevTarget,
+      shimPath,
+      restarted: restart.restarted,
+      ...(relayRestart ? { relayRestarted: Boolean(relayRestart.restarted) } : {}),
+      ...(relayError ? { relayError } : {}),
+    };
     if (opts.json) log(JSON.stringify(out, null, 2));
-    else log(`Rolled back Loop to ${rolledVersion} (${prevTarget}).`);
+    else {
+      tell('ok', `Loop is back on the version before, ${rolledVersion}.`);
+      if (relayError) tell('warn', `The Loop relay of this computer did not start again (${relayError}). Run: loop relay restart`);
+      if (!restart.restarted && !relayRestart?.restarted && !opts.noRestart && !deps.skipRestart) tell('warn', 'Does Loop run in a terminal now? Stop it there with Ctrl+C. Then run: loop start');
+    }
     return out;
   }
 
@@ -1172,12 +2473,94 @@ async function runPolicyCommand(opts, { fetchImpl, log, env, baseUrl }) {
   return data;
 }
 
+// What a person reads in a terminal: one short line for each fact. The dot says how it is: ok = it works,
+// warn = it needs you (and the line names the command that repairs it), news = it only tells, more = more of the line above.
+const DOTS = Object.freeze({ ok: ['\u25cf', 32], warn: ['\u25cf', 33], news: ['\u25cb', 90], more: [' ', 90] });
+function teller(log, color) {
+  return (tone, text) => {
+    const [dot, code] = DOTS[tone];
+    log(color ? `\u001b[${code}m${dot} ${text}\u001b[0m` : `${dot} ${text}`);
+  };
+}
+/** "Claude Code, Codex and Cursor" */
+const namesOf = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`);
+const thisComputer = () => (process.platform === 'darwin' ? 'This Mac' : 'This computer');
+
+/** `loop status` in a few lines. `loop status --all` has everything. */
+async function tellStatus(out, { tell, fetchImpl, nodeProblem }) {
+  if (nodeProblem) tell('warn', nodeProblem);
+  if (out.portConflict) tell('warn', out.portConflict);
+  const hosted = out.activeEndpoint && isHostedEndpoint(out.activeEndpoint);
+  // The relay of a paired computer uses no port: an unused port is then not "Loop does not run".
+  const relay = out.relay || null;
+  if (hosted) {
+    const origin = new URL(out.activeEndpoint).origin;
+    const answers = await fetchImpl(`${origin}/health`, { signal: AbortSignal.timeout(5000) }).then((res) => res.ok, () => false);
+    if (answers) tell('ok', 'Loop works');
+    else tell('warn', `Loop does not answer at ${origin}. Look at your internet connection.`);
+  } else if (out.running) tell('ok', 'Loop works');
+  else if (!out.portConflict && !relay?.running && !relay?.hasPairing) tell('warn', 'Loop does not run. Run: loop start');
+  if (relay?.running && relay.linked) {
+    const shares = relay.cliCount ? `. It shares ${relay.cliCount} ${relay.cliCount === 1 ? 'program' : 'programs'}` : '';
+    tell('ok', `${thisComputer()} is in your Loop${relay.cloudUrl ? ` at ${hostOf(relay.cloudUrl)}` : ''}${relay.deviceName ? ` as "${relay.deviceName}"` : ''}${shares}`);
+    if (relay.lastError) tell('warn', `Loop did not take the last update of this computer: ${relay.lastError}`);
+  } else if (relay?.running) {
+    tell('news', `${thisComputer()} is not in your Loop yet. Run: loop pair <code> (the code is in Loop: Add a computer)`);
+  } else if (relay?.hasPairing) {
+    tell('warn', `${thisComputer()} is in your Loop, but its relay does not run. Run: loop start`);
+  } else if (out.pairingDisconnected) {
+    tell('warn', `${thisComputer()} was disconnected from Loop Cloud (${out.pairingError}). Run \`loop pair <CODE>\` to re-pair, or unlink it in Local Loop.`);
+  } else if (out.paired) {
+    tell('ok', `${thisComputer()} is in your Loop`);
+  } else if (out.running && hosted) {
+    tell('news', `${thisComputer()} is not in your Loop yet. Run: loop add`);
+  }
+
+  const nameFlag = out.serverName === 'loop' ? '' : ` --name ${out.serverName}`;
+  const other = out.agents.filter((a) => a.endpointMismatch || a.extraLoopEntries?.length);
+  const broken = out.agents.filter((a) => a.authMode === 'error');
+  const without = out.agents.filter((a) => a.authMode === 'unconfigured');
+  const ready = out.agents.filter((a) => !other.includes(a) && !broken.includes(a) && !without.includes(a));
+  if (ready.length) tell('ok', `${namesOf(ready.map((a) => a.name))} ${ready.length === 1 ? 'has' : 'have'} Loop`);
+  for (const a of broken) tell('warn', `The settings file of ${a.name} has a mistake in it: ${a.configPath}`);
+  if (out.endpointConflict.length) tell('warn', `Your agents use ${out.endpointConflict.length} different Loops. Run: loop install${nameFlag} --url <the one that you want>`);
+  else if (other.length) tell('warn', `${namesOf(other.map((a) => a.name))} ${other.length === 1 ? 'uses' : 'use'} another Loop. Run: loop install${nameFlag} --url ${out.activeEndpoint}`);
+  if (without.length) tell('warn', `${namesOf(without.map((a) => a.name))} ${without.length === 1 ? 'does' : 'do'} not have Loop. Run: loop add`);
+  if (!out.agents.length) tell('warn', 'Loop found no agent on this computer.');
+  if (ready.some((a) => a.signInCommand)) tell('more', 'Does an agent ask you to sign in? Run: loop add');
+  tell('more', 'For everything: loop status --all');
+}
+
+/** "12:51 PM", "Yesterday, 12:51 PM", "December 6, 12:51 PM" */
+function clockOf(iso, now = new Date()) {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return '';
+  const time = at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  const days = Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) / 86_400_000);
+  if (days <= 0) return time;
+  return `${days === 1 ? 'Yesterday' : at.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })}, ${time}`;
+}
+
+/** The activity in the words of the page (public/ui/did.js), the newest first. */
+async function tellActivity(entries, overview, tell) {
+  const { group, say } = await import('../public/ui/did.js');
+  const lines = group(entries);
+  for (const g of lines) {
+    const did = say(g.entry, overview, { count: g.count });
+    const who = g.entry.agentName || (overview?.agentKeys || []).find((a) => a.id === g.entry.agentId)?.name || 'Loop';
+    const sentence = /^(You|Loop) /.test(did.text) ? did.text : `${who} ${did.text[0].toLowerCase()}${did.text.slice(1)}`;
+    const what = [sentence, did.where].filter(Boolean).join(' ');
+    tell(did.tone ? 'warn' : 'news', `${clockOf(g.entry.at)}, ${what}${did.end ? `. ${did.end}.` : ''}`);
+  }
+  return lines.length;
+}
+
 function formatIsoShort(iso) {
   return String(iso || '').replace('T', ' ').replace(/\.\d+Z$/, 'Z');
 }
 
-/** `loop activity [callId] [--agent <id>] [--outcome ok|error|blocked|waiting] [--filter ...] [--limit <n>] [--json]` */
-async function runActivityCommand(opts, { fetchImpl, log, env, baseUrl }) {
+/** `loop activity [callId] [--agent <id>] [--outcome ok|error|blocked|waiting] [--filter ...] [--limit <n>] [--all] [--json]` */
+async function runActivityCommand(opts, { fetchImpl, log, tell, env, baseUrl }) {
   const callId = String(opts.callId || opts.rest[0] || '').trim();
   const limit = opts.limit !== null && opts.limit !== undefined ? Number(opts.limit) : 30;
   if (!Number.isFinite(limit) || limit < 1) throw new Error('--limit must be a positive number.');
@@ -1212,6 +2595,15 @@ async function runActivityCommand(opts, { fetchImpl, log, env, baseUrl }) {
     return data;
   }
 
+  if (!callId && !opts.all) {
+    const overview = await fetchImpl(`${baseUrl}/api/overview?schemas=0`, { headers: { Accept: 'application/json', ...(cookie ? { Cookie: cookie } : {}) } })
+      .then((r) => (r.ok ? r.json() : null), () => null);
+    const told = await tellActivity(entries, overview, tell);
+    if (!told) tell('news', 'Your agents did nothing yet.');
+    if (data.hasMore) tell('more', `For more: loop activity --limit ${Math.min(500, Math.floor(limit) * 2)}`);
+    return data;
+  }
+
   for (const e of entries) {
     const outcome = String(e.outcome || (e.ok === false ? 'error' : 'ok')).toUpperCase().padEnd(7);
     const who = e.agentId || e.agentName || 'unknown';
@@ -1230,50 +2622,132 @@ async function runActivityCommand(opts, { fetchImpl, log, env, baseUrl }) {
 /**
  * Unified `loop connect` entry point:
  *   - `loop connect --pair <CODE>` / `loop connect pair <CODE>` pairs this computer for Loop Connect relay.
- *   - `loop connect --oauth` (or `--token` / `--dry-run` / `--remove`) configures OAuth/token entries + skill + hook.
+ *   - `loop connect --oauth` (or `--token` / `--dry-run` / `--remove`) configures OAuth/token entries + skill.
  *   - `loop connect` (default) signs in via OAuth device flow and links installed local agents without removing other local configs.
  */
-async function runConnectCommand(opts, rawArgs, { fetchImpl, log, home, env, port, portStated, activeDir, findPortOwner = () => null }) {
+async function runConnectCommand(opts, { fetchImpl, log, diag = log, warn, tell, home, env, port, portStated, activeDir, findPortOwner = () => null, relayServerDir = null, relayService = null, pairCtx = null }) {
   if (opts.help) {
     log('loop add — sign in via OAuth, link local AI agents, and pair this computer with Loop.');
     log('');
     log('Usage: loop add [options]   (alias: loop connect)');
-    log('  (default)                   Sign in via OAuth device flow, link local agents, and install the loop skill & hook');
+    log('  (default)                   Sign in via OAuth device flow, link local agents, and install the loop skill');
     log('  --oauth                     Write zero-prompt OAuth entries directly across local agents (no static token)');
     log('  --claim <CODE>              Claim a single-use agent handoff code directly (no browser sign-in)');
-    log('  --pair <CODE>               Pair this computer with Loop Cloud for Loop Connect relay');
+    log('  --pair <CODE>               Pair this computer with your Loop, as `loop pair <CODE>`');
+    log('  --no-pair                   Skip automatic Loop Cloud pairing during OAuth sign-in');
     log('  --url <url>                 Loop server URL (e.g. https://useloop.sh or http://127.0.0.1:8799)');
     log('  --agents <a,b>              Comma-separated agent ids (e.g. claude-code,codex,cursor,antigravity)');
     log('  --profile <id>              Optional Loop profile to pre-select');
     log('  --name <name>               Device name (with --pair) or MCP server name (default: loop)');
-    log('  --import                    Import local Connections and Skills when pairing with Loop Cloud');
-    log('  --no-files                  Skip linking the loop skill and SessionStart hook');
-    log('  --no-open                   Print the sign-in URL without opening a browser');
+    log('  --no-files                  Skip linking the loop skill');
+    log('  --no-open, --headless       Print the sign-in URL without opening a browser');
     log('  --dry-run                   Preview changes without modifying files');
-    log('  --json                      Print machine-readable JSON output');
+    log('  --token <loop_...>          Write a static Loop bearer token, as `loop install --token`');
+    log('  --remove                    Remove the server entry from the agents, as `loop install --remove`');
+    log('  --update | --check          Update, or only check, the released loop skill (no sign-in)');
+    log('  --port <port>               Port of the Loop on this computer (default: 8799 or $LOOP_HUB_PORT)');
+    log('  --json                      Print the result as JSON on stdout. Progress and the sign-in address go to stderr');
     log('');
+    log('The command has three forms. Sign-in is the default. --pair pairs the computer and reads also --cloud and --no-agents.');
+    log('--oauth, --token, --dry-run and --remove write the entries directly and read the options of `loop install`.');
+    log('An option that the form does not read stops the command, and so does an unknown agent id. Nothing is changed then.');
     log('Adds only Loop without deleting or modifying other local MCP entries in your agent configs.');
     return { ok: true, command: 'connect', help: true };
   }
 
-  const pairSub = String(opts.rest[0] || '').toLowerCase() === 'pair';
-  const pairCode = opts.pair || (pairSub ? opts.rest[1] : null);
+  // The form decides which options the command reads. An option that the form does not read is an error: it
+  // would be dropped, and the user would believe that it had an effect.
+  const title = `loop ${opts.command}`;
+  const positional = opts.rest;
+  const pairSub = String(positional[0] || '').toLowerCase() === 'pair';
+  const onlyFor = (form, allowed) => {
+    const dropped = [...new Set(opts.seen)].filter((flag) => !allowed.includes(flag));
+    if (dropped.length === 0) return;
+    throw new Error(`${dropped.map((flag) => `Option "${flag}"`).join(' and ')} ${dropped.length === 1 ? 'does' : 'do'} not apply to "${title}" ${form}. Nothing was changed. Run "${title} --help" for usage.`);
+  };
+
+  const pairCode = opts.pair || (pairSub ? positional[1] : null);
   if (opts.pair !== null || pairSub) {
+    onlyFor('with a pairing code', ['--pair', ...CLI_COMMANDS.pair.options]);
+    if (opts.pair !== null && positional.length > 0) throw new Error(`Use either ${title} --pair <CODE> or ${title} pair <CODE>.`);
     const pairOpts = { ...opts, rest: pairCode ? [pairCode] : [] };
-    return runPairCommand(pairOpts, { fetchImpl, log, env, port, findPortOwner });
+    return runPairCommand(pairOpts, pairCtx || {
+      fetchImpl, log, tell, env, port, home, activeDir, findPortOwner, relayService,
+      relayServerDir: relayServerDir || activeDir || null,
+    });
+  }
+
+  if (opts.dryRun && !opts.oauth && !opts.token && !opts.remove) {
+    onlyFor('with --dry-run', [
+      '--dry-run', '--url', '--all', '--agents', '--profile', '--claim', '--name', '--server-name',
+      '--no-open', '--headless', '--no-files', '--no-pair', '--port', '--json',
+    ]);
+    const serverName = String(opts.serverName || opts.name || 'loop').trim() || 'loop';
+    const resolved = opts.urlSpecified
+      ? { url: resolveInstallMcpUrl(opts.url), source: 'flag' }
+      : await resolveLoopEndpoint({ serverName, home, env, port, portStated, fetchImpl });
+    const detected = await detectInstallableAgents({ home, env, endpoint: resolved.url || '', serverName });
+    const wanted = (!opts.all && Array.isArray(opts.agents) && opts.agents.length > 0) ? new Set(opts.agents) : null;
+    const targets = detected.filter((a) => (wanted ? wanted.has(a.id) : a.installed));
+    const flow = opts.claim ? 'claim' : 'device_code';
+    const out = {
+      ok: true,
+      dryRun: true,
+      flow,
+      serverName,
+      endpoint: resolved.url || null,
+      ...(opts.claim ? { claimCode: `${String(opts.claim).slice(0, 8)}…` } : {}),
+      agents: targets.map((a) => ({ id: a.id, name: a.name, configPath: a.configPath })),
+      syncFiles: serverName === 'loop' && !opts.noFiles,
+    };
+    if (opts.json) {
+      log(JSON.stringify(out, null, 2));
+    } else {
+      log(`Dry run (${flow === 'claim' ? 'claim single-use handoff code' : 'OAuth device-code sign-in'}):`);
+      log(`  Target endpoint: ${out.endpoint || '(resolve at sign-in)'}`);
+      log(`  Server name: ${serverName}`);
+      log(`  Agents (${targets.length}): ${targets.map((a) => a.id).join(', ') || 'none detected'}`);
+      log(`  Sync skill: ${out.syncFiles ? 'yes' : 'no'}`);
+    }
+    return out;
   }
 
   if (opts.oauth || opts.token || opts.dryRun || opts.remove) {
-    return runInstallCommand(opts, { fetchImpl, log, home, env, port, portStated, activeDir, findPortOwner });
+    onlyFor('with --oauth, --token, --dry-run or --remove', CLI_COMMANDS.install.options);
+    return runInstallCommand(opts, { fetchImpl, log, diag, tell, home, env, port, portStated, activeDir, findPortOwner });
   }
 
-  // The sign-in flow has its own argument reader: give it the server name and the local port that this
-  // command got. Without them it writes the entry named `loop` and talks to port 8799.
-  const stated = (flag) => rawArgs.some((a) => a === flag || a.startsWith(`${flag}=`));
-  const extra = [];
-  if (opts.name && !stated('--server-name')) extra.push('--server-name', String(opts.name));
-  if (portStated && !opts.urlSpecified && !env.LOOP_URL) extra.push('--url', `http://127.0.0.1:${port}`);
-  return runConnectCli([...rawArgs, ...extra], { fetch: fetchImpl, log, home, env });
+  onlyFor('for a sign-in', [
+    '--url', '--all', '--agents', '--profile', '--claim', '--name', '--server-name', '--no-open', '--headless',
+    '--no-files', '--no-pair', '--update', '--check', '--port', '--json',
+  ]);
+  // One Loop: a computer whose relay is paired signs in to the Loop that it is in. Only a stated address
+  // (`--url`, `--port`, LOOP_URL) names a different one; LOOP_HUB_PORT alone does not. The relay must run for
+  // the sign-in script to find it, so start it when it stopped (after a restart of the computer).
+  const flagPort = opts.port !== null && opts.port !== undefined;
+  const relayPaired = !flagPort && !opts.urlSpecified && !env.LOOP_URL && relayHasPairing({ home, env });
+  if (relayPaired) {
+    await ensureRelayDaemonRuns({ env, home, serverDir: relayServerDir || pairCtx?.relayServerDir || null, service: relayService });
+  }
+  // The sign-in flow has its own argument reader, which is as strict as this one. It gets only the options that
+  // it reads, with the server name and the local port that this command got: without them it writes the entry
+  // named `loop` and talks to port 8799.
+  const args = [];
+  if (opts.urlSpecified) args.push('--url', String(opts.url));
+  else if (portStated && !env.LOOP_URL && !relayPaired) args.push('--url', `http://127.0.0.1:${port}`);
+  if (opts.all) args.push('--all');
+  if (Array.isArray(opts.agents)) args.push('--agents', opts.agents.join(','));
+  if (opts.profile) args.push('--profile', String(opts.profile));
+  if (opts.claim) args.push('--claim', String(opts.claim));
+  const serverName = opts.serverName || opts.name;
+  if (serverName) args.push('--server-name', String(serverName));
+  if (opts.noOpen) args.push('--no-open');
+  if (opts.noFiles) args.push('--no-files');
+  if (opts.noPair) args.push('--no-pair');
+  if (opts.update) args.push('--update');
+  if (opts.checkOnly) args.push('--check');
+  if (opts.json) args.push('--json');
+  return runConnectCli(args, { fetch: fetchImpl, log, warn, tell, home, env });
 }
 
 /**
@@ -1441,7 +2915,7 @@ async function readStdinText() {
 }
 
 /** `loop profile export <id> [--json]` | `loop profile import <file-or-link> [--dry-run] [--json]` */
-async function runProfileCommand(opts, { fetchImpl, log, env, baseUrl }) {
+async function runProfileCommand(opts, { fetchImpl, log, tell, toFile = false, env, baseUrl }) {
   const usage = 'Usage: loop profile export <id> [--json] | loop profile import <file-or-link> [--dry-run] [--json]';
   const sub = String(opts.rest[0] || '').toLowerCase();
   const cookie = await ownerCookie(fetchImpl, baseUrl, env);
@@ -1464,6 +2938,13 @@ async function runProfileCommand(opts, { fetchImpl, log, env, baseUrl }) {
     if (!res.ok) throw new Error(data?.error || `Profile export failed (HTTP ${res.status}).`);
     if (opts.json) {
       log(JSON.stringify(data, null, 2));
+    } else if (toFile && data.bundle) {
+      // In a terminal: a file to give away. In a pipe: the prompt, as before.
+      const base = profileId.replace(SAFE_TAG_RE, '-');
+      let file = `${base}.loop-profile.json`;
+      for (let n = 2; existsSync(file); n += 1) file = `${base}-${n}.loop-profile.json`;
+      await writeFile(file, `${JSON.stringify(data.bundle, null, 2)}\n`, { flag: 'wx' });
+      tell('ok', `${file} is ready. It has no secrets.`);
     } else {
       log(String(data.prompt || JSON.stringify(data.bundle || data, null, 2)));
     }
@@ -1518,7 +2999,8 @@ async function runProfileCommand(opts, { fetchImpl, log, env, baseUrl }) {
       }
     } else {
       const p = data.profile || {};
-      log(`${data.resumed ? 'Resumed' : 'Imported'} Profile "${p.name || p.id || 'profile'}" (${p.id || ''}).`);
+      const wait = (Array.isArray(data.checklist?.items) ? data.checklist.items : []).filter((item) => item.state !== 'ready').length;
+      tell('ok', `${p.name || p.id || 'The profile'} is in your Loop.${wait ? ` Sign in to ${wait} ${wait === 1 ? 'app' : 'apps'} on Home.` : ''}`);
     }
     return { ok: true, ...data };
   }
@@ -1643,79 +3125,6 @@ async function localCliKey(env) {
   }
 }
 
-async function localLoopHealthy(fetchImpl, port) {
-  try {
-    const res = await fetchImpl(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) });
-    if (!res.ok) return false;
-    const body = await res.json().catch(() => null);
-    return body?.app === 'loop-hub' && body?.ok === true;
-  } catch {
-    return false;
-  }
-}
-
-const xmlText = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-// Starts the Loop on this computer in the background when it does not run. On macOS it becomes a service that
-// starts at each login (launchd, `local.loop-gateway`); a service that is already there is only started. On
-// other systems Loop runs until the computer restarts. Returns { started, service }.
-async function ensureLocalLoopRuns({ fetchImpl, log, env, port, home, serverDir, loopHome }) {
-  if (await localLoopHealthy(fetchImpl, port)) return { started: false };
-  const logFile = path.join(loopHome, 'loop.log');
-  await mkdir(loopHome, { recursive: true });
-  let service = false;
-  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-  if (process.platform === 'darwin' && uid !== null) {
-    const plist = path.join(home, 'Library', 'LaunchAgents', 'local.loop-gateway.plist');
-    if (!existsSync(plist)) {
-      await mkdir(path.dirname(plist), { recursive: true });
-      const text = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-        '<plist version="1.0"><dict>',
-        '  <key>Label</key><string>local.loop-gateway</string>',
-        `  <key>ProgramArguments</key><array><string>${xmlText(process.execPath)}</string><string>${xmlText(path.join(serverDir, 'server.mjs'))}</string></array>`,
-        `  <key>WorkingDirectory</key><string>${xmlText(serverDir)}</string>`,
-        '  <key>RunAtLoad</key><true/>',
-        '  <key>KeepAlive</key><true/>',
-        `  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${xmlText(env.PATH || '/usr/local/bin:/usr/bin:/bin')}</string><key>LOOP_HUB_PORT</key><string>${xmlText(port)}</string></dict>`,
-        `  <key>StandardOutPath</key><string>${xmlText(logFile)}</string>`,
-        `  <key>StandardErrorPath</key><string>${xmlText(logFile)}</string>`,
-        '</dict></plist>',
-        '',
-      ].join('\n');
-      await writeFile(plist, text, { mode: 0o644 });
-    }
-    const loaded = spawnSync('launchctl', ['print', `gui/${uid}/local.loop-gateway`], { stdio: 'ignore' }).status === 0;
-    const res = loaded
-      ? spawnSync('launchctl', ['kickstart', `gui/${uid}/local.loop-gateway`], { stdio: 'ignore' })
-      : spawnSync('launchctl', ['bootstrap', `gui/${uid}`, plist], { stdio: 'ignore' });
-    service = res.status === 0;
-  }
-  if (!service) {
-    const { openSync } = await import('node:fs');
-    const out = openSync(logFile, 'a');
-    const child = spawn(process.execPath, [path.join(serverDir, 'server.mjs')], {
-      cwd: serverDir,
-      detached: true,
-      stdio: ['ignore', out, out],
-      env: { ...env, LOOP_HUB_PORT: String(port) },
-    });
-    child.unref();
-  }
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline) {
-    if (await localLoopHealthy(fetchImpl, port)) {
-      log(service
-        ? `Loop runs on this computer now, and starts at each login (http://127.0.0.1:${port}/).`
-        : `Loop runs on this computer now (http://127.0.0.1:${port}/). After a restart of the computer, run \`loop start\`.`);
-      return { started: true, service };
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  throw new Error(`Loop did not start on port ${port}. Read ${logFile}, or set LOOP_HUB_PORT to a free port and run this command again.`);
-}
-
 async function fetchLocalConnectStatus(fetchImpl, localBase, env) {
   const cookie = await ownerCookie(fetchImpl, localBase, env).catch(() => '');
   const cliKey = await localCliKey(env);
@@ -1734,207 +3143,6 @@ async function fetchLocalConnectStatus(fetchImpl, localBase, env) {
     }
   }
   return null;
-}
-
-function summarizeImportSection(section) {
-  if (typeof section === 'number') return section > 0 ? [`${section}`] : [];
-  if (Array.isArray(section)) return section.length > 0 ? [`${section.length}`] : [];
-  if (!section || typeof section !== 'object') return [];
-  const parts = [];
-  for (const [key, val] of Object.entries(section)) {
-    if (typeof val === 'number' && val > 0) parts.push(`${key}: ${val}`);
-    else if (Array.isArray(val) && val.length > 0) parts.push(`${key}: ${val.length}`);
-  }
-  return parts;
-}
-
-function printImportSummary(log, data, dryRun) {
-  const prefix = dryRun ? '[dry-run] ' : '';
-  const importedParts = summarizeImportSection(data?.imported ?? data?.counts?.imported ?? data?.summary?.imported);
-  const skippedRaw = data?.skipped ?? data?.collisions ?? data?.counts?.skipped ?? data?.summary?.skipped;
-  const skippedParts = summarizeImportSection(skippedRaw);
-
-  if (importedParts.length > 0) {
-    log(`${prefix}Import to Loop Cloud (${dryRun ? 'would import' : 'imported'}): ${importedParts.join(', ')}`);
-  } else {
-    log(`${prefix}Import to Loop Cloud: no new items to import.`);
-  }
-
-  if (skippedParts.length > 0) {
-    log(`${prefix}Skipped collisions: ${skippedParts.join(', ')}`);
-    const collisionItems = Array.isArray(data?.collisions)
-      ? data.collisions
-      : Array.isArray(data?.skipped)
-        ? data.skipped
-        : [];
-    for (const item of collisionItems.slice(0, 20)) {
-      if (typeof item === 'string') {
-        log(`  - ${item}`);
-      } else if (item && typeof item === 'object') {
-        const label = item.key || item.name || item.id || item.slug || item.type || 'item';
-        const reason = item.reason || item.message || 'already exists in Loop Cloud';
-        log(`  - ${label}: ${reason}`);
-      }
-    }
-  }
-}
-
-/**
- * `loop pair <CODE> [--cloud <url>] [--name <device-name>] [--import] [--dry-run] [--port <port>] [--json]`
- * Pairs Local Loop Hub with Loop Cloud and optionally imports local data to Loop Cloud.
- */
-async function runPairCommand(opts, { fetchImpl, log, env, port, findPortOwner = () => null, home = os.homedir(), serverDir = null, loopHome = null, startImpl = null }) {
-  const usage = 'Usage: loop pair <CODE> [--cloud <url>] [--name <device-name>] [--import] [--dry-run] [--port <port>] [--start]';
-  const code = String(opts.rest[0] || '').trim();
-  if (!code) throw new Error(usage);
-
-  // --start: Loop must run on this computer before it can pair. The one-line installer uses it.
-  if (opts.startLocal && !opts.dryRun && serverDir) {
-    await (startImpl || ensureLocalLoopRuns)({ fetchImpl, log, env, port, home, serverDir, loopHome: loopHome || path.join(home, '.loop') });
-  }
-
-  const cloudUrl = String(opts.cloud || (opts.urlSpecified ? opts.url : DEFAULT_ORIGIN)).trim().replace(/\/+$/, '');
-  const deviceName = String(opts.name || os.hostname() || 'This Computer').trim();
-  const localBase = `http://127.0.0.1:${port}`;
-
-  // Pairing talks to the Local Loop: make sure that the program on its port is Loop before a sign-in goes there.
-  const localProbe = await probeLocalLoop(fetchImpl, port, { findOwner: findPortOwner });
-  if (localProbe.state === 'other') throw new Error(portConflictMessage(port, localProbe));
-
-  let cookie = '';
-  try {
-    cookie = await ownerCookie(fetchImpl, localBase, env);
-  } catch (err) {
-    throw new Error(err?.message || 'Owner sign-in failed.');
-  }
-  // The key file of the Loop on this computer proves that this command runs here. A Loop that started a
-  // moment ago writes it in its first seconds.
-  let cliKey = await localCliKey(env);
-  for (let waited = 0; !cliKey && !cookie && opts.startLocal && waited < 20; waited += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    cliKey = await localCliKey(env);
-  }
-  const authHeaders = {
-    'Content-Type': 'application/json',
-    ...(cookie ? { Cookie: cookie } : {}),
-    ...(cliKey ? { 'X-Loop-Local-Key': cliKey } : {}),
-  };
-
-  if (opts.dryRun) {
-    let importResult = null;
-    if (opts.importToCloud) {
-      let statusRes = null;
-      try {
-        statusRes = await fetchImpl(`${localBase}/api/local/connect/status`, { headers: authHeaders });
-      } catch {
-        throw new Error(
-          `Could not reach Local Loop Hub at ${localBase}. Start Local Loop with \`loop start\` (or pass \`--port <port>\`), then run \`loop pair\` again.`,
-        );
-      }
-      const statusData = await statusRes.json().catch(() => ({}));
-      if (statusRes.ok && (statusData?.linked || statusData?.paired)) {
-        const importRes = await fetchImpl(`${localBase}/api/local/connect/import-to-cloud`, {
-          method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify({ dryRun: true }),
-        });
-        const importData = await importRes.json().catch(() => ({}));
-        if (!importRes.ok) {
-          throw new Error(importData?.error || `Import preview failed (HTTP ${importRes.status}).`);
-        }
-        importResult = importData;
-      }
-    }
-    const out = {
-      ok: true,
-      dryRun: true,
-      pairing: { dryRun: true, wouldLink: true, cloudUrl, deviceName },
-      ...(importResult ? { import: importResult } : {}),
-    };
-    if (opts.json) {
-      log(JSON.stringify(out, null, 2));
-    } else {
-      log(`Dry run: would pair "${deviceName}" with Loop Cloud (${cloudUrl}). No changes were made.`);
-      if (importResult) {
-        printImportSummary(log, importResult, true);
-      } else if (opts.importToCloud) {
-        log('Dry run: pair first without --dry-run to preview the Loop Cloud import diff.');
-      }
-    }
-    return out;
-  }
-
-  let linkRes;
-  try {
-    linkRes = await fetchImpl(`${localBase}/api/local/connect/link`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({ cloudUrl, code, deviceName }),
-    });
-  } catch {
-    throw new Error(
-      `Could not reach Local Loop Hub at ${localBase}. Start Local Loop with \`loop start\` (or pass \`--port <port>\`), then run \`loop pair\` again.`,
-    );
-  }
-
-  const linkData = await linkRes.json().catch(() => ({}));
-  if (linkRes.status === 404) {
-    throw new Error(
-      `Local pairing endpoint (/api/local/connect/link) is unavailable at ${localBase}. Local Loop Hub may be running in hosted mode (LOOP_HOSTED=1). Restart Local Loop without LOOP_HOSTED=1 (or pass --port <port> for your local Loop Hub), then try again.`,
-    );
-  }
-  if (linkRes.status === 401 || linkRes.status === 403) {
-    throw new Error(
-      `${linkData?.error || 'Local Loop Hub refused pairing.'} Set LOOP_OWNER_PASSWORD or LOOP_OWNER_COOKIE if your local Loop Hub has a password.`,
-    );
-  }
-  if (!linkRes.ok) {
-    throw new Error(linkData?.error || `Pairing failed (HTTP ${linkRes.status}).`);
-  }
-
-  const pairedCloudUrl = String(linkData?.cloudUrl || cloudUrl).replace(/\/+$/, '');
-  const pairedDeviceName = String(linkData?.deviceName || deviceName);
-
-  let importResult = null;
-  if (opts.importToCloud || opts.dryRun) {
-    let importRes;
-    try {
-      importRes = await fetchImpl(`${localBase}/api/local/connect/import-to-cloud`, {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ dryRun: Boolean(opts.dryRun) }),
-      });
-    } catch {
-      throw new Error(`Paired with ${pairedCloudUrl}, but lost connection to Local Loop Hub at ${localBase} during import.`);
-    }
-    const importData = await importRes.json().catch(() => ({}));
-    if (importRes.status === 404) {
-      throw new Error(
-        `Paired with ${pairedCloudUrl}, but /api/local/connect/import-to-cloud is unavailable on ${localBase}. Update or restart Local Loop Hub to import local data.`,
-      );
-    }
-    if (!importRes.ok) {
-      throw new Error(importData?.error || `Import to Loop Cloud failed (HTTP ${importRes.status}).`);
-    }
-    importResult = importData;
-  }
-
-  const out = {
-    ok: true,
-    pairing: linkData,
-    ...(importResult ? { import: importResult } : {}),
-  };
-
-  if (opts.json) {
-    log(JSON.stringify(out, null, 2));
-  } else {
-    log(`Paired "${pairedDeviceName}" with Loop Cloud (${pairedCloudUrl}).`);
-    if (importResult) {
-      printImportSummary(log, importResult, Boolean(opts.dryRun));
-    }
-    log(`Next step: open ${pairedCloudUrl} and connect the agents of this computer there, or run \`loop connect\` here.`);
-  }
-  return out;
 }
 
 const HOOKABLE_AGENTS = Object.freeze(['claude-code', 'codex', 'antigravity', 'gemini']);
@@ -1969,9 +3177,30 @@ function isHostedEndpoint(mcpUrl) {
   }
 }
 
+const PAIRING_DISCONNECT_RE = /disconnected|revoked|401|unauthorized|removed/i;
+
+function pairingDisconnectError(connectStatus) {
+  if (!connectStatus || !(connectStatus.linked || connectStatus.paired)) return null;
+  const lastError = typeof connectStatus.lastError === 'string' ? connectStatus.lastError.trim() : '';
+  if (!lastError) return null;
+  if (PAIRING_DISCONNECT_RE.test(lastError) || connectStatus.connected === false) {
+    return lastError;
+  }
+  return null;
+}
+
+function isActivelyPaired(connectStatus) {
+  return Boolean(
+    connectStatus
+    && (connectStatus.linked || connectStatus.paired)
+    && connectStatus.cloudUrl
+    && !pairingDisconnectError(connectStatus),
+  );
+}
+
 // The origin of the Loop Cloud that the Local Loop on this computer is paired with, or null.
 function pairedCloudOrigin(connectStatus) {
-  if (!connectStatus || !(connectStatus.linked || connectStatus.paired) || !connectStatus.cloudUrl) return null;
+  if (!isActivelyPaired(connectStatus)) return null;
   try {
     return new URL(String(connectStatus.cloudUrl)).origin;
   } catch {
@@ -1989,6 +3218,8 @@ function pairedCloudOrigin(connectStatus) {
 async function agentFilesOwner({ mcpUrl, urlSource, env, port, fetchImpl, connectStatus = undefined }) {
   if (!isHostedEndpoint(mcpUrl)) return 'install';
   if (urlSource === 'paired') return 'install';
+  // A computer that is paired through the relay has no Loop of its own that serves the endpoint.
+  if (urlSource === 'relay') return 'release';
   const status = connectStatus === undefined
     ? await fetchLocalConnectStatus(fetchImpl, `http://127.0.0.1:${port}`, env)
     : connectStatus;
@@ -2010,6 +3241,7 @@ function configuredEndpoints(detected) {
 
 const ENDPOINT_SOURCE_TEXT = Object.freeze({
   flag: 'from --url',
+  relay: 'the Loop that this computer is paired with',
   paired: 'the Loop Cloud that this Local Loop is paired with',
   config: 'already in your agent configs',
   local: 'the Local Loop on this computer',
@@ -2017,6 +3249,7 @@ const ENDPOINT_SOURCE_TEXT = Object.freeze({
 
 /**
  * The MCP endpoint that a server name stands for when no --url is given:
+ *   0. `loop` on a computer whose relay is paired: the Loop that it is paired with (one Loop for each person).
  *   1. `loop` on a paired Local Loop: the paired Loop Cloud.
  *   2. The endpoint that the installed agents already have for the name, when they agree. (An entry for a
  *      Local Loop follows a stated port: --port or $LOOP_HUB_PORT.)
@@ -2025,12 +3258,16 @@ const ENDPOINT_SOURCE_TEXT = Object.freeze({
  * computer with `loop` on a hosted Loop and an unpaired Local Loop for development pointed every agent at
  * the development server. When the agents disagree, `url` is null and `candidates` lists what they have.
  */
-async function resolveLoopEndpoint({ serverName, home, env, port, portStated = false, fetchImpl, connectStatus = undefined }) {
+async function resolveLoopEndpoint({ serverName, home, env, port, portStated = false, fetchImpl, connectStatus = undefined, relayState = undefined }) {
   const localBase = `http://127.0.0.1:${port}`;
   // `connectStatus` in the result is the pairing state that this call read (undefined when it read none), so
   // the caller does not ask the Local Loop a second time.
   let status = connectStatus;
   if (serverName === 'loop') {
+    // The relay first, over its socket: it needs no port.
+    const relay = relayState === undefined ? await readRelayState({ home, env }) : relayState;
+    const relayOrigin = relay?.running && relay.linked ? cloudOriginOrNull(relay.cloudUrl) : null;
+    if (relayOrigin) return { url: `${relayOrigin}/mcp`, source: 'relay', candidates: [], connectStatus: status, relay };
     if (status === undefined) status = await fetchLocalConnectStatus(fetchImpl, localBase, env);
     if (pairedCloudOrigin(status)) {
       return { url: `${String(status.cloudUrl).replace(/\/+$/, '')}/mcp`, source: 'paired', candidates: [], connectStatus: status };
@@ -2061,17 +3298,14 @@ async function resolveLoopEndpoint({ serverName, home, env, port, portStated = f
 }
 
 /**
- * Makes sure that the released agent files of a hosted Loop (hook, session-start.json, skill) are on this
- * computer in `<LOOP_HOME>/agent-files`, for the origin of the endpoint. Downloads them (SHA-256 checked) when
- * they are missing, belong to another origin, or are older than the release. It never uses the files of a
- * checkout instead: those change with each edit and do not update themselves.
+ * Makes sure that the released loop skill of a hosted Loop is on this computer in
+ * `<LOOP_HOME>/agent-files`, for the origin of the endpoint. Downloads it (SHA-256 checked) when
+ * missing, from another origin, or older than the release.
  */
 async function ensureReleaseAgentFiles({ origin, home, env, fetchImpl, dryRun }) {
   const dir = releaseAgentFilesDir({ home, env });
-  const hookFile = path.join(dir, 'loop-hook.mjs');
   const skillFile = path.join(dir, 'skills', 'loop', 'SKILL.md');
   const onDisk = async () => ({
-    hook: await stat(hookFile).then((s) => s.isFile(), () => false),
     skill: await stat(skillFile).then((s) => s.isFile(), () => false),
   });
   let state = null;
@@ -2081,11 +3315,11 @@ async function ensureReleaseAgentFiles({ origin, home, env, fetchImpl, dryRun })
     state = null;
   }
   const before = await onDisk();
-  const usable = before.hook && before.skill && state?.origin === origin;
-  const base = { source: 'release', dir, origin, hookFile, release: state?.release || null };
+  const usable = before.skill && state?.origin === origin;
+  const base = { source: 'release', dir, origin, release: state?.release || null };
   const unreachable = (message) => (usable
     ? { ...base, ...before, ok: true, action: 'keep', warning: `Could not check ${origin} for newer agent files (${message}).` }
-    : { ...base, hook: false, skill: false, ok: false, action: 'error', error: `Could not get the Loop agent files from ${origin} (${message}).` });
+    : { ...base, skill: false, ok: false, action: 'error', error: `Could not get the Loop agent files from ${origin} (${message}).` });
 
   let check;
   try {
@@ -2095,9 +3329,9 @@ async function ensureReleaseAgentFiles({ origin, home, env, fetchImpl, dryRun })
   }
   const release = check.latestRelease || base.release;
   if (usable && !check.updateAvailable) return { ...base, ...before, ok: true, action: 'keep', release };
-  if (dryRun) return { ...base, hook: true, skill: true, ok: true, action: usable ? 'update' : 'download', release };
+  if (dryRun) return { ...base, skill: true, ok: true, action: usable ? 'update' : 'download', release };
   try {
-    await syncStandaloneAgentFiles({ baseOrigin: origin, home, env, fetchImpl, linkSkills: false, installHooks: false });
+    await syncStandaloneAgentFiles({ baseOrigin: origin, home, env, fetchImpl, linkSkills: false });
   } catch (err) {
     return unreachable(err?.message || String(err));
   }
@@ -2146,32 +3380,41 @@ function printInstallTable(log, rows, headers = ['AGENT', 'ACTION', 'PATH']) {
 
 /**
  * `loop install [--all] [--url <mcp-url>] [--name <server-name>] [--agents <a,b>] [--oauth] [--token <loop_...>] [--no-files] [--unify-scopes] [--force] [--dry-run] [--json] [--remove]`
- * One-call multi-agent installer for Loop MCP configs, canonical SKILL.md, and agent hooks.
+ * One-call multi-agent installer for Loop MCP configs and canonical SKILL.md.
  */
-async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portStated = false, activeDir, findPortOwner = () => null }) {
+async function runInstallCommand(opts, { fetchImpl, log, diag = log, tell = teller(log, false), home, env, port, portStated = false, activeDir, findPortOwner = () => null, urlSource: statedUrlSource = null }) {
   if (opts.help) {
-    log('Loop Install — configure Loop MCP, canonical skill, and hooks across local AI agents in one call.');
+    log('Loop Install — configure Loop MCP and canonical skill across local AI agents in one call.');
     log('');
     log('Usage: loop install [options]');
     log('  --all                       Target all detected installed agents (default when --agents is omitted)');
     log('  --url <mcp-url>             Loop MCP endpoint URL (preserves non-root paths; appends /mcp to origin).');
     log('                              Default: the paired Loop Cloud, else the URL that your agents already have');
     log('                              for this name, else the Local Loop. A default never moves an existing entry.');
-    log('  --name, --server-name <id>  MCP server key name (default: loop; non-loop names skip skills and hooks)');
+    log('  --name, --server-name <id>  MCP server key name (default: loop; non-loop names skip skills)');
     log('  --agents <a,b>              Comma-separated agent ids (e.g. muse,prime-agent,claude-code,codex,cursor,antigravity)');
     log('  --oauth                     Use OAuth MCP entries without a static token (default unless --token is set)');
     log('  --token <loop_...>          Write a static Loop bearer token instead of OAuth');
-    log('  --no-files                  Skip canonical SKILL.md and agent hook installation');
+    log('  --no-files                  Skip canonical SKILL.md installation');
     log('  --unify-scopes              Also update matching project-scoped MCP entries (e.g. Claude Code projects)');
     log('  --force                     Overwrite existing non-Loop skill files and rewrite unchanged MCP entries');
-    log('  --dry-run                   Preview planned MCP, skill, and hook changes without modifying files');
-    log('  --remove                    Remove the named server entry from targeted agents (for "loop": its hook and skill link too)');
+    log('  --dry-run                   Preview planned MCP and skill changes without modifying files');
+    log('  --remove                    Remove the named server entry from targeted agents (for "loop": its skill link too)');
+    log('                              This does not revoke the key of the agent: remove the agent in Loop for that.');
     log('  --port <port>               Local Loop port when auto-detecting URL (default: 8799 or $LOOP_HUB_PORT).');
     log('                              It moves an entry for a Local Loop to that port, never an entry for a hosted Loop.');
-    log('  --json                      Print machine-readable JSON output');
+    log('  --json                      Print the result as JSON on stdout: "ok", each agent under "mcp" with its');
+    log('                              action or error, and "warnings". Warnings as text go to stderr.');
     log('');
-    log('The skill and the hooks belong to "loop" only. A hosted Loop gives its released files (~/.loop/agent-files).');
-    log('A Local Loop, also one that is paired with Loop Cloud, gives the files of its own install.');
+    log('An unknown option, an option without its value, or an unknown agent id stops the command before it changes');
+    log('anything. The command exits with a status that is not 0 when an agent, the files or a hook failed.');
+    log('');
+    log(`Before Loop changes a settings file, it keeps a copy next to it: <file>.loop-backup-<time>. Only you can`);
+    log(`read the copy (it can hold keys), and Loop keeps the newest ${AGENT_CONFIG_BACKUP_KEEP} of each file. To go back, put a copy in`);
+    log('the place of the settings file.');
+    log('');
+    log('The skill belongs to "loop" only. A hosted Loop gives its released skill (~/.loop/agent-files).');
+    log('A Local Loop, also one that is paired with Loop Cloud, gives the skill of its own install.');
     log('Another name, such as loop-dev, adds only an MCP entry.');
     log('');
     log('Examples:');
@@ -2188,13 +3431,21 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
   const dryRun = Boolean(opts.dryRun);
   const oauth = remove ? false : !token;
   const requestedAgents = (!opts.all && Array.isArray(opts.agents) && opts.agents.length > 0) ? opts.agents : null;
+  // What needs the attention of the user. As text it goes to the terminal, or to stderr with --json; the JSON
+  // result has the same list, so a program does not need stderr.
+  const warnings = [];
+  const warnUser = (message) => {
+    warnings.push(message);
+    diag(`Warning: ${message}`);
+  };
 
   let mcpUrl = null;
   let urlSource = null;
   let connectStatus; // The pairing state of the Local Loop: undefined until something reads it.
   if (opts.urlSpecified) {
     mcpUrl = resolveInstallMcpUrl(opts.url);
-    urlSource = 'flag';
+    // 'relay': the caller paired this computer through the relay a moment ago and gives that Loop.
+    urlSource = statedUrlSource || 'flag';
   } else if (!remove) {
     const resolved = await resolveLoopEndpoint({ serverName, home, env, port, portStated, fetchImpl });
     connectStatus = resolved.connectStatus;
@@ -2208,6 +3459,7 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
   // An endpoint on this computer: the program on that port must be Loop. Another local program can hold the
   // port, and each agent would then get an entry that never works. An endpoint that nobody stated stops
   // here; one that the user stated or that the agents have already gets a warning.
+  let localDownFallback = false;
   if (mcpUrl && !remove) {
     let local = null;
     try {
@@ -2221,7 +3473,9 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
       if (probe.state === 'other') {
         const message = portConflictMessage(local, probe);
         if (urlSource === 'local') throw new Error(`${message} Nothing was changed.`);
-        log(`Warning: ${message}`);
+        warnUser(message);
+      } else if (probe.state === 'down' && urlSource === 'local') {
+        localDownFallback = true;
       }
     }
   }
@@ -2230,6 +3484,8 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
   let files = null;
   let skills = null;
   let hooks = null;
+  let skillFault = false;
+  let hookFault = false; // The hooks could not be changed at all: the command did not do all of its job.
 
   if (remove) {
     const detected = await detectInstallableAgents({ home, env, serverName });
@@ -2301,15 +3557,28 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
     // The SessionStart hook and the skill link belong to the entry named `loop`. Without that entry the
     // hook would tell each new session that Loop is connected, and to sign in to a server that is gone.
     if (serverName === 'loop' && !opts.noFiles) {
+      try {
+        skills = await uninstallCanonicalLoopSkill({
+          repoRoot: activeDir,
+          home,
+          env,
+          dryRun,
+          agents: requestedAgents,
+        });
+      } catch (err) {
+        skillFault = true;
+        warnUser(`could not remove the Loop skill links: ${err?.message || err}.`);
+      }
       const hookAgentIds = requestedAgents
         ? HOOKABLE_AGENTS.filter((id) => requestedAgents.includes(id))
         : [...HOOKABLE_AGENTS];
       if (hookAgentIds.length > 0) {
         try {
-          hooks = hookRows(await uninstallAgentHooks({ home, env, agents: hookAgentIds, dryRun }))
+          hooks = hookRows(await uninstallAgentHooks({ home, env, agents: hookAgentIds, dryRun, skill: false }))
             .map((row) => (row.status === 'unchanged' ? { ...row, reason: 'no Loop hook' } : row));
         } catch (err) {
-          log(`Warning: could not remove the Loop hook: ${err?.message || err}. Run \`loop hooks uninstall\`.`);
+          hookFault = true;
+          warnUser(`could not remove the Loop hook: ${err?.message || err}. Run \`loop hooks uninstall\`.`);
         }
       }
     }
@@ -2411,8 +3680,9 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
 
     }
 
-    // The skill and the hooks belong to `loop` only. Where they come from follows the endpoint, not the folder
-    // that this command runs from: a hosted Loop gives its released files, a Local Loop gives its own files.
+    // The skill belongs to `loop` only. Where it comes from follows the endpoint, not the folder
+    // that this command runs from: a hosted Loop gives its released skill, a Local Loop gives its own.
+    // Also silently strip any legacy Loop hook entries left over from older versions.
     const filesOwner = shouldSyncFiles
       ? await agentFilesOwner({ mcpUrl, urlSource, env, port, fetchImpl, connectStatus })
       : null;
@@ -2428,16 +3698,9 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
           source: 'release',
         });
       }
-      hooks = files.ok && files.hook && hookAgentIds.length > 0
-        ? hookRows(await installAgentHooks({
-            home,
-            env,
-            agents: hookAgentIds,
-            script: files.hookFile,
-            skill: false,
-            dryRun,
-          }))
-        : [];
+      if (!dryRun && hookAgentIds.length > 0) {
+        await uninstallAgentHooks({ home, env, agents: hookAgentIds, skill: false }).catch(() => {});
+      }
     } else if (filesOwner === 'install') {
       files = { source: 'install', dir: activeDir, ok: true, action: 'keep' };
       skills = await installCanonicalLoopSkill({
@@ -2447,22 +3710,20 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
         dryRun,
         force: opts.force,
       });
-      hooks = hookAgentIds.length > 0
-        ? hookRows(await installAgentHooks({
-            home,
-            env,
-            agents: hookAgentIds,
-            script: path.join(activeDir, 'hooks', 'loop-hook.mjs'),
-            skill: false,
-            dryRun,
-          }))
-        : [];
+      if (!dryRun && hookAgentIds.length > 0) {
+        await uninstallAgentHooks({ home, env, agents: hookAgentIds, skill: false }).catch(() => {});
+      }
     }
   }
 
   const hasMcpError = mcp.some((item) => item.ok === false || item.action === 'error');
   const hasHookError = Array.isArray(hooks) && hooks.some((h) => h.status === 'error');
-  const ok = !hasMcpError && !hasHookError && files?.ok !== false;
+  const hasSkillError = Boolean(
+    skillFault ||
+    skills?.canonicalAction === 'error' ||
+    (Array.isArray(skills?.targets) && skills.targets.some((t) => t.action === 'error')),
+  );
+  const ok = !hasMcpError && !hasHookError && !hookFault && !hasSkillError && files?.ok !== false;
 
   const out = {
     ok,
@@ -2476,10 +3737,24 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
     files,
     skills,
     hooks,
+    warnings,
+    // The Local Loop is the endpoint but does not run now: the entries work after `loop start`.
+    ...(localDownFallback ? { localLoopDown: true } : {}),
   };
 
   if (opts.json) {
     log(JSON.stringify(out, null, 2));
+    return out;
+  }
+
+  if (remove && !dryRun) {
+    const thing = serverName === 'loop' ? 'Loop' : serverName;
+    const gone = mcp.filter((m) => m.removed).map((m) => m.name);
+    if (gone.length) tell('ok', `${namesOf(gone)} ${gone.length === 1 ? 'does' : 'do'} not use ${thing} now.`);
+    else if (ok) tell('news', `No agent on this computer uses ${thing}.`);
+    for (const m of mcp.filter((item) => item.error)) tell('warn', `Loop could not change ${m.name}: ${m.error}`);
+    for (const h of (hooks || []).filter((row) => row.status === 'error')) tell('warn', `Loop could not change ${h.file}${h.reason ? `: ${h.reason}` : ''}`);
+    if (gone.length && serverName === 'loop') tell('more', 'Your apps, notes and secrets stay in your Loop.');
     return out;
   }
 
@@ -2489,17 +3764,21 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
   log(title);
   log(`Server:  ${serverName}`);
   if (mcpUrl) log(`URL:     ${mcpUrl}${ENDPOINT_SOURCE_TEXT[urlSource] ? `  (${ENDPOINT_SOURCE_TEXT[urlSource]})` : ''}`);
+  if (localDownFallback) {
+    const hostedHintOrigin = String(env?.LOOP_ORIGIN || DEFAULT_ORIGIN).replace(/\/+$/, '');
+    log(`Note:    Local Loop is not running. To connect to Hosted Loop instead, run \`loop add --url ${hostedHintOrigin}\`; or start Local Loop with \`loop start\`.`);
+  }
   if (!remove) {
     log(`Auth:    ${oauth ? 'OAuth (zero-prompt setup)' : 'Bearer token'}`);
     if (serverName !== 'loop') {
-      log(`Files:   skipped (non-default server "${serverName}" leaves Production loop skills and hooks untouched)`);
+      log(`Files:   skipped (non-default server "${serverName}" leaves Production loop skill untouched)`);
     } else if (opts.noFiles) {
       log('Files:   skipped (--no-files)');
     } else if (files?.source === 'release') {
       const state = files.ok ? `${files.release || 'release unknown'}, ${files.action}` : 'not available';
       log(`Files:   released by ${files.origin}, in ${files.dir} (${state})`);
       if (files.warning) log(`         Note: ${files.warning}`);
-      if (files.error) log(`         ERROR: ${files.error} The skill and the hooks were left as they are.`);
+      if (files.error) log(`         ERROR: ${files.error} The skill was left as it is.`);
     } else if (files?.source === 'install') {
       log(`Files:   this Loop install (${files.dir})`);
     }
@@ -2553,7 +3832,7 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
 
   if (Array.isArray(hooks) && hooks.length > 0) {
     log('');
-    log('Hooks:');
+    log('Legacy hooks cleaned:');
     printInstallTable(
       log,
       hooks.map((h) => ({
@@ -2565,16 +3844,9 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
     );
   }
 
-  if (!dryRun && !remove && Array.isArray(hooks) && hooks.some((h) => h.id === 'codex' && h.status === 'updated')) {
-    log('  Codex asks you to review changed hooks the next time it starts. Approve the Loop hook there.');
-  }
-
   log('');
   if (dryRun) {
     log('Dry run only — no files were changed. Run without --dry-run to apply.');
-  } else if (remove) {
-    const removedCount = mcp.filter((m) => m.removed).length;
-    log(`Done. Removed "${serverName}" from ${removedCount} ${removedCount === 1 ? 'agent' : 'agents'}.`);
   } else {
     const configuredCount = mcp.filter((m) => m.ok !== false && m.action !== 'skip').length;
     log(`Done. Configured ${configuredCount} ${configuredCount === 1 ? 'agent' : 'agents'} for "${serverName}" (${mcpUrl}). Restart open agents to load changes.`);
@@ -2582,17 +3854,23 @@ async function runInstallCommand(opts, { fetchImpl, log, home, env, port, portSt
   return out;
 }
 
-const isMain = (() => {
-  if (!process.argv[1]) return false;
-  try {
-    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
-  } catch {
-    return import.meta.url === pathToFileURL(process.argv[1]).href;
-  }
-})();
+const isMain = isMainModule(import.meta.url);
+export async function main() {
+  const res = await runLoopCli();
+  const code = exitCodeForCliResult(res);
+  if (code !== 0 && !process.exitCode) process.exitCode = code;
+}
+
 if (isMain) {
-  runLoopCli().catch((err) => {
-    console.error(`Error: ${err?.message || err}`);
-    process.exit(1);
+  // The same rule as scripts/loop.mjs, the entry of the installed command.
+  runLoopCli().then((res) => {
+    const code = exitCodeForCliResult(res);
+    if (code !== 0 && !process.exitCode) process.exitCode = code;
+  }).catch((err) => {
+    const message = String(err?.message || err);
+    console.error(`Error: ${message}`);
+    // With --json, stdout is JSON in each case: a thrown error is a JSON result there too.
+    if (parseLoopCliArgs(process.argv.slice(2)).json !== true) process.exit(1);
+    process.stdout.write(`${JSON.stringify({ ok: false, error: message }, null, 2)}\n`, () => process.exit(1));
   });
 }

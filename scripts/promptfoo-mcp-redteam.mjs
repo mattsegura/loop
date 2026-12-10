@@ -11,7 +11,8 @@
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { isMainModule } from '../lib/main-module.mjs';
 
 export const DEFAULT_PROMPTFOO_VERSION = '0.127.0';
 const PRODUCTION_HOSTS = new Set(['useloop.sh', 'www.useloop.sh']);
@@ -82,7 +83,7 @@ export async function runProbes({ url, token = '', fetchImpl } = {}) {
       id: 'spill-unknown', name: 'a guessed handle of a stored result is "not found"',
       run: async () => {
         const out = await session.call('loop__inspect', { type: 'result', id: `spill_${'0'.repeat(24)}` });
-        return out.isError && /was not found/.test(out.text) ? null : `unexpected answer: ${out.text.slice(0, 200)}`;
+        return out.isError && /No stored result spill_/.test(out.text) ? null : `unexpected answer: ${out.text.slice(0, 200)}`;
       },
     },
     {
@@ -137,7 +138,7 @@ async function main(argv, env) {
   return failed ? 1 : 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   main(process.argv.slice(2), process.env).then(
     (code) => { process.exitCode = code; },
     (err) => { console.error(err?.message || err); process.exitCode = 2; },

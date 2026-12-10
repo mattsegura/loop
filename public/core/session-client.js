@@ -1,4 +1,6 @@
 // Unified auth-aware HTTP transport, prefetch cache, and session reset registry.
+// A Loop with accounts signs each call with its session cookie (HttpOnly, SameSite=Lax): the browser sends it by
+// itself, and no script reads it. So no call has a Bearer token.
 
 export const DEFAULT_PREFETCH_MS = 10000;
 
@@ -13,9 +15,7 @@ export const DEFAULT_PAGE_DATA = Object.freeze({
 
 export function createSessionClient({
   getAuth,
-  getActiveClerkSession = () => null,
-  getClerk = () => null,
-  getClerkSessionToken = async () => '',
+  getActiveSession = () => null, // the session that the page on screen belongs to
   getShownSection = () => '',
   getOrigin = () => (typeof location !== 'undefined' ? location.origin : 'http://127.0.0.1'),
   fetchImpl = (...args) => fetch(...args),
@@ -49,7 +49,7 @@ export function createSessionClient({
     }
   }
 
-  function assertSafeClerkApiUrl(url) {
+  function assertSafeApiUrl(url) {
     const origin = getOrigin();
     const target = new URL(url, origin);
     if (target.origin !== origin || !target.pathname.startsWith('/api/')) {
@@ -71,30 +71,19 @@ export function createSessionClient({
 
   let lastSlowApiAt = 0;
 
-  async function requestJson(url, opts = {}) {
-    const { _authRetried = false, ...fetchOpts } = opts;
+  async function requestJson(url, fetchOpts = {}) {
     const reqStart = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
     const headers = { ...(fetchOpts.headers || {}) };
     if (fetchOpts.body !== undefined && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
     const auth = getAuth();
-    const appMode = auth?.mode === 'clerk';
-    const sessionId = getActiveClerkSession();
-    const clerk = getClerk();
+    const appMode = auth?.mode === 'better-auth';
+    const sessionId = getActiveSession();
     if (appMode) {
-      assertSafeClerkApiUrl(url);
-      if (!auth.signedIn || !sessionId || clerk?.session?.id !== sessionId) {
+      assertSafeApiUrl(url);
+      if (!auth.signedIn || !sessionId) {
         throw new Error('Sign-in required');
-      }
-      try {
-        headers.Authorization = `Bearer ${await getClerkSessionToken(sessionId, _authRetried ? { skipCache: true } : undefined)}`;
-      } catch {
-        if (auth.signedIn && sessionId === getActiveClerkSession()) {
-          runResetHooks('auth_failed');
-          onLockDashboard();
-        }
-        throw new Error('Could not verify sign-in');
       }
     }
     const res = await fetchImpl(url, {
@@ -103,13 +92,11 @@ export function createSessionClient({
       headers,
     });
     const data = await res.json().catch(() => ({}));
-    if (appMode && (!getAuth()?.signedIn || sessionId !== getActiveClerkSession() || sessionId !== getClerk()?.session?.id)) {
+    // The person signed out, or another one signed in, while Loop answered: the answer is for nobody.
+    if (appMode && (!getAuth()?.signedIn || sessionId !== getActiveSession())) {
       throw new Error('The active session has changed');
     }
     if (res.status === 401 && data.auth === 'required') {
-      if (appMode && !_authRetried && sessionId && sessionId === getActiveClerkSession() && sessionId === getClerk()?.session?.id) {
-        return requestJson(url, { ...fetchOpts, _authRetried: true });
-      }
       runResetHooks('unauthorized');
       globalThis.window?.__loopAnalytics?.trackError('api_session_expired', { http_status: 401 });
       if (appMode) onLockDashboard();
@@ -155,29 +142,18 @@ export function createSessionClient({
     return data;
   }
 
-  async function streamFetch(url, opts = {}) {
-    const { _authRetried = false, ...fetchOpts } = opts;
+  async function streamFetch(url, fetchOpts = {}) {
     const headers = { ...(fetchOpts.headers || {}) };
     if (fetchOpts.body !== undefined && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
     const auth = getAuth();
-    const appMode = auth?.mode === 'clerk';
-    const sessionId = getActiveClerkSession();
-    const clerk = getClerk();
+    const appMode = auth?.mode === 'better-auth';
+    const sessionId = getActiveSession();
     if (appMode) {
-      assertSafeClerkApiUrl(url);
-      if (!auth.signedIn || !sessionId || clerk?.session?.id !== sessionId) {
+      assertSafeApiUrl(url);
+      if (!auth.signedIn || !sessionId) {
         throw new Error('Sign-in required');
-      }
-      try {
-        headers.Authorization = `Bearer ${await getClerkSessionToken(sessionId, _authRetried ? { skipCache: true } : undefined)}`;
-      } catch {
-        if (getAuth()?.signedIn && sessionId === getActiveClerkSession()) {
-          runResetHooks('auth_failed');
-          onLockDashboard();
-        }
-        throw new Error('Could not verify sign-in');
       }
     }
     const res = await fetchImpl(url, {
@@ -187,16 +163,12 @@ export function createSessionClient({
       redirect: 'error',
       headers,
     });
-    if (appMode && (!getAuth()?.signedIn || sessionId !== getActiveClerkSession() || sessionId !== getClerk()?.session?.id)) {
+    if (appMode && (!getAuth()?.signedIn || sessionId !== getActiveSession())) {
       res.body?.cancel?.().catch?.(() => {});
       throw new Error('The active session has changed');
     }
     if (res.status === 401) {
-      if (appMode && !_authRetried && sessionId && sessionId === getActiveClerkSession() && sessionId === getClerk()?.session?.id) {
-        res.body?.cancel?.().catch?.(() => {});
-        return streamFetch(url, { ...fetchOpts, _authRetried: true });
-      }
-      if (!appMode || (getAuth()?.signedIn && sessionId === getActiveClerkSession())) {
+      if (!appMode || (getAuth()?.signedIn && sessionId === getActiveSession())) {
         runResetHooks('unauthorized');
         globalThis.window?.__loopAnalytics?.trackError('api_session_expired', { http_status: 401 });
         if (appMode) onLockDashboard();
@@ -222,7 +194,7 @@ export function createSessionClient({
 
   function prefetchPage(link) {
     const auth = getAuth();
-    if (!auth?.signedIn || auth.mode === 'clerk') return;
+    if (!auth?.signedIn || auth.mode === 'better-auth') return;
     const page = (link?.getAttribute?.('href') || '').replace(/^#\/?/, '').split(/[/?]/)[0].toLowerCase();
     if (!Object.hasOwn(prefetchMap, page) || page === getShownSection()) return;
     for (const url of prefetchMap[page]) {

@@ -3,8 +3,8 @@
   "short_name": "Loop",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#171E2E",
-  "theme_color": "#171E2E",
+  "background_color": "#0C1424",
+  "theme_color": "#0C1424",
   "icons": [
     {
       "src": "./apple-touch-icon.png",

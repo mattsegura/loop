@@ -3,38 +3,26 @@
 // functions of it that are tested here are cut out of its source and run alone.
 
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { parseHTML } from 'linkedom';
 
-import { initCommandPalette } from '../public/components/command-palette.js';
-
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (file) => readFile(path.join(ROOT, file), 'utf8');
 const APP = await read('public/app.js');
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-// One top-level function or object of app.js, as source.
-function declaration(name) {
-  const fn = APP.indexOf(`\nfunction ${name}(`);
-  if (fn >= 0) return APP.slice(fn + 1, APP.indexOf('\n}\n', fn) + 2);
-  const obj = APP.indexOf(`\nconst ${name} = {`);
-  assert.ok(obj >= 0, `public/app.js has a top-level ${name}`);
-  const lineEnd = APP.indexOf('\n', obj + 1);
-  if (APP.slice(obj + 1, lineEnd).trimEnd().endsWith('};')) {
-    return APP.slice(obj + 1, lineEnd).replace(/^const/, 'var');
-  }
-  return APP.slice(obj + 1, APP.indexOf('\n};\n', obj) + 3).replace(/^const/, 'var');
-}
-
-function appContext(names, globals) {
-  const context = vm.createContext({ ...globals });
-  for (const name of names) vm.runInContext(declaration(name), context);
-  return context;
+// Top-level functions and objects of app.js, by name.
+function fromApp(names, globals = {}) {
+  const source = names.map((name) => {
+    const found = new RegExp(`^(?:async function|function|const) ${name}\\b(?:.*;$|[^]*?^\\};?$)`, 'm').exec(APP);
+    assert.ok(found, `public/app.js has a top-level ${name}`);
+    return found[0];
+  });
+  return vm.runInNewContext(`${source.join('\n')}\n({ ${names.join(', ')} })`, { URLSearchParams, ...globals });
 }
 
 async function withDom(html, fn) {
@@ -94,75 +82,81 @@ async function withDom(html, fn) {
 
 // ── Routes ────────────────────────────────────────────────────────────────────
 
+const { readRoute, movedTo } = fromApp(['HOME', 'AGENTS', 'PAGES', 'MOVED', 'SETTING', 'safeDecode', 'readRoute', 'movedSetting', 'movedTo']);
+
+// The page of an address. One of an earlier version of Loop has a new address.
 function route(hash) {
-  const context = appContext(['PAGES', 'LEGACY_ROUTES', 'LEGACY_PARTS', 'legacyHash', 'parseRoute'], {
-    URLSearchParams,
-    location: { hash, search: '', pathname: '/' },
-  });
-  return vm.runInContext('parseRoute()', context);
+  const at = readRoute(hash);
+  const moved = movedTo(at);
+  return moved ? route(moved) : at;
 }
 
-test('revamp pages and legacy bookmarks resolve to the 5 top-level sections', () => {
+test('the pages and the bookmarks of earlier versions lead to a page', () => {
   for (const [hash, section] of [
     ['#home', 'home'],
-    ['#profiles', 'profiles'],
+    ['#agents', 'agents'],
     ['#profiles/work', 'profiles'],
     ['#skills', 'skills'],
     ['#memory', 'memory'],
     ['#vault', 'vault'],
     ['#settings?tab=security', 'settings'],
     ['#install=v1.abc_123', 'install'],
-    // Legacy addresses route to their replacement page cleanly.
-    ['#library', 'profiles'],
-    ['#library/projects', 'profiles'],
+    // Earlier versions.
+    ['#profiles', 'agents'],
+    ['#library', 'agents'],
+    ['#library/projects', 'agents'],
     ['#library/memories', 'memory'],
     ['#library/skills?q=brief', 'skills'],
-    ['#knowledge', 'profiles'],
+    ['#knowledge', 'agents'],
     ['#knowledge?focus=mem_1', 'memory'],
-    ['#brain', 'profiles'],
+    ['#brain', 'agents'],
     ['#saved', 'home'],
     ['#files', 'home'],
     ['#tasks', 'home'],
     ['#schedules', 'home'],
   ]) {
-    const got = route(hash);
-    assert.equal(got.section, section, hash);
+    assert.equal(route(hash).section, section, hash);
   }
   assert.equal(route('#library/skills?q=brief').params.get('q'), 'brief');
-  assert.equal(route('#install=v1.AbC_123').installLink, 'v1.AbC_123');
+  assert.equal(route('#knowledge?focus=mem_1').params.get('focus'), 'mem_1');
+  assert.equal(route('#install=v1.AbC_123').link, 'v1.AbC_123');
 });
 
-test('an empty address is Home, and an unknown one is "Page not found" with a way Home', () => {
+test('an empty address is Home, and an unknown one is "This page is not here" with a way Home', async () => {
   assert.equal(route('').section, 'home');
   assert.equal(route('#').section, 'home');
   assert.equal(route('#main').section, 'home', 'the skip link is not a page');
   assert.equal(route('#does-not-exist').section, 'notfound');
   assert.equal(route('#loop').section, 'home');
-  assert.equal(route('#approvals?id=a1').section, 'home');
+  assert.equal(route('#approvals?id=a1').section, 'approvals');
   assert.equal(route('#settings?tab=security').section, 'settings');
 
-  const root = {};
-  vm.runInContext('renderNotFound(root)', appContext(['renderNotFound'], { root }));
-  assert.match(root.innerHTML, /Page not found/);
-  assert.match(root.innerHTML, /href="#home">Go to Home</);
+  await withDom('', async () => {
+    const view = {};
+    fromApp(['says', 'notHere'], await import('../public/ui/kit.js')).notHere(view);
+    assert.match(view.innerHTML, /This page is not here/);
+    assert.match(view.innerHTML, /href="#home"[^>]*>Go to Home</);
+  });
 });
 
-test('#settings?tab=security, tab=computers, and tab=plan name vault, agents, and billing (routing removed)', async () => {
-  await withDom('', async () => {
-    const { settingsTabId, SETTINGS_TABS } = await import('../public/views/settings-view.js');
-    assert.equal(SETTINGS_TABS.some((t) => t.id === 'routing'), false);
-    assert.equal(settingsTabId('security'), 'vault');
-    assert.equal(settingsTabId('vault'), 'vault');
-    assert.equal(settingsTabId('computers'), 'agents');
-    assert.equal(settingsTabId('agents'), 'agents');
-    assert.equal(settingsTabId('defaults'), 'general');
-    assert.equal(settingsTabId('routing'), 'general');
-    assert.equal(settingsTabId('plan'), 'billing');
-    assert.equal(settingsTabId('billing'), 'billing');
-    assert.equal(settingsTabId('team'), 'people');
-    assert.equal(settingsTabId('constructor'), 'general');
-    assert.equal(settingsTabId('nope'), 'general');
-  });
+test('#settings?tab=… leads to the page that has that part now (routing removed)', () => {
+  for (const [tab, page] of [
+    ['security', '#settings/pin'],
+    ['vault', '#vault'],
+    ['computers', '#agents/computers'],
+    ['agents', '#agents'],
+    ['defaults', '#profiles/all'],
+    ['routing', '#profiles/all'],
+    ['plan', '#settings/plan'],
+    ['billing', '#settings/plan'],
+    ['team', '#settings/people'],
+    ['general', '#settings'],
+    // No row has these names: Settings opens with all rows closed.
+    ['constructor', '#settings/constructor'],
+    ['nope', '#settings/nope'],
+  ]) {
+    assert.equal(movedTo(readRoute(`#settings?tab=${tab}`)), page, tab);
+  }
 });
 
 // ── Navigation ────────────────────────────────────────────────────────────────
@@ -177,173 +171,185 @@ test('the logo stays on Home and the top bar has no Ask Loop tab', async () => {
 
 // ── Messages ──────────────────────────────────────────────────────────────────
 
-test('an error message stays until it is closed; other messages go away by themselves', async () => {
-  await withDom('<div id="toast" class="toast"></div>', async ({ document }) => {
-    const delays = [];
-    const context = appContext(['clearToast', 'toast'], {
-      document,
-      setTimeout: (fn, ms) => delays.push({ fn, ms }),
-      clearTimeout() {},
-    });
-    const run = (code) => vm.runInContext(code, context);
+test('an error message stays until it is closed; other messages go away by themselves', async (t) => {
+  await withDom('<div id="toast"></div>', async ({ document }) => {
+    const { toast, pageTurned } = await import('../public/ui/shell.js');
     const el = document.getElementById('toast');
+    const delays = [];
+    globalThis.setTimeout = (fn, ms) => delays.push({ fn, ms });
 
-    run("toast('Saved.', 'ok')");
-    assert.deepEqual(delays.map((d) => d.ms), [2800]);
+    toast('Saved.');
+    assert.deepEqual(delays.map((d) => d.ms), [6000]);
     delays[0].fn();
     assert.ok(!el.classList.contains('show'));
 
-    run("toast('It failed.', 'err')");
+    toast('It failed.', { kind: 'err' });
     assert.equal(delays.length, 1, 'no timer for an error');
     assert.ok(el.classList.contains('show'));
     assert.equal(el.getAttribute('aria-live'), 'assertive');
-    run('clearToast({ keepErrors: true })'); // a change of page
+    const later = Date.now() + 60_000;
+    t.mock.method(Date, 'now', () => later);
+    pageTurned(); // a change of page
     assert.ok(el.classList.contains('show'));
-    el.querySelector('.toast-x[aria-label="Dismiss"]').click();
+    el.querySelector('button[aria-label="Close this message"]').click();
     assert.ok(!el.classList.contains('show'));
-    assert.equal(el.querySelector('.toast-x'), null);
   });
 });
 
 // ── Copy ──────────────────────────────────────────────────────────────────────
 
-test('the connection and settings screens say "this computer", not "this Mac"', async () => {
-  for (const file of ['public/connection-popup.js', 'public/views/settings-view.js']) {
-    const shown = (await read(file)).split('\n').filter((line) => !line.trim().startsWith('//')).join('\n');
-    assert.doesNotMatch(shown, /this Mac\b/i, file);
+test('the pages say "This Mac" only on a Mac, and "this computer" on another one', async () => {
+  for (const file of await readdir(path.join(ROOT, 'public/ui'))) {
+    if (!file.endsWith('.js')) continue;
+    const shown = (await read(`public/ui/${file}`)).replace(/\/\*[^]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '');
+    for (const line of shown.split('\n').filter((one) => /\bthis Mac\b/i.test(one))) {
+      assert.match(line, /(\/Mac\w*\/i?\.test\([^)]*\)|\bMAC) \? '(On )?This Mac' : /, `${file}: ${line.trim()}`);
+    }
   }
 });
 
-test('the add connection form renders profile assignment when profiles exist', async () => {
-  await withDom('<main></main>', async ({ document }) => {
-    const { openAddConnectionPopup, closeConnectionPopup } = await import('../public/connection-popup.js');
-    const ctx = {
-      esc,
+test('the form for an own app asks who can use it, and the app goes into that profile', async () => {
+  await withDom('<main></main>', async ({ window, document }) => {
+    const { default: own } = await import('../public/ui/add-own.js');
+    const root = document.querySelector('main');
+    const overview = { mcps: [], agentKeys: [], profileRecords: [{ id: 'proj-b', name: 'Project B' }] };
+    const sent = [];
+    const ui = {
+      title() {},
+      load: async () => overview,
+      peek: () => overview,
+      fresh: async () => overview,
+      go() {},
       toast() {},
-      auth: { mode: 'local' },
-      api: async (url) => (url === '/api/profiles' ? { profiles: [{ id: 'proj-b', name: 'Project B' }] } : { mcps: [] }),
+      send: async (method, url, body) => {
+        if (url === '/api/mcps/probe') return { status: 'api_key' };
+        sent.push({ url, profiles: body.profiles });
+        return { mcp: { id: 'acme' } };
+      },
+    };
+    const page = await own(root, ui);
+    const say = (name, type, value) => {
+      const field = root.querySelector(`[name="${name}"]`);
+      Object.defineProperty(field, 'value', { configurable: true, writable: true, value });
+      field.dispatchEvent(new window.Event(type, { bubbles: true }));
     };
     try {
-      await openAddConnectionPopup(ctx, { tab: 'add', profile: 'proj-b' });
-      const text = document.body.textContent;
-      assert.match(text, /Cancel/, 'add: the form is on screen');
-      assert.match(text, /Profiles \(optional\)/, 'add: shows Profiles selector');
-      assert.match(text, /Project B/, 'add: shows active profile');
-      closeConnectionPopup({ immediate: true, quiet: true });
+      assert.match(root.textContent, /Who can use it/);
+      assert.deepEqual([...root.querySelectorAll('select[name="profile"] option')].map((o) => [o.getAttribute('value'), o.textContent]), [['all', 'General'], ['proj-b', 'General and Project B']]);
+      say('text', 'input', 'https://mcp.acme.com');
+      say('key', 'input', 'a-key');
+      say('profile', 'change', 'proj-b');
+      root.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+      await settle();
+      assert.deepEqual(sent, [{ url: '/api/mcps', profiles: ['all', 'proj-b'] }]);
     } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
+      page.destroy();
     }
   });
 });
 
 // ── Search ────────────────────────────────────────────────────────────────────
 
-test('the palette opens from the top bar and navigates to #skills', async () => {
+test('the + of the menu leads to one field that finds a page and a skill, and opens them', async () => {
   const html = await read('public/index.html');
-  await withDom(html.slice(html.indexOf('<header'), html.indexOf('</header>') + 9), async ({ document }) => {
-    const went = [];
-    const palette = initCommandPalette({ getSources: async () => [], navigate: (href) => went.push(href), onAction() {} });
-    await palette.open();
-    [...document.querySelectorAll('.cmdk-row')].find((row) => row.querySelector('.cmdk-t').textContent === 'Skills').click();
-    assert.deepEqual(went, ['#skills']);
-    palette.destroy();
+  await withDom(html.slice(html.indexOf('<header'), html.indexOf('<noscript>')), async ({ document }) => {
+    assert.equal(document.getElementById('nav-add').getAttribute('href'), '#add');
 
-    const { createDashboardEventsController } = await import('../public/views/dashboard-events.js');
-    const events = createDashboardEventsController({
-      auth: { signedIn: true },
-      api: async (url) => (url === '/api/skills' ? { skills: [{ id: 'brief', name: 'Launch brief' }] } : {}),
-    });
-    const wired = events.initDashboardCommandPalette();
-    await wired.open();
-    await settle();
-    [...document.querySelectorAll('.cmdk-row')].find((row) => row.textContent.includes('Launch brief')).click();
-    assert.equal(location.hash, '#skills/brief');
-    wired.destroy();
+    const { default: ask } = await import('../public/ui/add-ask.js');
+    const answers = { '/api/overview': { mcps: [], agentKeys: [] }, '/api/catalog': { items: [] }, '/api/skills': { skills: [{ id: 'brief', name: 'Launch brief' }] } };
+    const went = [];
+    const ui = {
+      peek: (url) => answers[url],
+      load: async (url, fn) => fn(answers[url] || {}),
+      onThisMac: () => false,
+      go: (href) => went.push(href),
+      toast() {},
+    };
+    for (const [typed, href] of [['Skills', '#skills'], ['launch brief', '#skills/brief']]) {
+      const root = document.createElement('div');
+      document.getElementById('main').replaceChildren(root);
+      await ask(root, ui, { params: new URLSearchParams({ q: typed }) });
+      await settle();
+      root.querySelector('[data-act="pick"]').click();
+      await settle();
+      assert.deepEqual(went.splice(0), [href], typed);
+    }
   });
 });
 
 // ── Live updates ──────────────────────────────────────────────────────────────
 
-test('a data change waits to redraw while the owner is in a field', async () => {
-  await withDom('<textarea></textarea><div contenteditable="true"></div><select></select><button></button>', async ({ document }) => {
-    const { createDashboardEventsController } = await import('../public/views/dashboard-events.js');
-    const listeners = {};
-    Object.defineProperty(globalThis, 'EventSource', {
-      configurable: true,
-      writable: true,
-      value: class {
-        addEventListener(name, fn) { listeners[name] = fn; }
-        close() {}
-      },
-    });
-    let draws = 0;
-    let shown = 'vault';
-    const events = createDashboardEventsController({
-      auth: { signedIn: true },
-      render: () => { draws += 1; },
-      uiState: {},
-      clearPrefetch() {},
-      getOAuthFinishing: () => false,
-      getShownSection: () => shown,
-    });
-    events.syncDashboardEvents();
-    events.startDeferredRefreshListeners();
-    for (const selector of ['textarea', '[contenteditable]', 'select']) {
-      document.querySelector(selector).focus();
-      listeners.reload({ data: '{"kind":"vault"}' });
-      assert.equal(draws, 0, selector);
-    }
-    document.querySelector('button').focus();
-    document.dispatchEvent(new Event('focusout'));
-    await new Promise((resolve) => setTimeout(resolve, 320));
-    assert.equal(draws, 1, 'the held update is drawn once the field is left');
-    listeners.reload({ data: '{}' });
-    assert.equal(draws, 2);
-    shown = 'welcome';
-    listeners.reload({ data: '{}' });
-    assert.equal(draws, 2, 'the setup is not drawn again: that loses the click on Continue that made the change');
+test('a data change leaves a field alone while the owner is in it, and a new version of Loop waits', async () => {
+  await withDom('<main></main>', async ({ document, focused }) => {
+    const { h, paint } = await import('../public/ui/kit.js');
+    const main = document.querySelector('main');
+    const draw = (secrets) => paint(main, h`<p>${secrets} secrets</p><textarea name="note"></textarea><button type="button">Save</button>`);
+    draw(1);
+    const [field, button] = [main.querySelector('textarea'), main.querySelector('button')];
+    field.focus();
+    field.value = 'Half a sent';
+    draw(2);
+    assert.match(main.textContent, /2 secrets/);
+    assert.equal(main.querySelector('textarea'), field);
+    assert.equal(focused(), field);
+    assert.equal(field.value, 'Half a sent');
+    assert.equal(main.querySelector('button'), button, 'a click that made the change is not lost');
+
+    const { isBusy } = fromApp(['isBusy'], { document, current: null });
+    assert.equal(isBusy(), true, 'no reload of the page now');
+    button.focus();
+    assert.equal(isBusy(), false);
   });
 });
 
 // ── Inline dialogs ────────────────────────────────────────────────────────────
 
-test('an inline dialog keeps its dialog name and gives the focus back to its opener', async () => {
-  await withDom('<main><div class="view"><div class="ctl-scroll"><div class="row"><button id="opener">Open</button></div></div></div></main>', async ({ document, focused }) => {
-    await import('../public/inline-expand.js?dialog-test');
+test('a question in place keeps its dialog name and gives the focus back to its opener', async () => {
+  await withDom('<main><div class="P"><button id="opener">Remove</button></div></main>', async ({ window, document, focused }) => {
+    globalThis.matchMedia = () => ({ matches: true }); // no motion: what closes is gone at once
+    const { confirmIn } = await import('../public/ui/kit.js?dialog-test');
     const opener = document.getElementById('opener');
-    opener.focus();
-    const dialog = document.createElement('dialog');
-    dialog.dataset.modal = '';
-    dialog.innerHTML = '<h3>Add a secret</h3><input>';
-    document.body.appendChild(dialog);
-    dialog.showModal();
-    assert.equal(dialog.getAttribute('role'), 'dialog');
-    assert.equal(document.getElementById(dialog.getAttribute('aria-labelledby')).textContent, 'Add a secret');
-    dialog.querySelector('input').focus();
-    dialog.close();
-    assert.equal(focused(), opener);
+    for (const close of ['button', 'Escape']) {
+      opener.focus();
+      const answer = confirmIn(document.querySelector('.P'), { text: 'Remove Slack?' });
+      const dialog = document.querySelector('[role="alertdialog"]');
+      assert.equal(dialog.getAttribute('aria-label'), 'Remove Slack?');
+      const no = dialog.querySelector('[data-no]');
+      assert.equal(focused(), no, 'a second Enter removes nothing');
+      if (close === 'button') no.click();
+      else document.dispatchEvent(Object.assign(new window.Event('keydown', { bubbles: true, cancelable: true }), { key: 'Escape' }));
+      assert.equal(await answer, false, close);
+      assert.equal(focused(), opener, close);
+    }
   });
 });
 
 // ── Contrast and landing order ────────────────────────────────────────────────
 
 test('secondary text on the invite page meets 4.5:1', async () => {
-  const luminance = (hex) => [1, 3, 5]
-    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+  const luminance = (color) => color
+    .map((c) => c / 255)
     .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
     .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
   const ratio = (a, b) => {
     const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
     return (high + 0.05) / (low + 0.05);
   };
-  const css = await read('public/invite.html');
-  const pair = (name) => {
-    const found = new RegExp(`--${name}:light-dark\\((#[0-9A-Fa-f]{3,6}), (#[0-9A-Fa-f]{6})\\)`).exec(css);
-    return [found[1], found[2]].map((hex) => (hex.length === 4 ? `#${[...hex.slice(1)].map((c) => c + c).join('')}` : hex));
-  };
-  const faint = pair('faint');
-  for (const surface of ['bg', 'card', 'tint']) {
-    pair(surface).forEach((color, theme) => assert.ok(ratio(faint[theme], color) >= 4.5, `invite.html ${surface} ${theme ? 'dark' : 'light'}`));
+  const html = await read('public/invite.html');
+  for (const file of ['/tokens.css', '/ui/ui.css']) assert.ok(html.includes(`<link rel="stylesheet" href="${file}">`), file);
+
+  // The faintest text (--fnt) is --soft. A dark Look mixes it with the background.
+  const part = Number(/:root\[data-dark\] \{[^}]*--fnt: color-mix\(in srgb, var\(--soft\) (\d+)%, var\(--bg\)\);/.exec(await read('public/ui/ui.css'))[1]) / 100;
+  const looks = [...(await read('public/tokens.css')).matchAll(/:root\[data-look="(\w+)"\] \{\s*color-scheme: (light|dark);([^}]*)\}/g)];
+  assert.equal(looks.length, 7);
+  for (const [, look, scheme, css] of looks) {
+    const color = (name) => [1, 3, 5].map((i) => parseInt(new RegExp(`--${name}: (#[0-9A-Fa-f]{6});`).exec(css)[1].slice(i, i + 2), 16));
+    const share = scheme === 'dark' ? part : 1;
+    const faint = color('soft').map((c, i) => c * share + color('bg')[i] * (1 - share));
+    for (const surface of ['bg', 'card', 'tint']) {
+      const found = ratio(faint, color(surface));
+      assert.ok(found >= 4.5, `${look} ${surface}: ${found.toFixed(2)}`);
+    }
   }
 });
 

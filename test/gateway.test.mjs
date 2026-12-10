@@ -353,9 +353,11 @@ it('indents visible connections under their categories and distinguishes repeate
   assert.equal(all.visualFormat, undefined);
   assert.equal(all.visual, undefined);
   assert.equal(all.displayHint, undefined);
+  // The connection that is off (brush_2) is listed under `off` and counted under `disabled` (R3-E P2-6).
   assert.deepEqual(all.summary, {
-    total: 5, local: 1, cloud: 4, ready: 1, needsSignIn: 1, tokenRejected: 1, failed: 1, disabled: 0, notSynced: 1, totalTools: 1,
+    total: 6, local: 1, cloud: 4, ready: 1, needsSignIn: 1, tokenRejected: 1, failed: 1, disabled: 1, notSynced: 1, totalTools: 1,
   });
+  assert.equal(all.offCount, 1);
   assert.equal(all.connections.some((c) => c.id === 'brush_2'), false);
   // A rejected key gets the place to paste a new one, never a sign-in link.
   const keyed = all.connections.find((c) => c.id === 'keyed');
@@ -498,7 +500,8 @@ describe('Loop MCP Gateway End-to-End', () => {
     assert.equal(tempSecret.status, 201);
     const delSecret = await api('/api/vault/TEMP_SECRET', { method: 'DELETE' });
     assert.equal(delSecret.status, 200);
-    assert.deepEqual(delSecret.json, { removed: true });
+    assert.deepEqual(delSecret.json, { removed: true, undo: delSecret.json.undo });
+    assert.match(delSecret.json.undo, /^rem_[0-9a-f]{24}$/);
     const delMissing = await api('/api/vault/TEMP_SECRET', { method: 'DELETE' });
     assert.equal(delMissing.status, 404);
 
@@ -609,7 +612,7 @@ describe('Loop MCP Gateway End-to-End', () => {
     assert.match(init.json.result.instructions || '', /loop__run/);
     assert.match(init.json.result.instructions || '', /loop__search/);
     assert.match(init.json.result.instructions || '', /loop__inspect/);
-    assert.match(init.json.result.instructions || '', /loop__save/);
+    assert.match(init.json.result.instructions || '', /loop__write/);
     assert.doesNotMatch(init.json.result.instructions || '', /fenced `text` block/);
     assert.ok(init.json.result.capabilities.tools);
     assert.ok(init.json.result.capabilities.resources);
@@ -620,7 +623,7 @@ describe('Loop MCP Gateway End-to-End', () => {
     assert.equal(notif.status, 202);
     assert.equal(notif.json, null);
 
-    // tools/list exposes ONLY the 4 universal Loop tools in progressive mode (never raw upstream schemas or host tools)
+    // tools/list exposes ONLY the 6 universal Loop tools in progressive mode (never raw upstream schemas or host tools)
     const list = await mcpRpc('tools/list');
     assert.equal(list.status, 200);
     const toolNames = list.json.result.tools.map((t) => t.name);
@@ -628,7 +631,9 @@ describe('Loop MCP Gateway End-to-End', () => {
       'loop__search',
       'loop__inspect',
       'loop__run',
-      'loop__save',
+      'loop__resume',
+      'loop__write',
+      'loop__handoff',
     ]);
 
     // tools/call on HTTP upstream
@@ -791,12 +796,12 @@ describe('Loop MCP Gateway End-to-End', () => {
     assert.equal(allowedCall.json.result.content[0].text, 'http-echo:in-design');
   });
 
-  it('supports Progressive 4-tool mode (POST /mcp?mode=progressive): search -> inspect -> run', async () => {
+  it('supports Progressive 6-tool mode (POST /mcp?mode=progressive): search -> inspect -> run', async () => {
     const list = await mcpRpc('tools/list', undefined, { query: '?mode=progressive' });
     assert.equal(list.status, 200);
     const names = list.json.result.tools.map((t) => t.name);
 
-    assert.deepEqual(names, ['loop__search', 'loop__inspect', 'loop__run', 'loop__save']);
+    assert.deepEqual(names, ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__write', 'loop__handoff']);
     // Raw upstream schemas & internal host tools must NOT be listed directly in progressive mode
     assert.equal(names.includes(`${httpConnId}__echo`), false);
     assert.equal(names.includes(`${stdioConnId}__add_numbers`), false);
@@ -1298,7 +1303,8 @@ describe('Loop MCP Gateway End-to-End', () => {
     assert.equal((await api('/api/skills/does-not-exist', { method: 'DELETE' })).status, 404);
     const delSkill = await api('/api/skills/release-checklist', { method: 'DELETE' });
     assert.equal(delSkill.status, 200);
-    assert.deepEqual(delSkill.json, { removed: true });
+    assert.deepEqual(delSkill.json, { removed: true, undo: delSkill.json.undo });
+    assert.match(delSkill.json.undo, /^rem_[0-9a-f]{24}$/);
   });
 
   it('rejects removed loop_host__cleanup, enforces direct tools/call policy, and shows no Vault item to a request with no key', async () => {
@@ -1394,7 +1400,8 @@ describe('Loop MCP Gateway End-to-End', () => {
     // Clean up imported connection via REST DELETE
     const del = await api(`/api/mcps/${importRes.json.added[0].id}`, { method: 'DELETE' });
     assert.equal(del.status, 200);
-    assert.deepEqual(del.json, { removed: true });
+    assert.deepEqual(del.json, { removed: true, undo: del.json.undo });
+    assert.match(del.json.undo, /^rem_[0-9a-f]{24}$/);
   });
 
   it('bridges newline-delimited JSON-RPC over stdio.mjs child process to Loop HTTP /mcp', async () => {
@@ -1452,7 +1459,7 @@ describe('Loop MCP Gateway End-to-End', () => {
 
       const toolsRes = await sendRpc(2, 'tools/list');
       const toolNames = toolsRes.result.tools.map((t) => t.name);
-      assert.deepEqual(toolNames, ['loop__search', 'loop__inspect', 'loop__run', 'loop__save']);
+      assert.deepEqual(toolNames, ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__write', 'loop__handoff']);
 
       const searchRes = await sendRpc(20, 'tools/call', {
         name: 'loop__search',
@@ -2123,10 +2130,10 @@ describe('Loop MCP Gateway End-to-End', () => {
       assert.match(initText, /api-catalog/);
       assert.match(initText, /\n\nUse Loop for/);
 
-      // 3. tools/list keeps strictly the 4 Loop tools, and enriches loop__search description with catalog_search
+      // 3. tools/list keeps strictly the 6 Loop tools, and enriches loop__search description with catalog_search
       const listRes = await rpc('tools/list');
       const listedNames = listRes.json.result.tools.map((t) => t.name);
-      assert.deepEqual(listedNames, ['loop__search', 'loop__inspect', 'loop__run', 'loop__save']);
+      assert.deepEqual(listedNames, ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__write', 'loop__handoff']);
       const searchTool = listRes.json.result.tools.find((t) => t.name === 'loop__search');
       assert.match(searchTool.description, new RegExp(`${connId}__catalog_search`));
       assert.match(searchTool.description, /BEFORE giving up/i);
@@ -2200,7 +2207,7 @@ describe('Loop MCP Gateway End-to-End', () => {
     }
   });
 
-  it('always exposes strictly the 4 core Loop tools in tools/list regardless of tool pin metadata', async () => {
+  it('always exposes strictly the 6 core Loop tools in tools/list regardless of tool pin metadata', async () => {
     const pinRes = await api(`/api/mcps/${httpConnId}/tools/pin`, {
       method: 'POST',
       body: JSON.stringify({ toolName: 'design_palette', pinned: true }),
@@ -2211,7 +2218,7 @@ describe('Loop MCP Gateway End-to-End', () => {
     const listPinned = await mcpRpc('tools/list');
     assert.deepEqual(
       listPinned.json.result.tools.map((t) => t.name),
-      ['loop__search', 'loop__inspect', 'loop__run', 'loop__save'],
+      ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__write', 'loop__handoff'],
     );
 
     const unpinSave = await mcpRpc('tools/call', {

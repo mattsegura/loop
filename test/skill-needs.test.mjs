@@ -82,9 +82,18 @@ function request(port, route, { method, headers = {}, body } = {}) {
 }
 
 async function localLoop(t) {
-  const dataDir = await tempDir(t);
-  const srv = await startServer({ port: 0, dataDir, home: dataDir, authMode: 'local-test', detectLocalAgents: false, autoSync: false });
-  t.after(() => srv.close());
+  // t.after hooks run in the order they were added, so one hook closes the server first and only then removes its
+  // data folder: a server that is still open writes to it while it shuts down (ENOTEMPTY under load).
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'loop-skill-needs-'));
+  let srv = null;
+  t.after(async () => {
+    try {
+      await srv?.close();
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+  srv = await startServer({ port: 0, dataDir, home: dataDir, authMode: 'local-test', detectLocalAgents: false, autoSync: false });
   const setup = await request(srv.port, '/api/auth/setup', { body: { password: 'test-password-1234' } });
   const cookie = String(setup.headers['set-cookie']).split(';')[0];
   const api = (route, opts = {}) => request(srv.port, route, { ...opts, headers: { Cookie: cookie, ...opts.headers } });

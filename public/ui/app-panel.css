@@ -1,0 +1,131 @@
+/* Loop: the panel of an app (ui/app-panel.js), the page with all apps (ui/apps.js), a tool by hand (ui/app-try.js).
+   The page system is ui/ui.css. */
+
+/* ---------- the panel ---------- */
+.sh .GR > .opn .P.apn { margin: 10px 0 14px; }
+.sh .apn[data-off] > .PH > .G { filter: grayscale(1); opacity: .6; }
+.sh .apn:has(> .opn .CF[data-strip]) > .PF { display: none; } /* the question stands where the foot was (D6) */
+.sh .apn .CF .B.rd { background: var(--no); border-color: transparent; color: var(--bg); }
+.sh .apn > .opn > div > .PS { border-radius: 0 0 17px 17px; }
+.sh .apn .R:has(> .hit[aria-expanded=true]):not(:hover) { background: transparent; }
+.sh .apn .PL > .K ~ .K { margin-top: 14px; }
+
+/* A value that opens something: "General", "65 of 65 tools". */
+.sh .apn-v { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 24px; font-size: 14px; font-weight: 500; color: var(--ink); }
+.sh .apn-v > .J:last-child { margin-left: auto; color: var(--mut); }
+.sh .lk.apn-own { display: block; margin-top: 8px; font-size: 12.5px; }
+.sh .V > .apn-ar { margin-top: 8px; font-size: 13px; font-weight: 400; line-height: 1.4; }
+.sh .apn-ar > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sh .apn-ar > em { font-style: normal; color: var(--mut); }
+
+/* The lines under the name of the app. */
+.sh .apn-n { padding: 0 20px 20px; }
+.sh .apn-n > .N:first-child { margin-top: 0; }
+.sh .apn-n > .N > .BS { flex: none; gap: 14px; }
+.sh .N.apn-calm { background: var(--tint); border-color: var(--card-line); }
+.sh .apn-bar { display: block; width: 120px; }
+.sh .apn-bar > i { width: 40%; animation: apn-run 1.3s ease-in-out infinite; }
+@keyframes apn-run { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+
+/* One account, open under its row. */
+.sh .apn-in { margin: 0 8px 10px 55px; animation: apn-in .18s var(--ease); }
+@keyframes apn-in { from { opacity: 0; transform: translateY(-4px); } }
+.sh .apn-ed { display: inline-flex; align-items: center; gap: 12px; min-width: 0; color: var(--mut); }
+.sh .apn-ed > b { min-width: 0; font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh .KV > b, .sh .apn-in .KV > s { min-width: 0; }
+.sh .IN.apn-nm { min-height: 34px; width: 190px; padding: 0 12px; border-radius: 10px; }
+.sh .IN.apn-nm > input { min-height: 32px; text-align: right; }
+.sh .apn-fr { padding-bottom: 8px; }
+
+/* Who can use it. */
+.sh .V > .apn-who { display: block; min-height: 0; font-weight: 400; animation: apn-in .18s var(--ease); }
+.sh .IN.apn-find { min-height: 36px; margin: 8px 0 6px; font-size: 13px; }
+.sh .IN.apn-find > .J { margin: 0; color: var(--fnt); }
+.sh .IN.apn-find > input { min-height: 34px; }
+.sh .R.apn-ck { width: calc(100% + 16px); min-height: 37px; margin: 0 -8px; padding: 0 8px; border-radius: 10px; }
+.sh div.apn-ck > .CK { opacity: .45; }
+.sh .apn-ac { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 8px 33px; }
+.sh .apn-ac > .CH { display: block; max-width: 100%; height: 24px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.sh .apn-ac > .CH:hover { color: var(--ink); }
+.sh .apn-ac > .CH[aria-pressed=true] { box-shadow: none; background: color-mix(in srgb, var(--ink) 15%, transparent); color: var(--ink); }
+.sh .apn-q { margin: 8px 0 0; font-size: 12.5px; line-height: 1.5; }
+
+/* What it can do: the tools. */
+.sh .apn-tl { padding: 8px 12px 16px; }
+.sh .apn-tl > .apn-find { margin: 8px 8px 10px; }
+.sh .apn-tl > .apn-q { margin: 14px 8px 6px; }
+.sh .apn-tl .R:has(> .SG) { gap: 13px; }
+.sh .apn-ts { margin: 2px 8px 0 37px; animation: apn-in .18s var(--ease); }
+.sh .apn-tn { flex: 1; min-width: 0; min-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--mut); transition: color .16s; }
+.sh .apn-tn:hover, .sh .apn-tn[aria-expanded=true] { color: var(--ink); }
+.sh .apn-tp { margin: 0 0 12px; padding: 2px 16px 4px; border-radius: 12px; background: var(--tint); animation: apn-in .18s var(--ease); }
+.sh .apn-tp > p { padding-top: 10px; font-size: 13px; line-height: 1.5; color: var(--mut); overflow-wrap: anywhere; }
+.sh .apn-tp > .Q { padding: 0 0 10px; }
+.sh .KV.apn-mr:empty { display: none; }
+
+/* Its details. */
+.sh .apn-dt { padding: 4px 20px 14px; }
+.sh .apn-dt > .GR { gap: 0 14px; }
+.sh .apn-dt > .apn-kv { margin-top: 14px; }
+.sh .apn-cut { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh .apn-no { color: var(--fnt); }
+.sh .apn-dt .IN > .lk { flex: none; font-size: 13px; }
+.sh .apn-hd { margin-top: 14px; padding: 2px 16px 16px; border-radius: 14px; background: var(--tint); animation: apn-in .18s var(--ease); }
+.sh .apn-hd > .KV:first-child { border-top: 0; }
+.sh .apn-hd > .GR { gap: 0 14px; }
+.sh .apn-hd > .Q { margin: 8px 0 12px; }
+.sh .apn-hd > .FD + .BS { margin-top: 14px; }
+.sh .apn-pk { margin-bottom: 10px; }
+
+/* ---------- all apps, and the apps of a hub ---------- */
+.sh .apn-s > .S:first-child { margin-top: 34px; }
+.sh .apt.add.apn-ok { padding-right: 18px; background: transparent; }
+.sh .apt.add.apn-ok:is(:hover, [aria-expanded=true]) { background: color-mix(in srgb, var(--card) 55%, transparent); }
+.sh .apn-ok > .J { flex: none; margin-left: auto; }
+.sh .apn-say { margin-top: 18px; }
+.sh .apn-say:empty { display: none; }
+.sh .apn-mine { margin-top: 26px; }
+.sh .apn-line { margin-top: 16px; }
+.sh .apn-about .OP { margin-left: 16px; }
+.sh .apn-about .OP > [role=radiogroup] { margin: 0 -8px; }
+.sh .apn-about .OP .R { min-height: 40px; padding: 0 8px; border-radius: 10px; }
+
+/* ---------- a tool, run by hand ---------- */
+.sh .apn-try, .sh .apn-tools { margin-top: 16px; }
+.sh .apn-try > .PH .T { min-width: 0; }
+.sh .apn-try > .PH .T > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh .apn-sel { position: relative; min-height: 32px; cursor: pointer; border-radius: 8px; }
+.sh .apn-sel > select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.sh .apn-sel:hover { color: var(--ink); }
+.sh .apn-sel:focus-within { outline: 2px solid color-mix(in srgb, var(--ink) 60%, transparent); outline-offset: 4px; }
+.sh .apn-form { padding: 4px 20px 22px; }
+.sh .apn-form > .B { margin-top: 20px; }
+.sh .apn-all { margin-top: 14px; font-size: 13px; }
+.sh .apn-out { padding-top: 18px; min-width: 0; }
+.sh .apn-out > .V { padding-bottom: 0; }
+.sh .apn-out > .cd { margin-top: 2px; max-height: 460px; overflow: auto; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; color: color-mix(in srgb, var(--ink) 84%, transparent); }
+.sh .apn-out > img { display: block; max-width: 100%; margin-top: 12px; border-radius: 10px; }
+.sh .apn-mo { font-family: var(--mono); font-size: 14px; }
+.sh .apn-at { width: 66px; justify-content: flex-end; white-space: nowrap; }
+
+@media (max-width: 600px) {
+  .sh .apn-n { padding: 0 16px 16px; }
+  .sh .apn-n > .N { flex-wrap: wrap; }
+  .sh .apn-n > .N > .T { flex: 1 1 60%; }
+  .sh .apn-n > .N > .BS { flex: 1 1 100%; justify-content: flex-end; }
+  .sh .apn .PF { flex-wrap: wrap; gap: 8px 18px; }
+  .sh .apn .PF > span { flex: 1 1 100%; }
+  .sh .apn .PF > .z { margin-left: 0; }
+  .sh .apn > .PH .T > s { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
+  .sh .apn-xl { display: none; }
+  .sh .apn-ts { margin: 2px 4px 0 8px; }
+  .sh .apn-tp { padding: 2px 12px 4px; }
+  .sh .apn-tp > .KV { flex-wrap: wrap; padding: 8px 0; }
+  .sh .apn-tp > .KV > s { flex: 1 1 60%; }
+  .sh .apn-dt { padding: 4px 16px 14px; }
+  .sh .apn-in { margin: 0 8px 10px; }
+  .sh .apn-s > .S:first-child { margin-top: 26px; }
+  .sh .apn-form { padding: 2px 16px 18px; }
+  .sh .apn-try > .PH { flex-wrap: wrap; }
+  .sh .apn-try > .PH > .E { flex: 1 1 100%; }
+}

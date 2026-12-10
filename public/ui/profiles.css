@@ -1,0 +1,97 @@
+/* A profile: its page, a new one, one from another person, and the public page of a shared one (pf-…). */
+
+/* ---------- one profile ---------- */
+.sh .ct.pf-who { flex-wrap: wrap; margin-top: -6px; font-size: 14.5px; }
+.sh .pf-who .lk { font-size: 13.5px; white-space: nowrap; }
+.sh .pf-left { margin-top: 18px; }
+.sh .pf-k4 { gap: 10px; }
+@media (max-width: 600px) {
+  .sh .pf-k4 > .ds { grid-column: 1 / -1; }
+  .sh .pf-k4 > .TL { gap: 11px; padding: 12px; }
+  .sh .pf-k4 b { white-space: normal; line-height: 1.25; }
+}
+.sh .pf-k4 > .TL { color: var(--mut); }
+.sh .pf-k4 > .TL[aria-expanded=true] { border-color: color-mix(in srgb, var(--ink) 34%, var(--card-line)); background: var(--card); }
+.sh .T .pf-mut, .sh .pf-rest .T b { color: var(--mut); }
+.sh .pf-in { width: 34px; }
+.sh .pf-know { padding: 16px 18px; font-size: 14.5px; line-height: 1.6; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.sh .pf-know.is-none { color: var(--fnt); }
+.sh :is(.pf-write, .pf-rule) { scroll-margin-top: 60px; }
+.sh .pf-write .IN { padding: 15px 17px; border-radius: 18px; }
+.sh .pf-write textarea { min-height: 120px; font-size: 14.5px; line-height: 1.6; }
+.sh .pf-fit { margin-left: auto; }
+.sh .pf-end { flex: 0 1 auto; display: block; min-width: 0; max-width: 65%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* What opens under a row of "More". */
+.sh .opn-c > .pf-op { margin: 0; padding: 6px 16px 14px; }
+.sh .pf-say { font-size: 13.5px; overflow-wrap: anywhere; }
+.sh .pf-op .CM code { flex: 1; width: 0; }
+.sh .pf-op .N { flex-wrap: wrap; }
+.sh .pf-op .N .T { flex: 1 1 150px; }
+.sh .pf-op .N .B { margin-left: auto; }
+.sh .pf-up { margin-top: 8px; }
+.sh :is(.pf-op, .pf-quiet) .CF { margin-bottom: 8px; border: 1px solid color-mix(in srgb, var(--no) 28%, var(--card-line)); border-radius: 14px; }
+.sh .pf-quiet .CF { border-color: var(--card-line); background: var(--tint); }
+.sh .pf-flat > .R { padding-left: 0; padding-right: 0; }
+.sh .pf-line { align-items: flex-start; gap: 16px; padding: 8px 0; min-height: 0; }
+.sh .pf-line .T b { font-weight: 500; }
+.sh .pf-name { flex: 1; }
+.sh .pf-op .pf-repos { margin-top: 8px; }
+.sh .pf-op .pf-repos textarea { min-height: 76px; font-family: var(--mono); font-size: 13px; line-height: 1.5; }
+.sh .pf-op [role=radiogroup] { margin: 4px -14px 0; }
+.sh .pf-rule { margin-bottom: 10px; }
+.sh .pf-rule input::-webkit-calendar-picker-indicator { display: none !important; } /* Chrome's own rule is !important, too */
+
+/* A list to choose from. */
+.sh .pf-pick { --a: 60px; margin-bottom: 0; }
+.sh .pf-find { padding: 14px 20px 2px; }
+.sh .pf-find .IN { min-height: 40px; font-size: 13.5px; }
+.sh .pf-find .IN > input { min-height: 38px; }
+.sh .pf-find .IN > .J { margin: 0; color: var(--fnt); }
+.sh .pf-pick .PL { max-height: 640px; padding: 6px 12px 10px; overflow-y: auto; }
+.sh .pf-pick.is-agents { --a: calc(50% - 6px); }
+.sh .L > .opn .pf-pick { --a: calc(100% - 52px); margin: 10px 14px 14px; }
+.sh .pf-more { width: 20px; }
+.sh .pf-under { padding-left: 33px; }
+.sh .pf-none { padding: 14px 8px; }
+
+/* ---------- a new profile ---------- */
+.sh .pf-new .XH > input { display: block; width: 100%; height: 57px; padding: 0 20px; font-size: 16px; color: var(--ink); }
+.sh .pf-new .XH > input:focus-visible { outline: none; }
+.sh .pf-new .pf-in { padding: 2px 20px 22px; width: auto; }
+.sh .pf-err { padding: 10px 20px 0; }
+.sh .pf-k { margin: 20px 0 9px; font-size: 12.5px; color: var(--fnt); }
+.sh .pf-t { display: flex; align-items: center; gap: 11px; min-width: 0; min-height: 48px; padding: 0 13px; border-radius: 13px; box-shadow: inset 0 0 0 1px var(--card-line); font-size: 13.5px; font-weight: 500; color: var(--mut); cursor: pointer; transition: background .16s, box-shadow .16s; }
+.sh .pf-t > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; line-height: 1.3; overflow: hidden; overflow-wrap: anywhere; }
+.sh .pf-t > .CK { margin-left: auto; }
+.sh .pf-t:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 24%, var(--card-line)); }
+.sh .pf-t[aria-checked=true] { color: var(--ink); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 40%, var(--card-line)); background: var(--card); }
+.sh .pf-22 { width: 22px; }
+.sh .pf-new textarea { min-height: 58px; max-height: 320px; resize: none; field-sizing: content; }
+@media (max-width: 600px) {
+  .sh .pf-new .pf-in { padding: 0 14px 18px; }
+  .sh .pf-t { gap: 8px; padding: 6px 10px; }
+  .sh .pf-new .PF { flex-direction: column; align-items: stretch; gap: 10px; }
+  .sh .pf-new .PF .z { margin: 0; }
+}
+
+/* ---------- a profile from another person ---------- */
+.sh .pf-about { max-width: 560px; margin: 0 auto; }
+.sh * + .pf-about { margin-top: 14px; }
+.sh .pf-cmd { font-size: 12px; overflow-wrap: anywhere; }
+.sh .pf-read .N { margin-top: 8px; }
+.sh .pf-raw { padding: 14px 16px; border: 1px solid var(--card-line); border-radius: 14px; background: var(--well); font-family: var(--mono); font-size: 12.5px; line-height: 1.6; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.sh .pf-later { margin-top: 20px; }
+.sh .pf-file { position: relative; }
+.sh .pf-file > input { position: absolute; inset: 0; width: 100%; opacity: 0; font-size: 0; cursor: pointer; }
+.sh .pf-file:has(> input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.sh .pf-drop { min-height: 92px; padding: 0 20px; border-radius: 0; }
+
+/* ---------- the public pages of shared profiles (share.js) ---------- */
+.sh .pf-get + .S { margin-top: 40px; }
+.sh .pf-still > .TL { cursor: default; }
+.sh .pf-still > .TL:hover { border-color: var(--card-line); background: color-mix(in srgb, var(--card) 55%, transparent); }
+.sh .pf-text { max-height: 70vh; border-top: 1px solid var(--card-line); overflow: auto; overscroll-behavior: contain; }
+.sh .pf-no { margin-top: 26px; }
+.sh .pf-lgs { flex: none; display: flex; gap: 5px; }
+.bare .af-k { display: none; }

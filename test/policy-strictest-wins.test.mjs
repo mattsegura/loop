@@ -16,6 +16,7 @@ import {
   paymentToolSignal,
   toolKindOf,
 } from '../lib/policies.mjs';
+import { ruledAgentId } from '../lib/mcp/access-control.mjs';
 import { closeWorkspaceDb, workspaceDbPath } from '../lib/storage/workspace-db.mjs';
 import { LoopStore, normalizeToolAnnotations } from '../lib/store.mjs';
 import { runLoopCli } from '../scripts/loop-cli.mjs';
@@ -487,7 +488,7 @@ test('a save with a wrong example changes nothing, and a correct rule keeps its 
 });
 
 /** A local Loop with a Stripe connection (an `api_key` Vault item) and the owner signed in. */
-const VAULT_PIN = '246810';
+const VAULT_PIN = '2468';
 
 async function loopWithStripe(t) {
   const dir = await tempDir(t, 'loop-policy-check-');
@@ -710,6 +711,34 @@ test('loop policy check shows the decision and the rules, as text and as JSON', 
   const help = [];
   await runLoopCli(['--help'], { log: (line) => help.push(line), env: {} });
   assert.match(help.join('\n'), /policy check <connectionId> <tool> \[--args '\{\.\.\.\}'\] \[--json\]/);
+});
+
+test('a rule for one agent is nearer than the rule of the tool, for that agent only, and opens no lock', async (t) => {
+  const run = async (patch, call = { agentId: 'codex' }) => {
+    const store = await policyStore(t, { agentTools: { 'codex/crm__add_note': 'auto' }, ...patch });
+    const res = await store.evaluateRun({ conn: CRM, toolName: 'add_note', ...call });
+    assertConsistent(res);
+    return modeOf(res);
+  };
+  for (const place of [{ default: 'always_ask' }, { connections: { crm: 'always_ask' } }, { tools: { crm__add_note: 'always_ask' } }]) {
+    assert.equal(await run(place), 'auto', JSON.stringify(place));
+    assert.equal(await run(place, { agentId: 'claude' }), 'always_ask');
+    assert.equal(await run(place, {}), 'always_ask');
+  }
+  for (const guard of [{ default: 'guard' }, { connections: { crm: 'guard' } }, { tools: { crm__add_note: 'guard' } }, { toolKinds: { write: 'guard' } }]) {
+    assert.equal(await run(guard), 'guard', JSON.stringify(guard));
+  }
+  assert.equal(await run({ toolKinds: { write: 'always_ask' } }), 'always_ask');
+  assert.equal(await run({}, { agentId: 'codex', referencedSecrets: [{ key: 'CARD', type: 'payment' }] }), 'always_ask');
+  assert.equal(await run({ argRules: [{ tool: '*', path: 'to', op: 'eq', value: 'x', decision: 'deny' }] }, { agentId: 'codex', args: { to: 'x' } }), 'deny');
+
+  const agent = { id: 'codex' };
+  assert.equal(ruledAgentId({ agent }), 'codex');
+  for (const caller of [null, { agent: null }, { agent, lentTo: 'sam' }, { agent, memberAgent: true }, { agent, ownerSession: true }]) assert.equal(ruledAgentId(caller), '');
+
+  const store = await policyStore(t, { agentTools: { 'codex/crm__add_note': 'auto', 'codex/stripe__create_charge': 'auto' } });
+  assert.deepEqual((await store.deleteConnection('crm')).agentTools, { 'codex/stripe__create_charge': 'auto' });
+  assert.deepEqual((await store.deleteAgent('codex')).agentTools, {}, 'a new agent can get its id');
 });
 
 test('an agent that takes low-risk asks to its own app still stops at a payment tool', async (t) => {

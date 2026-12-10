@@ -155,3 +155,51 @@ test('a damaged database of the copy gives exit code 1, also without --source', 
     assert.equal(res.out.includes(SECRET), false, name);
   }
 });
+
+// deploy/backup.sh and this check share one list of what a backup leaves out (lib/backup-scope.mjs).
+test('files that a backup leaves out on purpose (*.bak, caches) are not expected, other files still are', async (t) => {
+  const { source, copy } = await withFolders(t);
+  await writeFile(path.join(source, 'config.json.bak'), 'previous version');
+  await writeFile(path.join(source, 'vault.json.bak'), 'previous version');
+  await mkdir(path.join(source, 'search-runtime', 'cache'), { recursive: true });
+  await writeFile(path.join(source, 'search-runtime', 'cache', 'index.bin'), 'cache');
+  await writeFile(path.join(source, 'activity.jsonl'), '{}\n');
+  const res = await check(['--copy', copy, '--source', source, '--json']);
+  assert.equal(res.code, 0, res.out);
+  assert.equal(JSON.parse(res.stdout).source.leftOutByBackup, 4);
+
+  await rm(path.join(copy, 'config.json'));
+  const incomplete = await check(['--copy', copy, '--source', source, '--json']);
+  assert.equal(incomplete.code, 1, incomplete.out);
+  assert.deepEqual(JSON.parse(incomplete.stdout).source.missingFiles, ['config.json']);
+});
+
+test('with the file list of backup-manifest.json, a file made after the backup is new, and a listed file is missing', async (t) => {
+  const { source, copy } = await withFolders(t);
+  const { backupFiles } = await import('../lib/backup-scope.mjs');
+  const listed = backupFiles(source);
+  assert.deepEqual(listed, ['config.json'], 'databases and vault.key are not in the list');
+  await writeFile(path.join(copy, 'backup-manifest.json'), JSON.stringify({ version: 1, files: listed }));
+  await writeFile(path.join(source, 'search-learned.json'), '{}');
+
+  const res = await check(['--copy', copy, '--source', source, '--json']);
+  assert.equal(res.code, 0, res.out);
+  assert.deepEqual(JSON.parse(res.stdout).source.madeAfterBackup, ['search-learned.json']);
+
+  await rm(path.join(copy, 'config.json'));
+  const incomplete = await check(['--copy', copy, '--source', source, '--json']);
+  assert.equal(incomplete.code, 1, incomplete.out);
+  assert.deepEqual(JSON.parse(incomplete.stdout).source.missingFiles, ['config.json']);
+});
+
+// deploy/ is not in the public open-core export (scripts/export-open-core.mjs), so this test has nothing to read there.
+const BACKUP_SH = path.join(repoRoot, 'deploy', 'backup.sh');
+test('deploy/backup.sh gives rsync the same exclude list (lib/backup-scope.mjs), not its own', {
+  skip: existsSync(BACKUP_SH) ? false : 'deploy/backup.sh is not in this tree (the open-core export leaves deploy/ out)',
+}, async () => {
+  const { readFile } = await import('node:fs/promises');
+  const sh = await readFile(BACKUP_SH, 'utf8');
+  assert.match(sh, /node "\$APP_DIR\/lib\/backup-scope\.mjs" > "\$EXCLUDES_FILE"/);
+  assert.match(sh, /rsync -a --exclude-from="\$EXCLUDES_FILE"/);
+  assert.doesNotMatch(sh, /--exclude='\*\.bak'/);
+});

@@ -30,7 +30,6 @@
     "autoreload": "node scripts/auto-restart.mjs",
     "connect": "node scripts/connect-agents.mjs",
     "update": "node scripts/loop.mjs update",
-    "hooks": "node scripts/agent-hooks.mjs",
     "test": "node scripts/run-tests.mjs --mode=all",
     "test:unit": "node scripts/run-tests.mjs --mode=unit",
     "test:changed": "node scripts/run-tests.mjs --mode=changed",
@@ -38,8 +37,11 @@
     "test:audit": "node --test --test-reporter=spec test/audit/*.test.mjs"
   },
   "dependencies": {
+    "@better-auth/passkey": "^1.7.30",
     "@json-render/core": "^0.23.2",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@simplewebauthn/browser": "^14.2.0",
+    "better-auth": "^1.7.30",
     "ioredis": "^6.1.1",
     "jose": "^6.2.18",
     "yaml": "^2.9.1"

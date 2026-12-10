@@ -1,6 +1,6 @@
 ---
 name: vault-and-approvals
-description: Zero-exposure secret handling and approval guardrails for Loop. Capture credentials safely via Vault, use `{{vault:KEY}}` placeholders, and handle Allow, Ask, and Guard approval waits cleanly.
+description: Zero-exposure secret handling and approval guardrails for Loop. Capture credentials safely via Vault, use `{{vault:KEY}}` placeholders, and handle Allow, Ask, and Guard approval waits cleanly with `loop__resume`.
 ---
 
 # Vault & Approvals
@@ -18,14 +18,14 @@ Agents never see raw secret values in Loop. Secrets live encrypted in the **Vaul
 
 ### When the user already supplied a reusable secret
 
-Save it immediately using the create-only `capture` action (do not ask them to retype it in a form, and do not substitute an ordinary save/update; respect an explicit request not to save):
+Save it immediately using `loop__handoff` with `action: "capture_secret"` (do not ask them to retype it in a form, and do not substitute an ordinary write/update; respect an explicit request not to save):
 
 ```js
-loop__save({
-  type: "api_key", // or "login", "payment", "note"
-  action: "capture",
-  id: "Stripe API key (prod)", // plain public label — never the secret itself
-  data: { value: suppliedSecret }
+loop__handoff({
+  action: "capture_secret",
+  secretType: "api_key", // or "login", "payment", "note"
+  label: "Stripe API key (prod)", // plain public label — never the secret itself
+  value: suppliedSecret
 })
 ```
 
@@ -34,15 +34,15 @@ loop__save({
 
 ### When no secret has been supplied
 
-Omit `data` to generate a secure one-time browser form:
+Omit `value` to generate a secure one-time browser form:
 
 ```js
-loop__save({ type: "api_key", action: "capture", id: "Stripe API key" })
+loop__handoff({ action: "capture_secret", secretType: "api_key", label: "Stripe API key" })
 ```
 
 - Loop returns `formUrl`, `expiresAt`, `key`, and the placeholder (`{{vault:KEY}}`).
 - Put `formUrl` on its own line so the user can enter the secret directly into Loop.
-- You can reference `{{vault:KEY}}` in a Connection or `loop__run` call right away; until the user submits the form, Loop pauses and returns the form link again.
+- You can reference `{{vault:KEY}}` in a Connection or `loop__run` call right away; until the user submits the form, Loop answers with code `VAULT_FORM_WAITING` and the form link again. Send the same call again after they save it (use `loop__resume` only if that answer carries a `continuationId`).
 
 ## Using Saved Secrets
 
@@ -58,12 +58,15 @@ Every tool call and sensitive Loop change runs through one of three approval mod
 - **Ask** — Pauses for owner confirmation in chat, by text, or in the Loop dashboard.
 - **Guard** — Requires the signed-in owner to confirm directly on the Loop web page, one time per use (cannot be approved from chat or text; only the signed-in owner on the Loop web page can take an item off Guard).
 
-## Handling Approval Waits
+## Handling Approval & Human-in-the-Loop Pauses
 
-1. When calling a tool or save that may require confirmation, pass `waitForApproval: true` (bounded at **50 seconds max** per call via `waitForApprovalSeconds`) and, for upstream writes, a stable `operationId`.
-2. If Loop returns `approval_required` or says the request is still pending, show the returned approval link clearly in one plain line.
-3. To keep waiting or execute after approval, call again with the exact same arguments, `operationId` (if set), and the returned `approvalId`:
+1. For upstream writes, always pass a unique `operationId` on `loop__run` so a write never duplicates.
+2. When Loop pauses for approval, sign-in, or key capture, it returns the exact link (`approveUrl`, `confirmUrl`, `signInUrl`, or `formUrl`) and, when it could keep the paused call, a durable `continuationId`. Loop never keeps Vault input such as a key or token, so a pause of a call that carries one has no `continuationId`: follow its `nextStep` and send the call again. By default on chat clients it returns immediately so the user gets the link without a 50s stall; pass `waitForApproval: true` only when you want to hold the call briefly (50 seconds max).
+3. Show the returned link clearly on its own line and ask the user to confirm.
+4. Once the user confirms (or to wait briefly for confirmation), call `loop__resume` with the returned `continuationId`:
    ```js
-   loop__run({ tool, arguments, operationId, approvalId, waitForApproval: true })
+   loop__resume({ continuationId })
    ```
-4. Never change arguments when retrying with an `approvalId`, never fire a duplicate write while one is waiting, and never report a pending request as completed.
+   With no `continuationId`, call the same tool again with the same arguments plus `approvalId` (and `waitForApproval: true`).
+   Pass `action: "status"` to check without executing, `waitSeconds` (up to 50) to wait, or `action: "cancel"` to discard the paused call.
+5. `loop__resume` replays the exact frozen single call or mid-batch `$from` chain automatically — never re-send altered arguments, never fire a duplicate write with a new `operationId`, and never report a pending request as completed.

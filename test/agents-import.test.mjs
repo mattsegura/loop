@@ -341,29 +341,29 @@ describe('Agents, permissions and request guard', () => {
     const noPinYet = await api('/api/vault/REVEAL_ME/reveal', { method: 'POST', body: '{}' });
     assert.equal(noPinYet.status, 409, 'no Vault PIN, no value');
     assert.equal(noPinYet.json.code, 'guard_no_password');
-    assert.equal((await api('/api/auth/vault-pin', { method: 'POST', body: JSON.stringify({ next: '246810' }) })).status, 200);
+    assert.equal((await api('/api/auth/vault-pin', { method: 'POST', body: JSON.stringify({ next: '2468' }) })).status, 200);
 
     const signedOut = await fetch(`${base}/api/vault/REVEAL_ME/reveal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: '246810' }),
+      body: JSON.stringify({ password: '2468' }),
     });
     assert.equal(signedOut.status, 401, 'no owner session, no value');
     assert.ok(!(await signedOut.text()).includes('revealed-value-1'));
 
-    for (const password of [undefined, 'owner-pass-123', '999999']) {
+    for (const password of [undefined, 'owner-pass-123', '9999']) {
       const refused = await api('/api/vault/REVEAL_ME/reveal', { method: 'POST', body: JSON.stringify({ password }) });
       assert.equal(refused.status, 401, 'the sign-in password is not the Vault PIN');
       assert.equal(refused.json.code, 'guard_password');
       assert.ok(!JSON.stringify(refused.json).includes('revealed-value-1'));
     }
 
-    const shown = await api('/api/vault/REVEAL_ME/reveal', { method: 'POST', body: JSON.stringify({ password: '246810' }) });
+    const shown = await api('/api/vault/REVEAL_ME/reveal', { method: 'POST', body: JSON.stringify({ password: '2468' }) });
     assert.equal(shown.status, 200);
     assert.equal(shown.json.value, 'revealed-value-1');
     const internal = await api(`/api/vault/${encodeURIComponent('__agent_token_x')}/reveal`, {
       method: 'POST',
-      body: JSON.stringify({ password: '246810' }),
+      body: JSON.stringify({ password: '2468' }),
     });
     assert.equal(internal.status, 400);
     assert.ok(!JSON.stringify(internal.json).includes('value":'), 'a key that Loop manages is never shown');
@@ -372,7 +372,12 @@ describe('Agents, permissions and request guard', () => {
     const reveals = log.json.entries.filter((e) => e.method === 'secret/reveal');
     assert.ok(reveals.some((e) => e.ok && e.target === 'REVEAL_ME'));
     assert.ok(reveals.some((e) => !e.ok));
-    await api('/api/vault/REVEAL_ME', { method: 'DELETE' });
+    // P0-9: once a Vault PIN is set, deleting any Vault item requires the PIN.
+    const delNoPin = await api('/api/vault/REVEAL_ME', { method: 'DELETE' });
+    assert.equal(delNoPin.status, 403);
+    assert.equal(delNoPin.json.code, 'guard_password');
+    const delWithPin = await api('/api/vault/REVEAL_ME', { method: 'DELETE', body: JSON.stringify({ password: '2468' }) });
+    assert.equal(delWithPin.status, 200);
   });
 
   it('requires a valid agent token on /mcp, and the owner cannot turn that off', async () => {
@@ -497,11 +502,10 @@ describe('Agents, permissions and request guard', () => {
     });
     assert.deepEqual(bot.agent.secrets, ['DESIGN_PASSWORD', 'DESIGN_PIN']);
 
-    // Every agent gets only the core Loop tools, visual show and the two tools of 2.6c (no loop__save without
-    // management permission, and no feedback before the owner decides).
+    // Non-managing read-only memory bot gets search, inspect, run, resume, and scoped handoff (no loop__write).
     const list = await rpc(bot.token, 'tools/list');
     const names = list.json.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['loop__search', 'loop__inspect', 'loop__run']);
+    assert.deepEqual(names, ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__handoff']);
 
     const denied = await rpc(bot.token, 'tools/call', {
       name: 'loop__save',
@@ -582,19 +586,19 @@ describe('Agents, permissions and request guard', () => {
       { name: 'loop__search', arguments: { type: 'connections' } },
       '?profile=all',
     );
-    assert.equal(JSON.parse(widened.json.result.content[0].text).project, 'design');
+    assert.equal(JSON.parse(widened.json.result.content[0].text).profile, 'design');
     const ownerTools = (await rpc(owner.token, 'tools/list')).json.result.tools.map((t) => t.name);
     assert.deepEqual(
       ownerTools,
-      ['loop__search', 'loop__inspect', 'loop__run', 'loop__save'],
-      'Claude Code agent sees strictly the 4 universal Loop tools',
+      ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__write', 'loop__handoff'],
+      'Claude Code agent sees strictly the 6 universal Loop tools',
     );
     const codexAgent = await createAgent({ name: 'Codex Owner', kind: 'codex', profile: 'all', canManage: true });
     const codexTools = (await rpc(codexAgent.token, 'tools/list')).json.result.tools.map((t) => t.name);
     assert.deepEqual(
       codexTools,
-      ['loop__search', 'loop__inspect', 'loop__run', 'loop__save'],
-      'Codex agent sees strictly the 4 universal Loop tools',
+      ['loop__search', 'loop__inspect', 'loop__run', 'loop__resume', 'loop__write', 'loop__handoff'],
+      'Codex agent sees strictly the 6 universal Loop tools',
     );
     const ownerVault = JSON.parse(
       (await rpc(owner.token, 'tools/call', { name: 'loop__search', arguments: { type: 'vault' } })).json.result.content[0].text,

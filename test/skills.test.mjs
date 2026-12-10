@@ -26,6 +26,9 @@ import {
   skillSourceDefinitions,
 } from '../lib/skills.mjs';
 import { getGlobalSkillDirs } from '../lib/agents/manifest.mjs';
+import { MemoryStore } from '../lib/memory.mjs';
+import { listOnThisMac } from '../lib/on-this-mac.mjs';
+import { secretsToVault } from '../lib/skill-secrets.mjs';
 
 async function exists(p) {
   try {
@@ -236,7 +239,7 @@ describe('SkillStore', () => {
     assert.ok(connSkill);
     assert.equal(connSkill.source, 'Loop built-in');
     assert.equal(connSkill.bundled, true);
-    assert.match(connSkill.content, /loop__save/);
+    assert.match(connSkill.content, /loop__write/);
 
     const vaultSkill = await bundledStore.get('vault-and-approvals');
     assert.ok(vaultSkill);
@@ -800,6 +803,122 @@ describe('Wave 1 Skills Hardening (G6-09, G6-10, G6-14, G6-15, G6-18, G6-22, G6-
         assert.ok(sk, `bundled skill ${id} should exist`);
         assert.doesNotMatch(sk.content, /127\.0\.0\.1:8799/, `${id} must not hardcode 127.0.0.1:8799`);
       }
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('A skill that the person writes', () => {
+  it('its files stay in its folder, and nothing is written when one of them does not fit', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'loop-skill-files-'));
+    try {
+      const store = new SkillStore(path.join(tmp, 'data'), { bundledDir: null });
+      const save = (files) => store.saveSkillMarkdown('call', { name: 'call', content: '# Call', files });
+      const { path: dir } = await save([{ path: 'a/how.md', text: 'one' }, { path: 'b.md', text: 'two' }]);
+      await symlink(tmp, path.join(dir, 'out'));
+      for (const bad of ['../x.md', '/tmp/x.md', 'a/../../x.md', 'a\\..\\x.md', 'out/x.md', 'out', 'skill.md', 'SKILL.md/x.md', 'a', 'b.md/x.md', '.git/config', 'x\n.md', '']) {
+        await assert.rejects(save([{ path: 'new.md', text: 'x' }, { path: bad, text: 'x' }]), (err) => [400, 409].includes(err.status), bad);
+      }
+      assert.deepEqual([await exists(path.join(dir, 'new.md')), await exists(path.join(tmp, 'x.md'))], [false, false]);
+      await save([{ path: 'a/how.md', text: null }]);
+      assert.deepEqual([await exists(path.join(dir, 'a')), await readFile(path.join(dir, 'b.md'), 'utf8')], [false, 'two']);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('a key in it goes to the Vault one time, and nothing goes there when a secret would stay', async () => {
+    const [stripe, other] = ['51Habcdefghijklmnopqrstuv', '51Hzyxwvutsrqponmlkjihg'].map((end) => `sk_live_${end}`);
+    const kept = new Map([['MINE', stripe]]);
+    const vault = { list: async () => [...kept.keys()].map((key) => ({ key })), known: async (key) => kept.get(key), set: async (key, value) => kept.set(key, value) };
+    const { texts, keys } = await secretsToVault([`Use ${stripe}`, `Use ${other} or ${stripe}`], { vault });
+    assert.deepEqual(texts, ['Use {{vault:MINE}}', 'Use {{vault:STRIPE_KEY}} or {{vault:MINE}}']);
+    assert.deepEqual([keys, kept.get('STRIPE_KEY'), kept.size], [['MINE', 'STRIPE_KEY'], other, 2]);
+
+    await assert.rejects(secretsToVault([`Use sk_live_${'51Hqqqqqqqqqqqqqqqqqqqqqq'} and the card 4242 4242 4242 4242`], { vault }), { status: 422 });
+    assert.equal(kept.size, 2);
+  });
+
+  it('saveFromDir refuses secrets in SKILL.md or auxiliary files before touching the live skill directory', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'loop-skill-secret-dir-'));
+    try {
+      const store = new SkillStore(path.join(tmp, 'data'), { bundledDir: null });
+      const stripe = `sk_live_${'51Habcdefghijklmnopqrstuv'}`;
+
+      const cleanSrc = path.join(tmp, 'clean-src');
+      await createSkill(cleanSrc, {
+        name: 'safe-skill',
+        description: 'Clean skill',
+        body: '# Safe\nOriginal clean body.\n',
+      });
+      await store.saveFromDir('safe-skill', cleanSrc);
+
+      const badMdSrc = path.join(tmp, 'bad-md-src');
+      await createSkill(badMdSrc, {
+        name: 'safe-skill',
+        description: 'Bad skill',
+        body: `# Bad\nUse ${stripe}\n`,
+      });
+      await assert.rejects(
+        () => store.saveFromDir('safe-skill', badMdSrc),
+        (err) => err.status === 422 && err.code === 'SECRET_IN_SKILL',
+      );
+
+      const badAuxSrc = path.join(tmp, 'bad-aux-src');
+      await createSkill(badAuxSrc, {
+        name: 'bad-aux',
+        description: 'Aux secret',
+        body: '# Clean markdown\n',
+        extraFiles: { 'scripts/run.sh': `#!/bin/sh\necho ${stripe}\n` },
+      });
+      await assert.rejects(
+        () => store.saveFromDir('bad-aux', badAuxSrc),
+        (err) => err.status === 422 && err.code === 'SECRET_IN_SKILL',
+      );
+      assert.equal(await store.get('bad-aux'), null);
+
+      const nulAuxSrc = path.join(tmp, 'nul-aux-src');
+      await createSkill(nulAuxSrc, { name: 'nul-aux', description: 'Nul aux secret', body: '# Clean\n' });
+      await writeFile(path.join(nulAuxSrc, 'blob.dat'), Buffer.concat([Buffer.from([0]), Buffer.from(stripe)]));
+      await assert.rejects(
+        () => store.saveFromDir('nul-aux', nulAuxSrc),
+        (err) => err.status === 422 && err.code === 'SECRET_IN_SKILL',
+      );
+      assert.equal(await store.get('nul-aux'), null);
+
+      assert.match((await store.get('safe-skill')).content, /Original clean body/);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('listOnThisMac blocks symlinked memories directories that escape agent config roots', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'loop-on-this-mac-symlink-'));
+    try {
+      const home = path.join(tmp, 'home');
+      const outside = path.join(tmp, 'outside');
+      const dataDir = path.join(tmp, 'data');
+      await mkdir(path.join(home, '.codex'), { recursive: true });
+      await mkdir(path.join(home, '.hermes'), { recursive: true });
+      await mkdir(path.join(home, '.gemini'), { recursive: true });
+      await mkdir(outside, { recursive: true });
+
+      await writeFile(path.join(outside, 'memory_summary.md'), '## User Profile\nEscaped codex note.\n', 'utf8');
+      await writeFile(path.join(outside, 'USER.md'), 'Escaped hermes note.\n', 'utf8');
+      await symlink(outside, path.join(home, '.codex', 'memories'));
+      await symlink(outside, path.join(home, '.hermes', 'memories'));
+      await writeFile(path.join(home, '.gemini', 'GEMINI.md'), '# Notes\n## Gemini Added Memories\n- Legitimate confined gemini note\n', 'utf8');
+
+      const listed = await listOnThisMac({
+        dir: dataDir,
+        skillStore: new SkillStore(dataDir, { bundledDir: null }),
+        memoryStore: new MemoryStore(dataDir),
+        home,
+        env: {},
+      });
+      assert.deepEqual(listed.notes.map((g) => g.id), ['gemini']);
+      assert.equal(listed.notes[0].count, 1);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

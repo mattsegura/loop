@@ -7,11 +7,15 @@
 //
 // Exit code 1: a database of the copy is damaged, or a file, database or table of the source is not in the copy.
 // Other content in a file or another row count in a table is only counted: Loop can write to the source after the
-// backup. deploy/backup.sh leaves out WAL files (the snapshot has their rows), *.tmp files and, by default, vault.key.
+// backup. A file that a backup leaves out on purpose (lib/backup-scope.mjs, the list that deploy/backup.sh gives to
+// rsync: WAL files, *.tmp and *.bak files, caches) is not expected in the copy, and vault.key is counted apart. When
+// the copy holds the backup-manifest.json of backup.sh, it lists the files that the backup had to copy: a file of the
+// source that is not in that list was made after the backup started, and is counted as new, not as missing.
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, openSync, readSync, closeSync, readdirSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, openSync, readFileSync, readSync, closeSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { backupExcludeFor } from '../lib/backup-scope.mjs';
 
 const USAGE = 'Usage: node scripts/check-data-copy.mjs --copy <restored folder> [--source <data folder>] [--json]';
 const NOT_COPIED = [/-wal$/, /-shm$/, /\.tmp$/, /(^|\/)backup-status\.json$/];
@@ -96,6 +100,19 @@ function readDatabaseSafely(file) {
   }
 }
 
+/**
+ * The files that the backup of the copy had to hold (backup-manifest.json of deploy/backup.sh), or null when the
+ * copy has no such list (another copy, or an older backup): then each file of the source is expected.
+ */
+function filesOfBackup(copyRoot) {
+  try {
+    const manifest = JSON.parse(readFileSync(path.join(copyRoot, 'backup-manifest.json'), 'utf8'));
+    return Array.isArray(manifest?.files) ? new Set(manifest.files.filter((f) => typeof f === 'string')) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const copyRoot = path.resolve(args.copy);
@@ -119,11 +136,19 @@ async function main() {
     const compared = report.source = {
       path: sourceRoot, files: 0, databases: 0, missingFiles: [], otherContent: [], onlyInCopy: [],
       missingDatabases: [], missingTables: [], otherRowCounts: [], vaultKeyNotCopied: [],
+      leftOutByBackup: 0, madeAfterBackup: [],
     };
+    const backupList = filesOfBackup(copyRoot);
+    const madeAfter = (rel) => backupList !== null && !backupList.has(rel.split(path.sep).join('/'));
     for (const [rel, full] of sourceFiles) {
       if (NOT_COPIED.some((re) => re.test(rel))) continue;
       const copy = copyFiles.get(rel);
       const sourceIsDb = (rel.endsWith('.db') || rel.endsWith('.sqlite')) && isSqlite(full);
+      // A file that backup.sh leaves out on purpose. A database is snapshotted instead, and compared below.
+      if (!sourceIsDb && !copy && backupExcludeFor(rel)) {
+        compared.leftOutByBackup += 1;
+        continue;
+      }
       if (sourceIsDb) {
         compared.databases += 1;
         if (!copy || !copyDbs.has(rel)) {
@@ -141,6 +166,7 @@ async function main() {
       compared.files += 1;
       if (!copy) {
         if (path.basename(rel) === 'vault.key') compared.vaultKeyNotCopied.push(rel);
+        else if (madeAfter(rel)) compared.madeAfterBackup.push(rel);
         else compared.missingFiles.push(rel);
         continue;
       }
@@ -173,6 +199,8 @@ async function main() {
       line('files with other content (Loop can write after the backup)', s.otherContent);
       line('tables with another row count (source -> copy)', s.otherRowCounts);
       line('files only in the copy', s.onlyInCopy);
+      line('files made after the backup started (not expected in it)', s.madeAfterBackup);
+      if (s.leftOutByBackup) console.log(`    files that a backup leaves out on purpose (lib/backup-scope.mjs): ${s.leftOutByBackup}`);
       if (s.vaultKeyNotCopied.length) console.log(`    vault.key not in the copy (backup.sh leaves it out; keep it in a safe place): ${s.vaultKeyNotCopied.length}`);
     }
     console.log(report.problems.length === 0 ? 'Result: the copy is good.' : `Result: PROBLEM ${report.problems.join('; ')}`);

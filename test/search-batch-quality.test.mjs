@@ -185,9 +185,10 @@ test('batch run supports bracket $from, array pick, unmatched pick fallback, and
   assert.equal(chained.json.results[1].ok, true);
   assert.equal(chained.json.results[1].output.echoed, 42);
   assert.deepEqual(chained.json.results[2].output['rows.title'], ['Alpha', 'Beta']);
-  // Unmatched pick keeps original output instead of returning `{}` and names the unmatched path.
+  // An unmatched pick returns no unprojected body (it would flood the context): it names the unmatched path
+  // and the fields that exist, so the next call picks the right one.
   assert.deepEqual(chained.json.results[3].unmatchedPick, ['does_not_exist']);
-  assert.ok(Array.isArray(chained.json.results[3].output.rows));
+  assert.equal(chained.json.results[3].output, undefined);
   assert.ok(chained.json.results[3].availableFields.includes('rows'));
   // Summary names only the failed tool.
   assert.match(chained.json.summary, /failed: .*always_fail/);

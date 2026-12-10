@@ -257,6 +257,7 @@ function signInFixture() {
   const store = {
     list: async () => [conn],
     get: async (id) => (id === 'crm' ? conn : null),
+    getAgent: async (id) => agentOf(id),
     getSettings: async () => ({ defaultProfile: 'all' }),
     update: async (_id, patch) => Object.assign(conn, patch),
   };

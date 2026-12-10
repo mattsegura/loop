@@ -94,34 +94,3 @@ export function tone(text) {
   if (v === undefined) { v = darkOf(text); cache.set(text, v); }
   return v;
 }
-
-/** Colors for a Clerk sign-in form on a surface of color `bg`, in the palette that shows now. */
-export function clerkColors(bg = '#FFFFFF') {
-  const dark = isDark();
-  const style = typeof document !== 'undefined' && typeof getComputedStyle === 'function'
-    ? getComputedStyle(document.documentElement)
-    : null;
-  const cssVar = (name, fallback) => {
-    const v = style?.getPropertyValue?.(name)?.trim();
-    return v || fallback;
-  };
-  const brand = cssVar('--brand', dark ? '#F5F3EC' : '#171E2E');
-  const pageBg = cssVar('--bg', dark ? '#171E2E' : '#F5F3EC');
-  const card = cssVar('--card', bg && bg !== '#FFFFFF' ? tone(bg) : (dark ? '#283247' : '#FBFBF8'));
-  const ink = cssVar('--ink', dark ? '#F5F3EC' : '#171E2E');
-  const muted = cssVar('--muted', dark ? '#C4CBD8' : '#46526A');
-  const ok = cssVar('--ok', dark ? '#8CD0A8' : '#2A6647');
-  const no = cssVar('--no', dark ? '#F49A8B' : '#9F3A2B');
-  return {
-    colorPrimary: brand,
-    colorTextOnPrimaryBackground: pageBg,
-    colorBackground: card,
-    colorText: ink,
-    colorTextSecondary: muted,
-    colorInputBackground: dark ? pageBg : card,
-    colorInputText: ink,
-    colorNeutral: ink,
-    colorDanger: no,
-    colorSuccess: ok,
-  };
-}

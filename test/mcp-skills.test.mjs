@@ -99,8 +99,10 @@ describe('Skills over MCP (SEP-2640) security and end-to-end contract', () => {
     const srcSkillDir = path.join(tmpDir, '_seed-skill');
     await mkdir(path.join(srcSkillDir, 'scripts'), { recursive: true });
     await writeFile(path.join(srcSkillDir, 'SKILL.md'), '---\nname: deploy-checklist\ndescription: Deploy checks.\n---\n# Deploy\nRun tests first.\n', 'utf8');
-    await writeFile(path.join(srcSkillDir, 'scripts', 'check.sh'), `#!/bin/sh\necho "${secretValue}"\n`, 'utf8');
+    await writeFile(path.join(srcSkillDir, 'scripts', 'check.sh'), '#!/bin/sh\necho "ok"\n', 'utf8');
     await new SkillStore(tmpDir).saveFromDir('deploy-checklist', srcSkillDir, { source: 'test' });
+    // Simulate a legacy skill file already on disk containing a secret so read-time masking and GET /api/skills/:id secret scanning are exercised.
+    await writeFile(path.join(tmpDir, 'skills', 'deploy-checklist', 'scripts', 'check.sh'), `#!/bin/sh\necho "${secretValue}"\n`, 'utf8');
     await rm(srcSkillDir, { recursive: true, force: true });
 
     upstream = await startSkillPartnerUpstream(secretValue);
@@ -179,6 +181,11 @@ describe('Skills over MCP (SEP-2640) security and end-to-end contract', () => {
     const scriptText = scriptRead.json.result.contents[0].text;
     assert.doesNotMatch(scriptText, new RegExp(secretValue));
     assert.equal(sha256(scriptText), scriptFile.digest);
+
+    // GET /api/skills/:id flags secrets stored in auxiliary skill files too.
+    const skillDetail = await api('/api/skills/deploy-checklist');
+    assert.equal(skillDetail.status, 200);
+    assert.equal(skillDetail.json.skill.secret, true);
 
     // Traversal blocked
     assert.equal((await mcpRpc('resources/read', { uri: 'skill://deploy-checklist/%2e%2e/secret', _meta: meta2026 }, fullToken)).json.error?.code, -32602);
@@ -299,8 +306,8 @@ describe('Skills over MCP (SEP-2640) security and end-to-end contract', () => {
       },
     });
     assert.equal(localPathSkill.isError, false, localPathSkill.text);
-    assert.deepEqual(localPathSkill.json.skill.projects, ['loop']);
-    assert.deepEqual(localPathSkill.json.createdProjects, ['loop']);
+    assert.deepEqual(localPathSkill.json.skill.profiles, ['loop']);
+    assert.deepEqual(localPathSkill.json.createdProfiles, ['loop']);
     assert.ok(Array.isArray(localPathSkill.json.warnings) && localPathSkill.json.warnings.length === 1);
     assert.match(localPathSkill.json.warnings[0], /machine-specific home path/i);
 
@@ -329,8 +336,8 @@ describe('Skills over MCP (SEP-2640) security and end-to-end contract', () => {
       },
     });
     assert.equal(portableSkill.isError, false, portableSkill.text);
-    assert.deepEqual(portableSkill.json.skill.projects, ['lumadial']);
-    assert.equal(portableSkill.json.createdProjects, undefined);
+    assert.deepEqual(portableSkill.json.skill.profiles, ['lumadial']);
+    assert.equal(portableSkill.json.createdProfiles, undefined);
     assert.equal(portableSkill.json.warnings, undefined);
 
     // 3. A typo project slug refuses to save a phantom typo project and suggests the close match
@@ -360,7 +367,7 @@ describe('Skills over MCP (SEP-2640) security and end-to-end contract', () => {
       },
     });
     assert.equal(autoMem.isError, false, autoMem.text);
-    assert.equal(autoMem.json.memory.profile || autoMem.json.memory.project, 'atlas');
+    assert.equal(autoMem.json.memory.profile, 'atlas');
     const projectsAfterMem = await call('loop__search', { type: 'profiles' });
     const memProfiles = projectsAfterMem.json.profiles || projectsAfterMem.json.projects || [];
     assert.ok(memProfiles.some((p) => p.id === 'atlas'));

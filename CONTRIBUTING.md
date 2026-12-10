@@ -5,7 +5,7 @@ Thank you for your interest in contributing to Loop! Whether you're fixing a bug
 ## Prerequisites
 
 - **Node.js 22.13+**
-- Local Loop runs with zero configuration using local password authentication. A free [Clerk](https://clerk.com) publishable key is only needed when testing hosted multi-user mode (`LOOP_HOSTED=1`), and is not required for local development or running the test suite.
+- Local Loop runs with zero configuration using local password authentication. Hosted multi-user mode (`LOOP_HOSTED=1`) signs people in with self-hosted [Better Auth](https://www.better-auth.com) from the private `cloud/` extension; it needs no outside account, and it is not required for local development or running the test suite.
 
 ## Local Development Setup
 
@@ -16,7 +16,7 @@ npm install
 npm start
 ```
 
-To test hosted multi-user mode locally, copy `.env.example` to `.env.local` and set `LOOP_HOSTED=1` and `CLERK_PUBLISHABLE_KEY`.
+To test hosted multi-user mode locally (private `cloud/` checkout only), run `npm run preview`: it starts an isolated hosted copy with Better Auth sign-in and prints each 6-digit sign-in code in its terminal. The hosted settings (`LOOP_HOSTED`, `LOOP_VAULT_KEK`, `BETTER_AUTH_SECRET`, `RESEND_API_KEY`) are listed in `.env.example`.
 
 Open **http://127.0.0.1:8799/**.
 
@@ -44,9 +44,9 @@ Loop is a lightweight, zero-build ESM Node.js application:
   - `mcp-server.mjs` & `mcp-client.mjs` — MCP gateway tools (`loop__search`, `loop__inspect`, `loop__run`, `loop__save`) and upstream client pool.
   - `vault.mjs` & `secret-refs.mjs` — AES-256-GCM encrypted credential store and `{{vault:KEY}}` placeholder resolution/redaction.
   - `policies.mjs`, `security.mjs`, `outbound-policy.mjs` — Approval rules, request guards, and SSRF/origin protections.
-  - `oauth.mjs`, `mcp-oauth.mjs`, `clerk-app.mjs` — Upstream OAuth 2.1, agent OAuth 2.1 consent, and Clerk session verification.
+  - `oauth.mjs`, `mcp-oauth.mjs` — Upstream OAuth 2.1 and agent OAuth 2.1 consent. (Hosted account sign-in is Better Auth in the private `cloud/better-auth.mjs`, loaded only through `lib/cloud.mjs`.)
   - `store.mjs`, `profiles.mjs`, `agents.mjs`, `skills.mjs`, `memory.mjs` — Workspace config, profiles, agents, skills, and shared memory.
-  - `importers.mjs` & `agent-hooks.mjs` — Local agent discovery/import and hook management.
+  - `importers.mjs` & `agent-hooks.mjs` — Local agent discovery/import, canonical `loop` skill linking, and legacy hook cleanup.
 - `public/` — Vanilla HTML/CSS/JS web dashboard (no build step required).
 - `hooks/` & `skills/` — Built-in agent hooks and Loop skills.
 - `test/` — Unit, integration, E2E, and security audit regression tests.

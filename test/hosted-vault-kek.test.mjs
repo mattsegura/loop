@@ -152,7 +152,7 @@ test('startServer and CLI boot refuse hosted mode without KEK and boot cleanly w
     LOOP_HOSTED: '1',
     LOOP_HUB_DATA: hostedDir,
     LOOP_HUB_PORT: '18999',
-    LOOP_NO_AGENT_HOOKS: '1',
+    LOOP_NO_SKILL_STUBS: '1',
     LOOP_NO_OPEN: '1',
   });
   assert.equal(cliFail.code, 1, cliFail.out);

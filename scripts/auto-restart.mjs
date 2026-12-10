@@ -4,7 +4,7 @@
 // restarts Loop (scripts/restart-loop.sh --when-idle, so running agent calls finish first). Saves
 // that leave the code as Loop runs it, and the temporary files of editors, do not restart it. If
 // the new code does not load, Loop keeps running the last good version and the reason goes to the
-// log. Files under public/, hooks/ and skills/ are already live without a restart, so they are not
+// log. Files under public/ and skills/ are already live without a restart, so they are not
 // watched.
 //
 // Runs as the launchd agent local.loop-autoreload. Logs: ~/Library/Logs/loop-gateway/autoreload.log
@@ -75,7 +75,7 @@ function newCodeLoads() {
       cwd: root,
       encoding: 'utf8',
       timeout: 30_000,
-      env: { ...process.env, LOOP_NO_AGENT_HOOKS: '1' },
+      env: { ...process.env, LOOP_NO_SKILL_STUBS: '1' },
     },
   );
   if (res.status === 0) return { ok: true };

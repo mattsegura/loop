@@ -177,14 +177,14 @@ test('Open Project scopes memory, skills, and type:all without violating ADR 000
   // --- 1. Default searches inside Open Project 'atlas' return ONLY atlas + global, never billing, with outsideProject=1 ---
   const memRes = await owner.call('loop__search', { type: 'memory', query: 'deploy webhook' });
   assert.equal(memRes.isError, false, memRes.text);
-  assert.equal(memRes.json.outsideProject, 1);
+  assert.equal(memRes.json.outsideProfile, 1);
   assert.equal(memRes.json.memories.some((m) => m.key === 'billing-deploy-rule'), false, memRes.text);
   assert.equal(memRes.json.memories[0].key, 'atlas-deploy-rule');
   assert.equal(memRes.json.memories.some((m) => m.key === 'global-deploy-rule'), true);
 
   const skillRes = await owner.call('loop__search', { type: 'skills', query: 'webhook playbook' });
   assert.equal(skillRes.isError, false, skillRes.text);
-  assert.equal(skillRes.json.outsideProject, 1);
+  assert.equal(skillRes.json.outsideProfile, 1);
   assert.equal(skillRes.json.skills.some((s) => s.id === 'billing-webhook-playbook'), false, skillRes.text);
   assert.equal(skillRes.json.skills.some((s) => s.id === 'atlas-webhook-playbook'), true);
   assert.doesNotMatch(skillRes.text, /BILLING_SKILL_BODY_CANARY/);
@@ -219,7 +219,7 @@ test('Open Project scopes memory, skills, and type:all without violating ADR 000
   for (const type of ['memory', 'skills']) {
     const res = await scoped.call('loop__search', { type, query: 'webhook' });
     assert.equal(res.isError, false, `${type}: ${res.text}`);
-    assert.equal(res.json.outsideProject, undefined, `${type} must never leak outsideProject to fixed-scope agent`);
+    assert.equal(res.json.outsideProfile, undefined, `${type} must never leak outsideProfile to fixed-scope agent`);
     assert.doesNotMatch(res.text, /Billing|billing-webhook|Global Webhook|global-webhook|global-deploy/i, `${type} leaked outside fixed scope: ${res.text}`);
 
     const widenAll = await scoped.call('loop__search', { type, query: 'webhook', project: 'all' });
@@ -232,8 +232,8 @@ test('Open Project scopes memory, skills, and type:all without violating ADR 000
   // --- 4. type:"all" outsideProject counts ---
   const allQuasar = await owner.call('loop__search', { type: 'all', query: 'invoice' });
   assert.equal(allQuasar.isError, false, allQuasar.text);
-  assert.equal(allQuasar.json.outsideProject?.memories, 1, allQuasar.text);
-  assert.equal(allQuasar.json.outsideProject?.skills, 1, allQuasar.text);
+  assert.equal(allQuasar.json.outsideProfile?.memories, 1, allQuasar.text);
+  assert.equal(allQuasar.json.outsideProfile?.skills, 1, allQuasar.text);
 });
 
 test('Startup instructions and tools/list digest stay scoped to the active project while keeping tools searchable', async (t) => {

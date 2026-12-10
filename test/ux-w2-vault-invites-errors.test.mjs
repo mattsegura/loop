@@ -1,6 +1,6 @@
 // Wave 2A of the Loop UX friction audit:
 //   P1-3  a new server that takes only an API key (api_key_only) gives the owner one Loop page (setupUrl).
-//   P1-7  the Vault capture form can set who may use a new key (credential mode) and its kind.
+//   P1-7  the Vault capture form can set who may use a new key (credential mode) and its kind; the page sends neither.
 //   P2-3  an invite link that the owner approved can be copied without a second question; a full billingUrl.
 //   P2-4  refusals keep their words and add { code, field?, keys?, ownerUrl } in structuredContent.
 // Every security rule stays: agents see only placeholders, never widen their own access, and never skip a question.
@@ -309,7 +309,7 @@ test('P1-7: the capture form sets who can use a new key; Step-up needs a Vault P
   const noPin = await loop.owner('/api/vault/capture', 'POST', { form, value: 's_value_123456', credential: { mode: 'delegated_step_up' } });
   assert.equal(noPin.status, 409, noPin.text);
   assert.equal(noPin.json.code, 'guard_no_password');
-  assert.equal((await loop.owner('/api/auth/vault-pin', 'POST', { next: '246810' })).status, 200);
+  assert.equal((await loop.owner('/api/auth/vault-pin', 'POST', { next: '2468' })).status, 200);
   const stepUp = await loop.owner('/api/vault/capture', 'POST', { form, value: 's_value_123456', credential: { mode: 'delegated_step_up' } });
   assert.equal(stepUp.status, 201, stepUp.text);
   const stepItem = (await loop.secrets()).find((s) => s.key === stepUp.json.key);
@@ -404,6 +404,7 @@ async function withDom(fn) {
   const saved = Object.fromEntries(names.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   const set = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
   window.HTMLElement.prototype.focus = function focus() {};
+  window.scrollTo = () => {};
   set('window', window);
   set('document', document);
   set('Element', window.Element);
@@ -426,75 +427,42 @@ const flush = async () => {
   for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve));
 };
 
-// linkedom gives a select a value getter only: pick the option.
-function choose(select, value) {
-  for (const option of select.querySelectorAll('option')) {
-    if (option.getAttribute('value') === value) option.setAttribute('selected', '');
-    else option.removeAttribute('selected');
-  }
-  assert.equal(select.value, value);
-}
-
-test('P1-7: the capture page keeps the rule closed by default and saves Step-up without a Vault PIN', async () => {
+test('P1-7: the capture page sends no rule by itself, asks for no Vault PIN, and says who gets the key and where it goes', async () => {
   await withDom(async ({ window, document }) => {
-    const { renderVaultCapture } = await import('../public/views/vault-view.js');
+    const { capturePage } = await import('../public/ui/vault-capture.js');
     const root = document.getElementById('root');
     const sent = [];
     const info = { type: 'api_key', label: 'Boat key', purpose: 'Boat API', agent: { id: 'muse', name: 'Muse' }, destination: 'origin:https://boat.dev', destinationLabel: 'https://boat.dev' };
-    const api = async (_route, opts) => {
-      const body = JSON.parse(opts.body);
-      sent.push(body);
-      if (body.value === undefined) return info;
-      return { saved: true, key: 'capture_x', grantsAdded: true };
+    const ui = {
+      auth: { vaultPinSet: false, vaultPinDigits: 4 },
+      async api(route, opts) {
+        assert.equal(route, '/api/vault/capture');
+        assert.equal(opts.method, 'POST', 'the id of the form and the key are never in an address');
+        const body = JSON.parse(opts.body);
+        sent.push(body);
+        return body.value === undefined ? info : { saved: true, key: 'capture_x', grantsAdded: true };
+      },
+      load: async () => ({}),
+      peek: () => null,
+      isCurrent: () => true,
+      back() {},
+      title() {},
+      toast() {},
+      go() {},
     };
-    const deps = { api, render() {}, renderLoading() {}, getRenderSeq: () => 1 };
-    await renderVaultCapture(root, 1, 'f'.repeat(48), deps);
-    await flush();
+    const page = await capturePage(root, ui, 'f'.repeat(48));
+    assert.deepEqual(sent.splice(0), [{ form: 'f'.repeat(48) }]);
+    assert.match(root.textContent, /Muse needs your Boat key/);
+    assert.match(root.textContent, /Muse never sees it, and Loop sends it only to boat\.dev/);
 
-    const access = root.querySelector('[data-capture-access]');
-    assert.ok(access, 'the section is there');
-    assert.equal(access.hidden, false);
-    assert.equal(access.hasAttribute('open'), false, 'closed by default');
-    const credential = root.querySelector('[data-capture-credential]');
-    const values = [...credential.querySelectorAll('option')].map((o) => o.getAttribute('value'));
-    assert.deepEqual(values, ['', 'person_own', 'agent:muse', 'delegated_step_up']);
-    const kinds = [...root.querySelectorAll('[data-capture-kind] option')].map((o) => o.getAttribute('value'));
-    assert.deepEqual(kinds, ['', 'connection_auth', 'explicit_arg_secret']);
-
-    // The fast path sends no rule.
-    const value = root.querySelector('input[name="value0"]');
+    const value = root.querySelector('input[type="password"]');
     value.value = 'boat_value_123456';
-    const form = root.querySelector('form');
-    await form.onsubmit(new window.Event('submit'));
+    root.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
     await flush();
-    const fast = sent.at(-1);
-    assert.equal(fast.credential, undefined);
-    assert.equal(fast.kind, undefined);
-    assert.equal(fast.value, 'boat_value_123456');
-  });
-
-  await withDom(async ({ window, document }) => {
-    const { renderVaultCapture } = await import('../public/views/vault-view.js');
-    const root = document.getElementById('root');
-    const sent = [];
-    const api = async (_route, opts) => {
-      const body = JSON.parse(opts.body);
-      sent.push(body);
-      if (body.value === undefined) return { type: 'api_key', label: 'Key', agent: { id: 'muse', name: 'Muse' } };
-      return { saved: true, key: 'capture_y' };
-    };
-    await renderVaultCapture(root, 1, 'e'.repeat(48), { api, render() {}, renderLoading() {}, getRenderSeq: () => 1 });
-    await flush();
-    const credential = root.querySelector('[data-capture-credential]');
-    choose(credential, 'delegated_step_up');
-    root.querySelector('form').dispatchEvent(new window.Event('change'));
-    assert.equal(root.querySelector('[data-capture-password-wrap]'), null);
-    root.querySelector('input[name="value0"]').value = 'step_value_123456';
-    choose(root.querySelector('[data-capture-kind]'), 'explicit_arg_secret');
-    await root.querySelector('form').onsubmit(new window.Event('submit'));
-    await flush();
-    const last = sent.at(-1);
-    assert.deepEqual(last.credential, { mode: 'delegated_step_up' });
-    assert.equal(last.kind, 'explicit_arg_secret');
+    assert.deepEqual(sent, [{ form: 'f'.repeat(48), value: 'boat_value_123456', allowAgent: true, bindDestination: true }]);
+    assert.equal(root.querySelector('.pb'), null, 'no boxes for a PIN');
+    assert.match(root.textContent, /Muse can go on/);
+    assert.ok(!root.innerHTML.includes('boat_value_123456'), 'the key is not on the page any more');
+    page.destroy();
   });
 });

@@ -6,19 +6,28 @@ import { test } from 'node:test';
 import { LoopStore } from '../lib/store.mjs';
 import { startServer } from '../server.mjs';
 
-const frontendApi = 'https://loop-test.clerk.accounts.dev';
-const publishableKey = 'fixture';
+// The sign-in of an account, in the shape of cloud/better-auth.mjs (Better Auth): the issuer is the public
+// address of Loop, and GET /api/auth/status shows only the public settings of the sign-in.
+const authOrigin = 'https://loop-auth.example';
+const authConfig = { basePath: '/api/ba', providers: [], passkeys: true, twoFactor: true, waitlistMode: false };
+const SESSION_AGE_MS = 60 * 60 * 1000; // older than a fresh sign-in (PIN_RESET_WINDOW_MS, 10 minutes)
 const legacyPassword = 'fixture-original-password';
 const vaultPassword = 'fixture-vault-password';
-const clerkApp = {
-  publishableKey,
-  frontendApi,
+const authApp = {
+  mode: 'better-auth',
+  basePath: '/api/ba',
+  origin: authOrigin,
+  publicConfig: () => ({ ...authConfig, providers: [] }),
   async verifyRequest(req, port) {
     assert.equal(req.headers.host, `127.0.0.1:${port}`);
     const userId = req.headers['x-fixture-auth'];
     if (userId !== 'user_A' && userId !== 'user_B') return null;
     // Both subjects present the same fixture session ID so the workspace must be keyed by subject.
-    return { userId, sessionId: 'sess_A', issuer: frontendApi, expiresAt: Date.now() + 60000 };
+    return { userId, sessionId: 'sess_A', issuer: authOrigin, expiresAt: Date.now() + 60000, sessionCreatedAt: Date.now() - SESSION_AGE_MS };
+  },
+  // The same rule as Better Auth: only the time that the session started can prove a fresh sign-in.
+  async isFreshSession(identity, windowMs) {
+    return Number.isFinite(identity?.sessionCreatedAt) && Date.now() - identity.sessionCreatedAt <= windowMs;
   },
 };
 
@@ -34,7 +43,7 @@ async function isolatedData(t) {
   });
   return {
     dataDir,
-    async start(options = { clerkApp }) {
+    async start(options = { authApp }) {
       const server = await startServer({ port: 0, dataDir, detectLocalAgents: false, ...options });
       servers.push(server);
       return server;
@@ -93,22 +102,27 @@ function assertNoSession(response) {
   assert.notEqual(response.json?.signedIn, true);
 }
 
-test('Clerk status is public, but dashboard data, private events, and retired auth routes do not grant sessions', async (t) => {
+test('account status is public, but dashboard data, private events, and retired auth routes do not grant sessions', async (t) => {
   const fixture = await isolatedData(t);
   const server = await fixture.start();
   const anonymous = await status(server);
-  assert.equal(anonymous.mode, 'clerk');
+  assert.equal(anonymous.mode, 'better-auth');
   assert.equal(anonymous.signedIn, false);
-  assert.equal(anonymous.publishableKey, publishableKey);
-  assert.equal(anonymous.frontendApi, frontendApi);
+  // A signed-out caller gets the public settings of the sign-in, and nothing about an account or a session.
+  assert.deepEqual(anonymous.auth, authConfig);
+  assert.equal(anonymous.publishableKey, undefined);
+  assert.equal(anonymous.frontendApi, undefined);
   assert.equal(anonymous.userId, undefined);
+  assert.equal(anonymous.sessionId, undefined);
+  assert.equal(anonymous.sessionCreatedAt, undefined);
+  assert.equal(anonymous.email, undefined);
   assert.equal(anonymous.workspace, undefined);
   expectStatus(await request(server, '/api/overview'), 401);
   expectStatus(await request(server, '/events'), 401);
   assert.equal((await status(server, { user: 'unrecognized' })).signedIn, false);
 
   const signedIn = await status(server, { user: 'user_A' });
-  assert.equal(signedIn.mode, 'clerk');
+  assert.equal(signedIn.mode, 'better-auth');
   assert.equal(signedIn.signedIn, true);
   assert.equal(signedIn.userId, 'user_A');
 
@@ -123,7 +137,7 @@ test('Clerk status is public, but dashboard data, private events, and retired au
   expectStatus(await request(server, '/api/overview'), 401);
 });
 
-test('personal Clerk workspaces isolate profiles, vault metadata, and settings from one another and root', async (t) => {
+test('personal account workspaces isolate profiles, vault metadata, and settings from one another and root', async (t) => {
   const fixture = await isolatedData(t);
   const server = await fixture.start();
   const a = { user: 'user_A' };
@@ -232,7 +246,7 @@ test('password-protected Mac workspace requires the original Loop password to cl
   assert.ok((await profileIds(restarted, a)).includes(originalId));
 });
 
-test('brand-new passwordless Mac workspace is automatically owned by the first signed-in Clerk user', async (t) => {
+test('brand-new passwordless Mac workspace is automatically owned by the first signed-in account', async (t) => {
   const fixture = await isolatedData(t);
   const server = await fixture.start();
   const a = { user: 'user_A' };
@@ -241,27 +255,27 @@ test('brand-new passwordless Mac workspace is automatically owned by the first s
   assert.equal((await status(server, b)).workspace, 'personal');
 });
 
-// The Vault PIN: 6 digits, one for each account. It shows secrets and confirms Guard, and it never signs in.
-test('the Vault PIN: its route requires Clerk, takes 6 digits, retires /api/auth/vault-password, and cannot create a dashboard session', async (t) => {
+// The Vault PIN: 4 digits, one for each account. It shows secrets and confirms Guard, and it never signs in.
+test('the Vault PIN: its route requires an account session, takes 4 digits, retires /api/auth/vault-password, and cannot create a dashboard session', async (t) => {
   const fixture = await isolatedData(t);
   const server = await fixture.start();
   const identity = { user: 'user_A' };
   assert.equal((await status(server, identity)).vaultPinSet, false);
-  expectStatus(await request(server, '/api/auth/vault-pin', { body: { next: '246810' } }), 401);
+  expectStatus(await request(server, '/api/auth/vault-pin', { body: { next: '2468' } }), 401);
   expectStatus(await request(server, '/api/auth/vault-password', { body: { next: vaultPassword } }), 401);
   expectStatus(await request(server, '/api/auth/vault-password', { ...identity, body: { next: vaultPassword } }), 409);
-  expectStatus(await request(server, '/api/auth/vault-pin', { ...identity, body: { next: '2468' } }), 400);
-  const setup = await request(server, '/api/auth/vault-pin', { ...identity, body: { next: '246810' } });
+  expectStatus(await request(server, '/api/auth/vault-pin', { ...identity, body: { next: '246810' } }), 400);
+  const setup = await request(server, '/api/auth/vault-pin', { ...identity, body: { next: '2468' } });
   expectStatus(setup, 200);
   assertNoSession(setup);
   const mine = await status(server, identity);
-  assert.deepEqual([mine.vaultPinSet, mine.vaultPinDigits], [true, 6]);
+  assert.deepEqual([mine.vaultPinSet, mine.vaultPinDigits], [true, 4]);
   assert.equal((await status(server, { user: 'user_B' })).vaultPinSet, false, 'each account has its own PIN');
   // A change needs the current PIN; a session alone cannot replace it.
-  expectStatus(await request(server, '/api/auth/vault-pin', { ...identity, body: { next: '135790' } }), 401);
-  expectStatus(await request(server, '/api/auth/vault-pin', { ...identity, body: { current: '246810', next: '135790' } }), 200);
-  // A reset needs a fresh sign-in, which this Clerk session cannot prove.
-  const reset = await request(server, '/api/auth/vault-pin/reset', { ...identity, body: { next: '111111' } });
+  expectStatus(await request(server, '/api/auth/vault-pin', { ...identity, body: { next: '1357' } }), 401);
+  expectStatus(await request(server, '/api/auth/vault-pin', { ...identity, body: { current: '2468', next: '1357' } }), 200);
+  // A reset needs a fresh sign-in, and this session started one hour ago.
+  const reset = await request(server, '/api/auth/vault-pin/reset', { ...identity, body: { next: '1111' } });
   expectStatus(reset, 403);
   assert.equal(reset.json?.code, 'fresh_sign_in');
   assert.equal((await status(server)).signedIn, false);

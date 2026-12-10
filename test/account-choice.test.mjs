@@ -28,13 +28,11 @@ import {
   importCandidates,
 } from '../lib/importers.mjs';
 import { Vault } from '../lib/vault.mjs';
-import { mountOAuthConsentPicker } from '../public/oauth-consent-view.js';
 import { AppSignIns, callKeyOf } from '../lib/app-sign-ins.mjs';
 import { ActivityLog } from '../lib/activity.mjs';
 import { buildSafeToolMap, handleMcpRequest } from '../lib/mcp-server.mjs';
 import {
   listNamedActionsForConnection,
-  publicNamedAction,
   translateNamedActionCall,
 } from '../lib/named-actions.mjs';
 import { ApprovalQueue } from '../lib/policies.mjs';
@@ -310,10 +308,6 @@ test('accounts API reuses unfinished sign-ins, labels first account, supports se
   assert.equal((await api('/api/mcps')).body.mcps.length, 3);
 });
 
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
-  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-}[c]));
-
 async function withDom(html, fn) {
   const dom = parseHTML(`<!doctype html><html><body>${html}</body></html>`);
   const { window, document } = dom;
@@ -332,6 +326,7 @@ async function withDom(html, fn) {
     matchMedia: globalThis.matchMedia,
     MutationObserver: globalThis.MutationObserver,
     requestAnimationFrame: globalThis.requestAnimationFrame,
+    FormData: globalThis.FormData,
   };
   globalThis.window = window;
   globalThis.document = document;
@@ -347,6 +342,9 @@ async function withDom(html, fn) {
   globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   globalThis.MutationObserver = class MutationObserver { observe() {} disconnect() {} };
   globalThis.requestAnimationFrame = (cb) => { cb(); return 1; };
+  // The FormData of Node takes no form.
+  globalThis.FormData = class { constructor(form) { this.form = form; } get(name) { return this.form.querySelector(`[name="${name}"]`)?.value ?? null; } };
+  for (const name of ['focus', 'select']) window.HTMLElement.prototype[name] ??= () => {}; // linkedom has no screen
   try {
     return await fn({ window, document });
   } finally {
@@ -778,56 +776,63 @@ test('1. OAuth callback returns post-sign-in discovery failure, never claims rea
   assert.equal(finished.json.readEvidence, null);
   assert.ok(finished.json.discoveryError);
 
-  // Dashboard connection popup shows discovery failure + Retry discovery button, never "Read succeeded".
-  let postSignInSummary;
+  // The page of the app says that the app has a problem, and it offers another look. It never says that the app is ready.
   await withDom('<main></main>', async ({ document }) => {
-    const popupMod = await import('../public/connection-popup.js');
-    postSignInSummary = popupMod.postSignInSummary;
-    const failNotice = postSignInSummary(finished.json);
-    assert.equal(failNotice.ready, false);
-    assert.equal(failNotice.tone, 'err');
-    assert.equal(failNotice.canRetry, true);
-    assert.doesNotMatch(failNotice.toast, /go back to your agent|return to your agent|Read succeeded/i);
-
-    const toasts = [];
-    const popupApi = async (route, opts = {}) => {
-      const r = await api(route, opts);
-      if (r.status >= 400) throw new Error(r.json?.error || `HTTP ${r.status}`);
-      return r.json;
+    const { default: accountPage } = await import('../public/ui/add-account.js');
+    location.hash = `#add/${connId}`;
+    const main = document.querySelector('main');
+    const shown = []; // each title and each message that the owner sees
+    let overview = null;
+    const call = async (method, url, body) => {
+      const { status, json } = await api(url, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      if (status >= 400) throw Object.assign(new Error(json?.error || `HTTP ${status}`), { status, data: json });
+      return json;
     };
-    await popupMod.openConnectionPopup(
-      { esc, api: popupApi, toast: (msg, tone) => toasts.push({ msg, tone }), renderConnLogo: () => '' },
-      connId,
-      { oauthResult: finished.json },
-    );
+    const load = async (url, fn = () => {}) => {
+      const got = await call('GET', url);
+      if (url === '/api/overview') overview = got;
+      fn(got);
+      return got;
+    };
+    // What the return of the sign-in gives to the page (connectionsReturn of app.js). A page takes it one time.
+    let back = { id: finished.json.connected, ok: true, ready: finished.json.ready, next: finished.json.discoveryError };
+    const ui = {
+      peek: (url) => (url === '/api/overview' ? overview : undefined),
+      load,
+      fresh: load,
+      api: (url, opts = {}) => call(opts.method || 'GET', url),
+      send: call,
+      lastSignIn: () => { const got = back; back = null; return got; },
+      title: (text) => shown.push(text),
+      toast: (text) => shown.push(text),
+      go() {},
+      lastPlace: () => '#home',
+    };
+    const until = async (words) => {
+      for (let n = 0; n < 200 && !words.test(main.textContent); n += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.match(main.textContent, words);
+    };
+    const page = await accountPage(main, ui, { sub: connId, params: new URLSearchParams() }, { ready() {} });
     try {
-      const alertBox = document.querySelector('[data-cp-post-signin-error]');
-      assert.ok(alertBox, 'expected post-sign-in discovery failure callout');
-      assert.match(alertBox.textContent, /Tool discovery failed after sign-in/);
-      const retryBtn = alertBox.querySelector('[data-cp-sync]');
-      assert.ok(retryBtn, 'expected Retry discovery button');
-      assert.doesNotMatch(document.body.textContent, /Read succeeded/);
+      await until(/Fixture Mail has a problem/);
+      assert.match(main.textContent, /It answers with an error/);
+      assert.doesNotMatch([...shown, main.textContent].join('\n'), /is ready|Read succeeded|go back to your agent|return to your agent/i);
 
-      // Upstream recovers; clicking Retry discovery discovers tools without falsely claiming "Read succeeded".
+      // The app works again. Another look finds its tools, and it does not say that a read worked.
       upstream.setFailToolsList(false);
-      retryBtn.click();
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      assert.equal(document.querySelector('[data-cp-post-signin-error]'), null);
-      assert.match(document.querySelector('.cp-st').textContent, /Ready · \d+ tools?/);
-      assert.doesNotMatch(document.body.textContent, /Read succeeded/);
+      main.querySelector('[data-act="look"]').click();
+      await until(/Fixture Mail is ready/);
+      assert.doesNotMatch([...shown, main.textContent].join('\n'), /Read succeeded/);
+      assert.equal(main.querySelector('[data-act="look"]'), null);
     } finally {
-      popupMod.closeConnectionPopup({ immediate: true, quiet: true });
+      page.destroy();
     }
   });
 
-  // Only an actual successful read establishes readEvidence and "Read succeeded".
+  // Only an actual successful read establishes readEvidence.
   const readBefore = await api(`/api/mcps/${connId}/read-status`);
   assert.equal(readBefore.json.readiness.ready, true);
   assert.equal(readBefore.json.readEvidence, null);
-  const okNotice = postSignInSummary({ ...readBefore.json, ready: true });
-  assert.equal(okNotice.ready, true);
-  assert.equal(okNotice.readSucceeded, false);
-  assert.doesNotMatch(okNotice.toast, /Read succeeded/);
 
   const testRead = await api(`/api/mcps/${connId}/tools/test`, {
     method: 'POST',
@@ -1023,67 +1028,83 @@ test('2. Personal and Work Gmail sign-ins stay separate rows, and with Personal 
   );
 });
 
-test('2b. Account label flows through Add Connection setup, Connection popup pending rows, and approval cards', async () => {
+test('2b. The name of an account goes to Loop from the page of a new app, and the waiting sign-ins and questions show it', async () => {
   await withDom('<main></main>', async ({ document }) => {
-    const { openAddConnectionPopup, openConnectionPopup, closeConnectionPopup } = await import('../public/connection-popup.js');
-    const submittedBodies = [];
-    const mockApi = async (route, opts = {}) => {
-      if (route === '/api/profiles') return { profiles: [] };
-      if (route === '/api/mcps/probe') return { status: 'ready', url: 'https://mail.example.test/mcp', suggestedName: 'Gmail', transport: 'http' };
-      if (route === '/api/mcps' && opts.method === 'POST') {
-        const body = JSON.parse(opts.body);
-        submittedBodies.push(body);
-        return { mcp: { id: 'gmail_work', name: body.name, accountLabel: body.accountLabel, enabled: true, tools: [] } };
-      }
-      if (route === '/api/mcps') {
-        return {
-          mcps: [{
-            id: 'composio',
-            name: 'Composio',
-            accountLabel: 'Team Workspace',
-            enabled: true,
-            transport: 'http',
-            url: 'https://composio.example.test/mcp',
-            tools: [{ name: 'COMPOSIO_MULTI_EXECUTE_TOOL', enabled: true }],
-            readiness: { ready: true, state: 'ready', label: 'Ready', discoveredTools: 1, enabledTools: 1 },
-            appSignIns: [
-              { id: '1111111111111111', app: 'Gmail', accountLabel: 'Personal', accountId: 'ca_personal', state: 'ready', host: 'connect.composio.dev', url: null, opened: true },
-              { id: '2222222222222222', app: 'Gmail', accountLabel: 'Work', accountId: 'ca_work', state: 'open', host: 'connect.composio.dev', url: 'https://connect.composio.dev/link/ln_work', opened: false },
-            ],
-          }],
-        };
-      }
-      return {};
+    const main = document.querySelector('main');
+    const account = (more) => ({ transport: 'http', enabled: true, profiles: ['all'], readiness: { ready: true, state: 'ready', discoveredTools: 1, enabledTools: 1 }, ...more });
+    const gmail = account({ id: 'gmail', name: 'Gmail', serviceKey: 'gmail', url: 'https://mail.example.test/mcp', tools: [{ name: 'search', enabled: true }] });
+    const composio = account({
+      id: 'composio',
+      name: 'Composio',
+      serviceKey: 'composio',
+      hubProvider: 'composio',
+      isHubParent: true,
+      url: 'https://composio.example.test/mcp',
+      tools: [{ name: 'COMPOSIO_MULTI_EXECUTE_TOOL', enabled: true }],
+      appSignIns: [
+        { id: '1111111111111111', app: 'Gmail', accountLabel: 'Personal', accountId: 'ca_personal', state: 'ready', host: 'connect.composio.dev', url: null, opened: true },
+        { id: '2222222222222222', app: 'Gmail', accountLabel: 'Work', accountId: 'ca_work', state: 'open', host: 'connect.composio.dev', url: 'https://connect.composio.dev/link/ln_work', opened: false },
+      ],
+    });
+    // Composio says which accounts it is signed in to.
+    const hubApps = [{ app: 'gmail', name: 'Gmail', connected: true, accounts: [{ id: 'ca_personal', label: 'Personal', status: 'ACTIVE' }] }];
+    let overview = { mcps: [gmail], agentKeys: [] };
+    const sent = [];
+    const get = (url) => (url === '/api/overview' ? overview : url.startsWith('/api/mcps/composio/hub/apps') ? { apps: hubApps } : {});
+    const ui = {
+      auth: {},
+      peek: get,
+      load: async (url, fn = () => {}) => { fn(get(url)); return get(url); },
+      fresh: async (url) => get(url),
+      api: async (url) => get(url),
+      send: async (method, url, body) => { sent.push({ method, url, body }); return {}; },
+      lastSignIn: () => null,
+      onLive: () => () => {},
+      onLeave() {},
+      title() {},
+      toast() {},
+      go() {},
+      lastPlace: () => '#home',
     };
 
-    // Add Connection form carries accountLabel to POST /api/mcps.
-    await openAddConnectionPopup({ esc, api: mockApi, toast() {} }, {});
-    const urlInput = document.querySelector('#cp-add-url');
-    const acctInput = document.querySelector('#cp-add-form input[name="accountLabel"]');
-    assert.ok(acctInput, 'Add Connection form should include accountLabel input');
-    urlInput.value = 'https://mail.example.test/mcp';
-    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
-    acctInput.value = 'Work';
-    acctInput.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('#cp-add-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(submittedBodies[0]?.accountLabel, 'Work');
-    closeConnectionPopup({ immediate: true, quiet: true });
-
-    // Connection popup shows Personal as signed in and Work as a separate pending sign-in row with accountId.
-    await openConnectionPopup({ esc, api: mockApi, toast() {}, renderConnLogo: () => '' }, 'composio');
+    // The owner names the account on the page of the new app, and the name goes to Loop.
+    const { default: accountPage } = await import('../public/ui/add-account.js');
+    const page = await accountPage(main, ui, { sub: 'gmail', params: new URLSearchParams() }, { ready() {} });
     try {
-      assert.match(document.querySelector('#cp-title').textContent, /Composio.*Team Workspace/s);
-      const pendingRow = document.querySelector('[data-cp-app-signin-row="2222222222222222"]');
-      assert.ok(pendingRow);
-      assert.match(pendingRow.textContent, /Sign in to Gmail \(Work\)/);
-      // One open sign-in: the card names the verified host, not the raw provider account id.
-      assert.match(pendingRow.textContent, /Opens connect\.composio\.dev \(secure\)/);
-      assert.doesNotMatch(pendingRow.textContent, /Account ID/);
-      assert.match(document.body.textContent, /Gmail \(Personal\)/);
+      main.querySelector('[data-act="rename"]').click();
+      const form = main.querySelector('form[data-form="name"]');
+      form.querySelector('[name="label"]').value = 'Work';
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(sent, [{ method: 'PATCH', url: '/api/mcps/gmail', body: { accountLabel: 'Work' } }]);
     } finally {
-      closeConnectionPopup({ immediate: true, quiet: true });
+      page.destroy();
     }
+
+    // The panel of Composio shows Personal as signed in, and Work as a row of its own that waits for its sign-in.
+    overview = { mcps: [composio], agentKeys: [] };
+    const { appPanel } = await import('../public/ui/app-panel.js');
+    const panel = await appPanel(ui, 'composio');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const waits = panel.querySelector('[data-key="ask:2222222222222222"]');
+    assert.match(waits.textContent, /Gmail.*Work, opens connect\.composio\.dev.*Sign in/s);
+    assert.match(panel.querySelector('[data-key="other:composio:gmail"]').textContent, /Gmail.*Personal.*Works/s);
+    assert.equal(panel.querySelectorAll('[data-key^="ask:"]').length, 1);
+    // One open sign-in: the row names the verified host, not the raw account id of the provider.
+    assert.doesNotMatch(panel.textContent, /ca_work|ca_personal/);
+
+    // Home asks for the same one.
+    const { needsOf } = await import('../public/ui/needs.js');
+    const { needRows } = await import('../public/ui/asks.js');
+    main.innerHTML = needRows(needsOf(overview, {}), overview).join('');
+    assert.equal(main.querySelectorAll('[data-act="need-sign-in"]').length, 1);
+    assert.match(main.textContent, /Composio asks you to sign in to Gmail \(Work\)/);
+    assert.match(main.textContent, /Opens connect\.composio\.dev/);
+    assert.doesNotMatch(main.textContent, /Personal|ca_work/);
+
+    // The question of an agent says which account it is for.
+    const { readAsk } = await import('../public/ui/asks-read.js');
+    assert.equal(readAsk({ kind: 'run', detail: { connection: 'Gmail', account: 'Work', tool: 'search', arguments: {} } }).place, 'Gmail Work');
   });
 });
 
@@ -1181,72 +1202,6 @@ test('3. Named action grant "Search Work Gmail" maps to GMAIL_FETCH_EMAILS pinne
   const workAction = actionsBoth.find((a) => a.id === 'action:gmail.search:ca_work');
   assert.equal(translateNamedActionCall(workAction, { query: 'q', tool_slug: 'GMAIL_SEND_EMAIL' }).ok, false);
   assert.equal(translateNamedActionCall(workAction, { query: 'q', connected_account_id: 'ca_personal' }).ok, false);
-
-  // OAuth consent UI lets owner pick "Search Work Gmail" without picking COMPOSIO_MULTI_EXECUTE_TOOL.
-  await withDom('<button id="oauth-allow"></button><button id="oauth-expand"></button><div id="oc-drawer"><div id="oc-picker"></div></div>', async ({ document }) => {
-    const picker = mountOAuthConsentPicker(document.body, {
-      esc,
-      api: async (route) => route === '/api/overview'
-        ? {
-            mcps: [{
-              ...conn,
-              namedActions: actionsBoth.map(publicNamedAction),
-            }],
-            categories: [],
-          }
-        : { secrets: [] },
-      renderConnLogo: () => '',
-      groupConnectionsByCategory: () => [],
-      clientName: 'OpenMausBot',
-      offerOneConnection: true,
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-    document.querySelector('[data-oc-pick-one]').click();
-    const sel = document.getElementById('oc-one-connection');
-    sel.querySelector(`option[value="${conn.id}"]`).selected = true;
-    sel.dispatchEvent(new Event('change'));
-
-    const workBox = document.querySelector('[data-oc-action][value="action:gmail.search:ca_work"]');
-    assert.ok(workBox, 'expected Search Work Gmail checkbox');
-    assert.match(workBox.closest('label').textContent, /Search Work Gmail/);
-    workBox.checked = true;
-    workBox.dispatchEvent(new Event('change', { bubbles: true }));
-    assert.deepEqual(picker.getApprovalPayload(), {
-      profile: 'all',
-      access: {
-        allowedConnections: [conn.id],
-        allowedSkills: [],
-        memoryAccess: 'none',
-        canManage: false,
-        secrets: [],
-        toolGrants: { [conn.id]: ['action:gmail.search:ca_work'] },
-      },
-    });
-  });
-
-  // Agent popup renders the readable title "Search Work Gmail".
-  await withDom('<main></main>', async ({ document }) => {
-    const { openAgentPopup, closeAgentPopup } = await import('../public/agent-popup.js');
-    const scopedAgent = {
-      id: 'ag_work_gmail', name: 'OpenMausBot', kind: 'other', enabled: true,
-      allowedConnections: [conn.id], allowedSkills: [], secrets: [], canManage: false, memoryAccess: 'none',
-      toolGrants: { [conn.id]: ['action:gmail.search:ca_work'] },
-    };
-    await openAgentPopup({
-      esc,
-      api: async (route) => route === '/api/agents'
-        ? { agents: [scopedAgent], connected: [] }
-        : route === '/api/overview'
-          ? { mcps: [{ ...conn, namedActions: actionsBoth.map(publicNamedAction) }] }
-          : { entries: [] },
-      addAgent() {},
-    }, scopedAgent.id, 'access');
-    try {
-      assert.match(document.querySelector('#ap-pane').textContent, /Search Work Gmail/);
-    } finally {
-      closeAgentPopup({ immediate: true, quiet: true });
-    }
-  });
 
   // MCP execution: agent with ONLY "Search Work Gmail" grant.
   const dispatched = [];
