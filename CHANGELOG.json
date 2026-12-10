@@ -1,0 +1,153 @@
+{
+  "schema": 1,
+  "repo": "mattsegura/loop",
+  "updatedAt": "2026-12-10T20:10:18.046Z",
+  "releases": [
+    {
+      "version": "v1.1.0",
+      "date": "2026-12-10",
+      "publishedAt": "2026-12-10T20:10:18.046Z",
+      "title": "Five Gates, One Ledger",
+      "summary": "Loop's core was rebuilt from first principles. Every agent call now passes the same five gates: Front Desk (who is asking), Intake Desk (what it writes), Safety Board (what it may do), Sealed Courier (signed relay) and Exit Scanner (no secret gets out). All of it lands in one ledger. Hosted Loop is also free now.",
+      "source": "loop-cloud@7c76e6d",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "One ledger for everything",
+          "detail": "A row-level SQLite ledger per workspace with a bounded connection pool replaces scattered state."
+        },
+        {
+          "kind": "new",
+          "title": "One exit for secrets",
+          "detail": "Every MCP answer leaves through a single redaction boundary with a two-tier floor, so a Vault value cannot slip out by another path."
+        },
+        {
+          "kind": "new",
+          "title": "Signed relay envelopes",
+          "detail": "Each paired computer signs what it relays, and catalog sync survives deletes without bringing old apps back."
+        },
+        {
+          "kind": "new",
+          "title": "Hosted Loop is free",
+          "detail": "No paywall on /mcp, pairing or invites. Loop Cloud, the always-on computer, has a waitlist."
+        },
+        {
+          "kind": "improved",
+          "title": "Agents name themselves",
+          "detail": "A new agent takes the name it gives at sign-in. A name you chose is never changed."
+        },
+        {
+          "kind": "improved",
+          "title": "Search finds the app for the job",
+          "detail": "When no connected tool fits, search suggests up to three Catalog apps with the call that adds them."
+        },
+        {
+          "kind": "improved",
+          "title": "Waiting is not failing",
+          "detail": "A sign-in an agent waits on comes back as needs_user with the next step, and paused calls show up in status."
+        },
+        {
+          "kind": "improved",
+          "title": "Composio stays on your own account",
+          "detail": "Loop no longer runs a managed Composio. Agents still add a hub app in one call."
+        },
+        {
+          "kind": "improved",
+          "title": "Faster gateway",
+          "detail": "O(1) credential lookups, a warm catalog cache and no repeat redaction on built-in tool lists."
+        },
+        {
+          "kind": "fixed",
+          "title": "Honest Home status, agent presence and settings wording"
+        },
+        {
+          "kind": "fixed",
+          "title": "Device sign-in keeps the tool grants you gave it"
+        },
+        {
+          "kind": "internal",
+          "title": "Unified Principal, route table and one typed write gate behind every route"
+        },
+        {
+          "kind": "internal",
+          "title": "Test teardown retries temp-folder removal, so a late write cannot fail a run"
+        }
+      ]
+    },
+    {
+      "version": "v1.0.2",
+      "date": "2026-12-10",
+      "title": "Faster, stricter secret masking",
+      "summary": "The Vault redactor now reads each response once, whatever its size, and masks secrets inside JSON before anything else.",
+      "source": "loop-cloud@a10e121",
+      "changes": [
+        {
+          "kind": "improved",
+          "title": "Secret masking decodes first and scans each response once (Aho-Corasick), so long outputs stay fast"
+        },
+        {
+          "kind": "improved",
+          "title": "JSON-first masking: secrets inside JSON values are hidden before the text pass"
+        },
+        {
+          "kind": "fixed",
+          "title": "Short numeric secrets are matched as whole tokens, so ordinary numbers are left alone"
+        },
+        {
+          "kind": "new",
+          "title": "Apps you have not approved can no longer read from the Vault"
+        }
+      ]
+    },
+    {
+      "version": "v1.0.1",
+      "date": "2026-12-10",
+      "title": "Six tools, a thin relay and loop share",
+      "summary": "The first sync after launch brings the smaller MCP surface, the paired relay and a lot of hardening.",
+      "source": "loop-cloud@5819cbf",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "MCP v2: every agent works through six tools"
+        },
+        {
+          "kind": "new",
+          "title": "Thin paired relay and the loop share command"
+        },
+        {
+          "kind": "new",
+          "title": "Profiles switch on their own based on the repo an agent works in"
+        },
+        {
+          "kind": "new",
+          "title": "Login service for apps that sign in with a browser"
+        },
+        {
+          "kind": "improved",
+          "title": "Search understands word stems and app aliases"
+        },
+        {
+          "kind": "improved",
+          "title": "Agent experience rounds 1 to 3: clearer answers and next steps for agents"
+        },
+        {
+          "kind": "improved",
+          "title": "Security and Vault masking hardening"
+        }
+      ]
+    },
+    {
+      "version": "v1.0.0",
+      "date": "2026-12-09",
+      "title": "Loop is open source",
+      "summary": "The local Loop gateway is public under the GNU AGPL-3.0: one place for your agents to reach your apps, with your keys kept in an encrypted Vault.",
+      "source": "initial",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "First public release of the Local Loop gateway"
+        }
+      ]
+    }
+  ]
+}

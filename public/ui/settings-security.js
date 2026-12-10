@@ -53,7 +53,7 @@ export function pinRow(app) {
 
   const stepLine = () => {
     if (step.at === 'fresh') {
-      return h`<div class="KV nb set-tall" data-key="pin:fresh">${say({ icon: 'key', title: 'Sign in again first', text: 'Then you have 10 minutes to choose a new PIN.', end: h`${btn('Sign out', { act: 'pin-fresh', size: 'sm' })}${btn('Cancel', { act: 'pin-close', kind: 'g', size: 'sm' })}` })}</div>`;
+      return h`<div class="KV nb set-tall" data-key="pin:fresh">${say({ icon: 'key', title: "Confirm it's you", text: 'Sign in again, and Loop brings you back here. Then you have 10 minutes to choose a new PIN.', end: h`${btn('Sign in again', { act: 'pin-fresh', size: 'sm' })}${btn('Cancel', { act: 'pin-close', kind: 'g', size: 'sm' })}` })}</div>`;
     }
     if (step.at === 'password') {
       return h`<div class="KV nb set-tall" data-key="pin:password"><form class="set-fm ${PRIVATE}" data-form="pin-password" novalidate>
@@ -186,7 +186,7 @@ export function passkeysRow(app) {
     ? editLine({ name: 'passkey-name', label: 'Name', value: nameOf(p), start: p.name || '', open: true, first, max: PASSKEY_NAME_MAX, placeholder: 'My Mac', bad: state.bad })
     : h`<div class="KV ${first ? 'nb' : ''}" data-key="passkey:${p.id}"><s>${nameOf(p)}</s><b>${passkeyAdded(p)}</b>${link('Rename', 'passkey-rename', p)}${link('Remove', 'passkey-remove', p, 'm')}</div>`);
   const addLine = (first) => h`<div class="KV ${first ? 'nb' : ''}" data-key="passkeys:add"><s role="status">${can() ? state.line || PASSKEY_ADD : NO_PASSKEYS}</s>${can() ? lk('Add a passkey', 'passkey-add') : ''}</div>`;
-  const freshLine = () => h`<div class="KV nb set-tall" data-key="passkeys:fresh">${say({ icon: 'lock', title: 'Sign in again first', text: 'Then you can change your passkeys.', end: h`${btn('Sign out', { act: 'passkey-fresh', size: 'sm' })}${btn('Cancel', { act: 'passkey-close', kind: 'g', size: 'sm' })}` })}</div>`;
+  const freshLine = () => h`<div class="KV nb set-tall" data-key="passkeys:fresh">${say({ icon: 'lock', title: "Confirm it's you", text: 'Sign in again, and Loop brings you back here to change your passkeys.', end: h`${btn('Sign in again', { act: 'passkey-fresh', size: 'sm' })}${btn('Cancel', { act: 'passkey-close', kind: 'g', size: 'sm' })}` })}</div>`;
 
   return {
     name: 'passkeys',
@@ -429,9 +429,15 @@ export function rulesRow(app) {
           const off = RANK[mode] < RANK[floorOf(rule.id, now)];
           return h`<button type="button" role="radio" data-act="rule" data-rule="${rule.id}" data-value="${mode}"${attrs({ 'aria-checked': String(mode === now[rule.id]), 'aria-disabled': off ? 'true' : null, title: off ? 'Look at things is stricter' : null })}>${text}</button>`;
         })}</span>`, { first: !i }))}
-        <p class="Q set-note">Guard asks for your PIN. One app or one secret can have its own rule.</p>`);
+        ${RULES.some((rule) => now[rule.id] === 'guard') && !ui.auth.vaultPinSet
+          ? h`<div class="KV nb set-tall" data-key="rules:nopin">${say({ icon: 'key', title: 'Guard asks for your Vault PIN, and you have none yet', text: 'Until you choose one, an agent that needs Guard waits for you.', end: btn('Choose a PIN', { act: 'rule-pin', size: 'sm' }) })}</div>`
+          : h`<p class="Q set-note">Guard asks for your PIN. One app or one secret can have its own rule.</p>`}`);
     },
     acts: {
+      'rule-pin': async () => {
+        try { await makePin(app.panel(), ui, { text: 'Choose a PIN' }); } catch (err) { ui.toast(err.message, { kind: 'err' }); }
+        app.draw();
+      },
       rule: async (hit) => {
         const rule = RULES.find((r) => r.id === hit.dataset.rule);
         const mode = hit.dataset.value;
@@ -505,14 +511,14 @@ export function placesRow(app) {
     name: 'places',
     row: () => {
       if (ui.inAccount() && needsFresh) {
-        return { lead: tile('mon'), title: 'Where you are signed in', value: 'Sign in again' };
+        return { lead: tile('mon'), title: 'Where you are signed in', value: "Confirm it's you" };
       }
       const all = places();
       return all?.length ? { lead: tile('mon'), title: 'Where you are signed in', value: plural(all.length, 'place') } : null;
     },
     panel: () => {
       if (ui.inAccount() && needsFresh) {
-        return opened(h`<div class="KV nb set-tall" data-key="places:fresh">${say({ icon: 'mon', title: 'Sign in again first', text: 'Sign in again to view or manage your active sessions.', end: btn('Sign out', { act: 'places-fresh', size: 'sm' }) })}</div>`);
+        return opened(h`<div class="KV nb set-tall" data-key="places:fresh">${say({ icon: 'mon', title: "Confirm it's you", text: 'Loop shows your sessions only right after you sign in. Sign in again, and Loop brings you back here.', end: h`${btn('Sign in again', { act: 'places-fresh', size: 'sm' })}${btn('Cancel', { act: 'places-close', kind: 'g', size: 'sm' })}` })}</div>`);
       }
       const all = ordered();
       return opened(h`
@@ -557,6 +563,8 @@ export function placesRow(app) {
         }
         await read();
       },
+      // The row's own button opens and closes its panel.
+      'places-close': (hit) => hit.closest('.set, .sh')?.querySelector('.hit[data-row="places"]')?.click(),
       'places-fresh': (hit) => {
         ui.signOut(hit);
         try { sessionStorage.setItem('loop_post_login_hash', '#settings/places'); } catch { /* then Loop opens Home */ }

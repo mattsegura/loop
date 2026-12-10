@@ -338,7 +338,9 @@ function loadPosthogBundle(cfg) {
     if (!ph || typeof ph.init !== 'function') return;
     ph.init(cfg.key, {
       api_host: cfg.host,
-      persistence: 'sessionStorage',
+      // localStorage (no cookies): one anonymous ID per browser, so each new tab does not make a new person
+      // that identify() then merges (PostHog caps merged IDs per person and drops events past the cap).
+      persistence: 'localStorage',
       person_profiles: 'identified_only',
       autocapture: true,
       rageclick: true,

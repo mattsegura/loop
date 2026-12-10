@@ -36,9 +36,10 @@
 .sh button.TL { width: 100%; }
 .sh .gi-all .TL { padding: 12px 14px 12px 12px; }
 .sh .gi-apps { gap: 10px; }
-.gi-dt { display: flex; justify-content: center; gap: 8px; margin-top: 40px; }
-.gi-dt u { width: 7px; height: 7px; border-radius: 50%; background: var(--card-line); }
-.gi-dt u.y { background: var(--ink); }
+.gi-dt { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin: 40px 0 0; padding: 0; list-style: none; }
+.gi-dt li { font-size: 12px; line-height: 1; color: var(--mut); border: 1px solid var(--card-line); border-radius: 999px; padding: 5px 11px; }
+.gi-dt li.y { color: var(--ink); border-color: var(--ink); }
+.gi-dt li.k { color: var(--ok, var(--ink)); }
 .gi-ags ~ .gi-dt { margin-top: 44px; }
 .gi-later { display: flex; justify-content: center; gap: 24px; margin-top: 18px; }
 .gi-find { margin-top: 14px; }

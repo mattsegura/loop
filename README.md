@@ -4,6 +4,8 @@ Loop is one personal gateway for all your AI agents — Claude Code, Antigravity
 
 Loop runs locally on loopback (`127.0.0.1`) or as a hosted workspace (`useloop.sh`), bridges remote MCP servers, multi-app hubs (**Composio**, **treg**), OpenAPI/GraphQL/REST APIs, and local `stdio` / `loop-cli-tool` CLI programs behind a streamlined **4-tool MCP surface**, and manages everything from one dashboard.
 
+What Loop is and why it is built this way, in one page: [docs/vision.md](docs/vision.md).
+
 ![Loop Home dashboard](docs/screenshots/home.png)
 
 | Vault (Encrypted Secrets & Approvals) | Settings (Agents, People & Security) |
@@ -60,16 +62,18 @@ loop update --agents-only  # refresh hosted agent skill only
 loop rollback              # switch back to the previous release
 ```
 
-## Built-in 4-Tool MCP Surface
+## Built-in MCP surface
 
-Loop exposes exactly four tools on `/mcp` (plus direct upstream tools when an agent uses `direct` or selected-action mode):
+Loop exposes six core tools on `/mcp`: `loop__search`, `loop__inspect`, `loop__run`, `loop__write`, `loop__handoff` and `loop__resume` (plus direct upstream tools when an agent uses `direct` or selected-action mode). `loop__save` is a legacy alias of `loop__write` and `loop__handoff` that older clients still call.
 
 | Tool | Description |
 | --- | --- |
 | `loop__search` | Read-only search across `all`, `tools`, `connections`, `catalog` (the apps that Loop can add), `skills`, `memory`, `vault` metadata (never raw values), `profiles`, and `status` (what waits for the user). Pass `queries` (up to 10) for multi-step discovery; top tool matches carry inline `inputSchema`, and clear skill matches carry `SKILL.md`. `type: "memory"` without a query returns the `<200`-line Memory index. |
 | `loop__inspect` | Full details for one `id` or up to 20 `ids`: `tool`, `connection`, `skill`, `memory`, `profile`, or paged large tool output (`result`). |
 | `loop__run` | Execute `<connection_id>__<tool_name>` with `arguments`, or batch up to 10 sequential/parallel `calls` with `{"$from": "calls[0].output.id"}` and `pick`. Supports `account`, `operationId`, `{{vault:KEY}}` placeholder injection, secret redaction, Allow/Ask/Guard approvals, and `signIn` links. |
-| `loop__save` | Create, update, sync, invite, prepare a Profile `install` preview, or delete a `connection` (by address, or by the `catalogId` of an app), `skill`, `memory` note, `profile`, `agent`, `invite`, `job_default`, or Vault entry (`api_key`, `login`, `payment`, `note` via `action: "capture"`). Batch up to 20 writes with `items` or delete up to 50 with `ids`. Toggle an agent's own Memory with `type: "agent", action: "memory"`. |
+| `loop__write` | Create, update, sync, invite, prepare a Profile `install` preview, or delete a `connection` (by address, or by the `catalogId` of an app), `skill`, `memory` note, `profile`, `agent`, `invite`, `job_default`, or Vault entry (`api_key`, `login`, `payment`, `note` via `action: "capture"`). Batch up to 20 writes with `items` or delete up to 50 with `ids`. Toggle an agent's own Memory with `type: "agent", action: "memory"`. |
+| `loop__handoff` | Hand a step to a person: a sign-in or connect link, a page to type a key (`api_key` capture), an approval, or a link that connects another agent. Returns the URL to share once and a `continuationId`. |
+| `loop__resume` | Pick up paused work after the user finished the step: `loop__resume({ continuationId })`. `loop__search({ type: "status" })` lists what waits. |
 
 When Memory is enabled for an agent, Loop appends a compact **`<200`-line Memory index** (owner-approved pins inline, other notes as one-line titles) to MCP `instructions` on connect.
 
@@ -92,7 +96,7 @@ Loop ships five focused, plain-English skills under `skills/`:
 - **Multi-account labels:** Separate multiple Accounts of the same service by **Label** (`Personal`, `Work`, `Prod`), **Place** (`Cloud` or a paired computer), and **Default**.
 - **Capability Map & Job Defaults:** `loop__search` matches jobs to the right tool across your workspace and honors your configured **Job Defaults** when multiple connections can perform the same job.
 - **Portable Profile bundles (`loop.profile.v1`):** Export any Profile (`GET /api/profiles/:id/export` or `loop profile export <id>`) as a secret-free Markdown prompt, install link (`#install=...`), or JSON bundle carrying instructions, Skills, Job Defaults, approval hints, and non-secret Connection descriptors (never Vault values, OAuth tokens, local commands/paths, or Memory notes). Import safely with preview and confirmation (`POST /api/profiles/import` or `loop profile import`).
-- **Connect Links:** Generate a single-use Connect Link (`loop__save({ type: "connection", action: "invite", ... })`) so someone else can connect an account without needing a Loop login.
+- **Connect Links:** Generate a single-use Connect Link (`loop__write({ type: "connection", action: "invite", ... })`) so someone else can connect an account without needing a Loop login.
 
 ### Profiles, Mount / Yield & Agents
 - **Profiles (and General):** Group the exact Connections, selected tools, Skills, Profile instructions, and scoped Memory notes needed for one role, product, or repository. Profiles prevent context rot without blocking native host tools. **General** is the default account-wide profile.
@@ -102,7 +106,7 @@ Loop ships five focused, plain-English skills under `skills/`:
 ### Plain Markdown Memory
 - Short Markdown notes stored in `memory.json`, scoped globally or to a Profile.
 - **Compact `<200`-line startup index:** Owner-approved pins appear inline; other notes appear as one-line titles.
-- **Per-agent toggle & External mode:** Any agent can turn its own Memory on or off (`loop__save({ type: "agent", action: "memory", data: { memory: "on"|"off" } })`), and workspaces can switch Memory to **External mode** to delegate storage to a connected backend such as **Mem0**, **Supermemory**, or **Obsidian**.
+- **Per-agent toggle & External mode:** Any agent can turn its own Memory on or off (`loop__write({ type: "agent", action: "memory", data: { memory: "on"|"off" } })`), and workspaces can switch Memory to **External mode** to delegate storage to a connected backend such as **Mem0**, **Supermemory**, or **Obsidian**.
 
 ### Vault & Approvals (Allow / Ask / Guard)
 - **AES-256-GCM encryption at rest:** `vault.json` encrypted with a 32-byte owner-only key (`vault.key` mode `0600`, or wrapped `vault.dek` via `LOOP_VAULT_KEK` on servers). Only the signed-in owner on the Loop web page can reveal values or change Guard rules.

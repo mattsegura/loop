@@ -137,7 +137,7 @@ export function agentPanel(my, id) {
     const since = day(a.createdAt);
     const maker = a.parentAgentId ? my.agents.find((p) => p.id === a.parentAgentId) : null;
     const place = maker ? `A helper of ${maker.name}${a.ephemeral ? `. ${endsIn(a)}` : ''}`
-      : computer ? `On ${computer}${since ? `, since ${since}` : ''}` : since ? `Since ${since}` : '';
+      : computer ? `Connects from ${computer}${since ? `, since ${since}` : ''}` : since ? `Since ${since}` : '';
     const on = toggle(a.enabled !== false, 'on', { label: `${a.name} can use Loop` });
     if (a.enabled === false) return { title: `${a.name} is off`, sub: 'It cannot use Loop.', end: btn('Turn it on', { act: 'on', size: 'sm' }) };
     if (stopped) return { title: `Loop stopped ${a.name}`, sub: 'It did the same thing 200 times in one minute.', end: h`${btn('Let it go on', { act: 'go-on', size: 'sm', data: { id: stopped.id } })}${on}` };

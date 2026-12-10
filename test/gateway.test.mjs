@@ -1539,7 +1539,8 @@ describe('Loop MCP Gateway End-to-End', () => {
 
       // Still signed out: the wait gives up and repeats the link.
       const timedOut = await tool('loop__save', { type: 'connection', action: 'sync', id: connId, data: { waitForSignIn: 0.1 } });
-      assert.equal(timedOut.json.result.isError, true);
+      assert.notEqual(timedOut.json.result.isError, true, 'waiting for the user is not a failure');
+      assert.equal(body(timedOut).status, 'needs_user');
       assert.equal(body(timedOut).signedIn, false);
       assert.equal(body(timedOut).signInUrl, signInUrl);
 
@@ -1720,7 +1721,8 @@ describe('Loop MCP Gateway End-to-End', () => {
 
     // Still the old key: the wait gives up and points at the key page again.
     const timedOut = await tool('loop__save', { type: 'connection', action: 'sync', id: connId, data: { waitForSignIn: 0.1 } });
-    assert.equal(timedOut.json.result.isError, true);
+    assert.notEqual(timedOut.json.result.isError, true, 'waiting for the user is not a failure');
+    assert.equal(body(timedOut).status, 'needs_user');
     assert.equal(body(timedOut).signedIn, false);
     assert.equal(body(timedOut).signInUrl, undefined);
     assert.equal(body(timedOut).updateKeyUrl, updateKeyUrl);

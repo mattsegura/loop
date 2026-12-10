@@ -1,0 +1,11 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /w/
+Disallow: /mcp
+Disallow: /a/
+Disallow: /p/
+Disallow: /j/
+Disallow: /invite
+
+Sitemap: https://useloop.sh/sitemap.xml

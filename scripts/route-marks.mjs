@@ -21,6 +21,7 @@ import {
   WRITE_REGISTRY,
 } from '../lib/mcp/surface-registry.mjs';
 import { isMainModule } from '../lib/main-module.mjs';
+import { routeScopeOf } from '../lib/route-table.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -293,6 +294,15 @@ export async function routeMarkProblems(root = ROOT) {
     if (wrong) problems.push(`${route}: ${wrong}.`);
   }
   return problems.sort();
+}
+
+/** Returns route parity + runtime route-table scope metadata for each marked route. */
+export function routeCapabilities() {
+  return Object.entries(ROUTE_MARKS).map(([route, mark]) => ({
+    route,
+    scope: routeScopeOf(route.replace(/\[[^\]]*\]/g, '')),
+    mark,
+  }));
 }
 
 if (isMainModule(import.meta.url)) {

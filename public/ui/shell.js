@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 /* ---------- the top and the menu ---------- */
 
 /**
- * frame({ bare }) hides the menu (sign-in, set up, the page of a link). nav = home, agents, skills, vault, add, settings. back = { label, href }.
+ * frame({ bare }) hides the menu (sign-in, set up, the page of a link). nav = home, agents, skills, memory, vault, add, settings. back = { label, href }.
  * With nav 'add' the + of the menu is an X: it goes to `close`, as Escape does (app.js).
  */
 export function frame({ bare = false, nav = '', back = null, close = '#home' } = {}) {

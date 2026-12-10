@@ -18,14 +18,16 @@ const WORDS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eig
 /** 3 → "three". From 11 on: the number. */
 export const inWords = (n) => WORDS[n] || String(n);
 
-/** This account can use Loop now. `billing` is GET /api/billing: a Loop that sells no plans is always open. */
-export const hasPlan = (billing) => !billing?.billingEnabled || Boolean(billing.invited || (billing.loopConnectActive && billing.plan !== 'free'));
+/** This account can use Loop now. `billing` is GET /api/billing. Hosted Loop is free (2026-12-10), so the server's
+ *  loopConnectActive is true for every hosted account; a Loop that sells no plans is always open. */
+export const hasPlan = (billing) => !billing?.billingEnabled || Boolean(billing.invited || billing.loopConnectActive);
 
 /** Numbered steps: steps([['Copy this', command('…')], ['Say yes', 'Your agent asks you one time.']]). */
 export const steps = (all) => h`<ol class="gi-st">${all.map(([title, what], i) => h`<li><i class="F p" aria-hidden="true">${i + 1}</i><div><b>${title}</b>${typeof what === 'string' ? h`<p>${what}</p>` : what}</div></li>`)}</ol>`;
 
-/** The three dots under the first steps. */
-export const dots = (now) => h`<div class="gi-dt" aria-hidden="true">${[1, 2, 3].map((n) => h`<u class="${n === now ? 'y' : ''}"></u>`)}</div>`;
+/** The three named steps under the first steps: 1 Your agent, 2 Its first app, 3 Try it. */
+const STEP_NAMES = ['Your agent', 'Its first app', 'Try it'];
+export const dots = (now) => h`<ol class="gi-dt" aria-label="Step ${now} of 3">${STEP_NAMES.map((name, i) => h`<li class="${i + 1 === now ? 'y' : i + 1 < now ? 'k' : ''}"${i + 1 === now ? ' aria-current="step"' : ''}>${i + 1} ${name}</li>`)}</ol>`;
 
 /** A line to say to an agent: sayThis('Try it. Say this to Cursor:', 'What is new in my inbox?'). The click gives data-act "copy". */
 export const sayThis = (label, line) => h`<div class="L"><div class="R st"><div class="T wr"><s>${label}</s><b>${line}</b></div>${btn('Copy', { act: 'copy', kind: 'o', size: 'sm', data: { text: line } })}</div></div>`;

@@ -1,4 +1,5 @@
-// Settings, Plan: the plan and what it costs, the invites for friends, and the waitlist of Enterprise.
+// Settings, Plan: hosted Loop is free (2026-12-10). Loop Cloud, a computer that Loop runs for you, is the one paid
+// plan and is a waitlist until it exists. People who paid for Loop Connect before keep it, and can manage or stop it.
 // Money pages are Stripe's own: Loop opens them and never asks for a card.
 import { attrs, btn, confirmIn, day, field, h, kv, lk, need, plural, PRIVATE, tile } from './kit.js';
 import { safeSignInUrl } from './signin.js';
@@ -17,7 +18,7 @@ const price = (billing, id, other) => billing.plans?.find((p) => p.id === id)?.p
 /** Which of the plans this Loop has: local, pro, team, enterprise. */
 function planNow(billing) {
   if (billing.plan === 'team' || billing.plan === 'enterprise') return billing.plan;
-  return billing.plan === 'pro' || billing.pastDue || (billing.loopConnectActive && !billing.selfHosted) ? 'pro' : 'local';
+  return billing.plan === 'pro' || billing.pastDue ? 'pro' : 'local';
 }
 /** What the plan costs each month. */
 function costNow(billing) {
@@ -40,6 +41,7 @@ export function planRow(app) {
   let checkout = ''; // the way back from the payment page: looking, done, closed, late
   let sessionId = '';
   let team = null; // what "Choose" of Team opened: { people } or { waitlist, bad, joined }
+  let cloud = null; // the Loop Cloud waitlist: { bad, joined }
   const billing = () => app.get('billing');
   const draw = () => app.draw();
   const there = () => { const b = billing(); return Boolean(b && (b.billingEnabled || b.selfHosted || pays(b))); };
@@ -76,6 +78,8 @@ export function planRow(app) {
     draw();
   }
 
+  // Hosted Loop is free, so loopConnectActive is true without a payment: a payment shows as a plan that is not free.
+  const paid = () => Boolean(billing()?.plan && billing().plan !== 'free');
   /** The person comes back from the payment page: is the payment there? */
   async function look() {
     checkout = 'looking';
@@ -88,12 +92,12 @@ export function planRow(app) {
       } catch (err) {
         if (i === LOOKS_FOR_PAYMENT - 1) console.warn('[Loop] payment', err);
       }
-      if (billing()?.loopConnectActive) break;
+      if (paid()) break;
       await app.read('billing');
-      if (billing()?.loopConnectActive) break;
+      if (paid()) break;
     }
     if (!ui.isCurrent()) return;
-    checkout = billing()?.loopConnectActive ? 'done' : 'late';
+    checkout = paid() ? 'done' : 'late';
     app.read('invites', 'devices', 'people');
     draw();
   }
@@ -117,7 +121,7 @@ export function planRow(app) {
       return say({ icon: 'zap', title: left > 0 ? `Your free time ends in ${plural(left, 'day')}` : 'Your free time ends today', text: `Then ${b.planName} is $${costNow(b)} a month.`, end: h`${btn('Keep it', { act: 'plan-keep', size: 'sm' })}${btn('Stop it', { act: 'plan-stop', kind: 'g', size: 'sm' })}` });
     }
     if (pays(b) && b.cancelAtPeriodEnd) return need({ lead: tile('zap', 'wb'), title: b.currentPeriodEnd ? `Your plan ends on ${day(b.currentPeriodEnd)}` : 'Your plan ends soon', sub: 'Loop works until then.', end: btn('Keep the plan', { act: 'plan-portal', size: 'sm' }) });
-    if (ended(b)) return need({ bad: true, lead: tile('ban', 'nb'), title: 'Your plan ended', sub: `Loop works on ${thisPlace() === 'This phone' ? 'one computer' : thisPlace()} only. Nothing is lost.`, end: btn('Start it again', { act: 'plan-pro', size: 'sm' }) });
+    if (ended(b) && b.selfHosted) return need({ bad: true, lead: tile('ban', 'nb'), title: 'Your plan ended', sub: `Loop works on ${thisPlace() === 'This phone' ? 'one computer' : thisPlace()} only. Nothing is lost.` });
     if (resume() && b.loopConnectActive) return say({ icon: 'mac', title: 'A computer waits for you', text: 'You can go on now.', end: btn('Add a computer', { href: `#agents/add-computer?resume_install=${encodeURIComponent(resume())}`, size: 'sm' }) });
     return '';
   };
@@ -135,16 +139,26 @@ export function planRow(app) {
     return h`<div class="KV nb set-seats" data-key="team"><s>How many people are you?</s><span class="set-step"><button type="button" class="J minus" data-act="plan-people" data-add="-1" aria-label="One person less"${attrs({ disabled: team.people <= 1 })}></button><b aria-live="polite">${team.people}</b><button type="button" class="J plus" data-act="plan-people" data-add="1" aria-label="One person more"${attrs({ disabled: team.people >= MAX_PEOPLE })}></button></span>${btn(`Go on, $${cost} a month`, { act: 'plan-team-go', size: 'sm' })}</div>`;
   };
 
+  const cloudLine = () => {
+    const b = billing();
+    if (!cloud) return '';
+    if (cloud.joined || b.waitlistPlans?.includes('cloud')) return say({ icon: 'zap', title: 'You are on the Loop Cloud list', text: 'Loop writes to you when it is ready.' });
+    return waitForm('cloud-list', { email: ui.auth.email, bad: cloud.bad, text: 'Loop Cloud is not ready yet. Leave your email, and Loop writes to you.' });
+  };
+
   const cards = () => {
     const b = billing();
     const now = planNow(b);
     if (now === 'enterprise') return ''; // nothing to choose
-    const free = b.trialEligible && !hasBill(b) ? ` ${b.trialDays || 7} days for free.` : '';
-    return h`<div class="GR c3 m1 set-plans">
-      ${card('local', now, { name: 'Local', cost: '$0', text: `It works on ${thisPlace() === 'This phone' ? 'one computer' : thisPlace()} only.`, button: btn('Choose', { act: 'plan-local', kind: 'o', size: 'sm fw' }) })}
-      ${card('pro', now, { name: 'Loop Connect', cost: `$${price(b, 'pro', 12)}`, per: 'a month', text: `On all the time, with 2 computers.${free}`, button: btn('Choose', { act: 'plan-pro', kind: hasBill(b) ? 'o' : '', size: 'sm fw' }) })}
-      ${card('team', now, { name: 'Team', cost: `$${price(b, 'team', 24)}`, per: 'a person, a month', text: 'Many people share the same apps.', button: btn(b.teamCheckoutEnabled ? 'Choose' : b.waitlistPlans?.includes('team') ? 'You are on the list' : 'Join the waitlist', { act: 'plan-team', kind: 'o', size: 'sm fw' }) })}
-    </div>`;
+    const onList = b.waitlistPlans?.includes('cloud') || cloud?.joined;
+    const free = b.selfHosted
+      ? h`<div class="set-plan is-now"><b>Local</b><div class="set-cost"><em>$0</em></div><p>Free and open source. It works on ${thisPlace() === 'This phone' ? 'one computer' : thisPlace()}, while it is on. Hosted Loop at useloop.sh is free too.</p>${btn('You have this', { size: 'sm fw', disabled: true })}</div>`
+      : h`<div class="set-plan ${now === 'local' ? 'is-now' : ''}"><b>Loop</b><div class="set-cost"><em>$0</em></div><p>Hosted and always on. All your agents, apps, keys, skills and memory, and every computer you pair.</p>${now === 'local' ? btn('You have this', { size: 'sm fw', disabled: true }) : ''}</div>`;
+    const cloudCard = h`<div class="set-plan"><b>Loop Cloud</b><div class="set-cost"><em>Soon</em></div><p>A computer in the cloud that Loop runs for you. Your agents, CLIs and local MCP servers live there and stay on.</p>${btn(onList ? 'You are on the list' : 'Join the waitlist', { act: 'plan-cloud', kind: 'o', size: 'sm fw', disabled: Boolean(onList) })}</div>`;
+    const paid = now === 'pro' && !b.selfHosted
+      ? h`<div class="set-plan is-now"><b>Loop Connect</b><div class="set-cost"><em>$${costNow(b)}</em><s>a month</s></div><p>From before hosted Loop was free. It keeps working until you stop it, and you can text your agents.</p>${b.canManageBilling ? btn('Manage or stop', { act: 'plan-portal', kind: 'o', size: 'sm fw' }) : btn('You have this', { size: 'sm fw', disabled: true })}</div>`
+      : '';
+    return h`<div class="GR ${paid ? 'c3' : 'c2'} m1 set-plans">${free}${paid}${cloudCard}</div>`;
   };
 
   const lines = () => {
@@ -154,7 +168,7 @@ export function planRow(app) {
     const out = [];
     if (devices && b.loopConnectActive && !b.selfHosted) {
       const used = devices.length;
-      out.push(['Computers', h`<b>${max === null ? used : `${used} of ${max}`}</b>${b.canManageExtraDevices ? h`${b.extraDevices > 0 && (max === null || used < max) ? lk('One less', 'plan-less') : ''}${lk(`Add one, $${b.extraDevicePriceMonthly || 5} a month`, 'plan-more')}` : ''}`]);
+      out.push(['Computers', h`<b>${max === null ? used : `${used} of ${max}`}</b>${b.canManageExtraDevices && b.extraDevices > 0 ? lk(`Stop paying for ${plural(b.extraDevices, 'extra computer')}`, 'plan-less') : ''}`]);
     }
     if (b.plan === 'team' && b.seats) out.push(['People', h`<b>${b.seats}</b>${b.canManageBilling ? lk('Change it', 'plan-portal') : ''}`]);
     if (pays(b) && b.currentPeriodEnd && !b.cancelAtPeriodEnd && b.canManageBilling) out.push(['The next payment', h`<b>$${costNow(b)}, on ${day(b.currentPeriodEnd)}</b>`]);
@@ -169,16 +183,16 @@ export function planRow(app) {
       if (!there()) return null;
       const b = billing();
       const now = planNow(b);
-      const title = now === 'local' && !b.selfHosted ? 'Loop Connect' : now === 'local' ? 'Local' : now === 'pro' ? 'Loop Connect' : b.planName;
+      const title = now === 'local' && !b.selfHosted ? 'Loop' : now === 'local' ? 'Local' : now === 'pro' ? 'Loop Connect' : b.planName;
       const value = b.pastDue ? h`<span class="n">${short('Your payment did not work', 'Not paid')}</span>`
         : ended(b) ? h`<span class="n">It ended</span>`
           : b.trialing ? `Free for ${plural(daysLeft(b), 'more day')}`
             : pays(b) ? (b.cancelAtPeriodEnd && b.currentPeriodEnd ? `Ends on ${day(b.currentPeriodEnd)}` : `$${costNow(b)} a month`)
-              : now === 'pro' ? 'Free for you' : now === 'enterprise' ? '' : b.selfHosted ? '$0' : b.trialEligible ? `${b.trialDays || 7} days for free` : 'Not yet';
+              : now === 'pro' ? 'Free for you' : now === 'enterprise' ? '' : b.selfHosted ? '$0' : 'Free';
       return { lead: tile('zap'), title, value };
     },
-    panel: () => opened(h`<div class="${PRIVATE}">${state()}${cards()}${teamLine()}${lines()}</div>`, 'set-wide'),
-    closed: () => { team = null; if (checkout !== 'looking') checkout = ''; },
+    panel: () => opened(h`<div class="${PRIVATE}">${state()}${cards()}${cloudLine()}${teamLine()}${lines()}</div>`, 'set-wide'),
+    closed: () => { team = null; cloud = null; if (checkout !== 'looking') checkout = ''; },
     /** #settings/plan?checkout=success&session_id=…: the way back from the payment page. */
     arrive: (params) => {
       const wait = params.get('resume_install');
@@ -212,12 +226,20 @@ export function planRow(app) {
         team = team ? null : b.teamCheckoutEnabled ? { people: 2 } : { waitlist: true };
         draw();
       },
+      'plan-cloud': () => { cloud = cloud ? null : {}; draw(); },
       'plan-people': (hit) => { team = { people: Math.min(MAX_PEOPLE, Math.max(1, team.people + Number(hit.dataset.add))) }; draw(); },
       'plan-team-go': (hit) => buy(hit, 'team', { seats: team.people }),
       'plan-more': (hit) => room(hit, 1),
       'plan-less': (hit) => room(hit, -1),
     },
     forms: {
+      'cloud-list': async (form) => {
+        try {
+          await joinList(app, form, 'cloud');
+          cloud = { joined: true };
+        } catch (err) { cloud = { bad: err.message }; }
+        draw();
+      },
       'team-list': async (form) => {
         try {
           await joinList(app, form, 'team');
@@ -229,7 +251,7 @@ export function planRow(app) {
   };
 }
 
-/* ---------- a waitlist: Team while nobody can buy it, and Enterprise ---------- */
+/* ---------- a waitlist: Loop Cloud and Team while nobody can buy them, and Enterprise ---------- */
 
 const waitForm = (name, { email = '', text, bad = '', company = false }) => h`<form class="set-fm set-wait ${PRIVATE}" data-form="${name}" data-key="${name}" novalidate>
   <p class="set-p">${text}</p>

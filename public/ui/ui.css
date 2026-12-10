@@ -483,10 +483,10 @@ body:has(.AK:not([hidden])) .TS { bottom: max(152px, calc(env(safe-area-inset-bo
 @media (max-width: 600px) { .sh .PS { flex-wrap: wrap; padding: 14px; } .sh .PS-t { flex: 1 1 60%; } .sh .PS > .pb { order: 3; width: 100%; justify-content: center; } }
 
 /* ---------- an app as a tile or a card, a profile as a card ---------- */
-.apt { position: relative; display: flex; align-items: center; gap: 10px; width: 100%; height: 44px; padding: 0 12px 0 9px; border-radius: 12px; border: 1px solid transparent; font-size: 13.5px; font-weight: 500; color: var(--ink); cursor: pointer; transition: background .16s, border-color .16s; }
+.apt { position: relative; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 0 12px 0 9px; border-radius: 12px; border: 1px solid transparent; font-size: 13.5px; font-weight: 500; color: var(--ink); cursor: pointer; transition: background .16s, border-color .16s; }
 .apt:hover { background: color-mix(in srgb, var(--card) 70%, transparent); }
 .apt > .G { width: 26px; height: 26px; border-radius: 8px; font-size: 12px; }
-.apt-n { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.apt-n { flex: 0 1 auto; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.2; overflow-wrap: anywhere; text-align: left; }
 .apt-m { margin-left: auto; flex: none; font-size: 12px; font-weight: 400; color: var(--fnt); }
 .apt-d { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
 .apt-n + .apt-d { margin-left: auto; }

@@ -75,6 +75,7 @@
 .set .set-cost > em { font-family: var(--serif); font-style: normal; font-size: 32px; line-height: 1; color: var(--ink); }
 .set .set-cost > s { margin-left: 6px; text-decoration: none; font-size: 12.5px; color: var(--fnt); }
 .set .set-plan > p { margin: 8px 0 16px; font-size: 13px; }
+.set .set-plan .set-lose { display: block; margin-top: 8px; color: var(--warn); }
 .set .set-plan > .B { margin-top: auto; }
 .set .set-wide :is(.set-say, .N) { margin: 4px 0 12px; }
 .set .set-wide .set-wait { padding: 14px 0 2px; }

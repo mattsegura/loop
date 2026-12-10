@@ -135,8 +135,8 @@ test('catalog rows and appsToAdd say which hub an app needs and whether it is co
   const none = body(await searchCatalog({ access: managingAgent, store: storeOf([]), query: 'github' }));
   const github = none.apps.find((app) => app.id === 'github');
   assert.deepEqual(github.requires, { hub: 'composio', connected: false });
-  assert.match(github.hint, /Add Composio first/);
-  assert.match(none.nextStep, /Add Composio first/);
+  assert.match(github.hint, /adds Composio first and answers with its sign-in link/);
+  assert.match(none.nextStep, /Composio/);
   // An app with its own sign-in needs no hub.
   const linear = body(await searchCatalog({ access: managingAgent, store: storeOf([]), query: 'linear' })).apps.find((app) => app.id === 'linear');
   assert.equal(linear.requires, undefined);
@@ -144,7 +144,7 @@ test('catalog rows and appsToAdd say which hub an app needs and whether it is co
   const offer = await catalogOffer({ access: managingAgent, store: storeOf([]), text: 'add github' });
   const row = offer.apps.find((app) => app.id === 'github');
   assert.deepEqual(row.requires, { hub: 'composio', connected: false });
-  assert.match(offer.step, /Add Composio first/);
+  assert.match(offer.step, /adds Composio first/);
 
   // With a working Composio, the hub is connected and there is no "add first".
   const composio = {

@@ -184,7 +184,8 @@ export default async function page(root, ui, route) {
   const appsView = (cards, uses) => {
     const tiles = apps.filter((app) => !cards.includes(app));
     const bad = tiles.filter((app) => app.state === 'fix');
-    const why = bad.every((app) => app.fix.every((f) => f.state === 'signin')) ? 'Signed out, but no agent uses it' : 'Does not work, but no agent uses it';
+    // A fact the person can check (no agent used it in 30 days), not a claim about access: a profile may still give it to agents.
+    const why = bad.every((app) => app.fix.every((f) => f.state === 'signin')) ? 'Signed out, not used in 30 days' : 'Does not work, not used in 30 days';
     return h`<section class="hm-s hm-use" data-key="use"${cards.length ? '' : h` hidden`}>${sec('Apps in use', { note: 'Your agents used these in the last 30 days', action: cards.length > CARDS ? secAct(all ? 'Show less' : `Show all ${cards.length}`, 'all') : '' })}<div class="GR c5">${(all ? cards : cards.slice(0, CARDS)).map((app) => appCard(calm(app), uses.get(app.key)))}</div></section><section class="hm-s" data-key="other"${tiles.length ? '' : h` hidden`}>${sec(cards.length ? 'Other apps' : 'Apps', { note: tiles.length, action: bad.length ? h`<span class="hm-why"><i class="D w"></i>${why}</span>` : '' })}<div class="GR tt c5">${tiles.map((app) => appTile(app))}</div></section>`;
   };
 
@@ -203,6 +204,8 @@ export default async function page(root, ui, route) {
     if (waiting.length) return waiting.length === 1 ? `Approve ${waiting[0].name}` : `${waiting.length} apps wait for your approval`;
     const silent = cards.filter((app) => app.state === 'fix' && !app.works);
     if (silent.length) return silent.length === 1 ? `${silent[0].name} does not answer` : `${silent.length} apps do not answer`;
+    // "Everything works" only when it is true: an app that is signed out but unused is not a need, yet it is not working either.
+    if (apps.some((app) => app.state === 'fix')) return "Your agents' apps work";
     return 'Everything works';
   };
 
@@ -211,7 +214,7 @@ export default async function page(root, ui, route) {
     if (returned) takeReturned();
     apps = appsOf(overview, { waits });
     needs = needsOf(overview, asks, { waits, billing }).filter((n) => !(n.kind === 'app' && n.id === signing?.account.id));
-    const agents = agentsOf(overview);
+    const agents = agentsOf(overview).filter((a) => a.pending !== true || a.now); // an unused link is not an agent yet (Agents lists it apart)
     order = [...order.filter((id) => agents.some((a) => a.id === id)), ...agents.map((a) => a.id).filter((id) => !order.includes(id))];
     const crew = order.map((id) => agents.find((a) => a.id === id));
     const uses = new Map(apps.map((app) => [app.key, useOf(app, overview)]));

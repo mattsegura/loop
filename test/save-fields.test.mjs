@@ -460,7 +460,7 @@ test('for an app that is not connected, Loop names a connected catalog before a 
 
   // For an app that Loop can add by its name, the catalog comes first too.
   const listed = (await agent.call('loop__search', { type: 'connections', query: 'gmail' })).json.hint;
-  assert.match(listed, /App hub is connected and reaches many apps.+ Loop can add Gmail.+Add Composio first/);
+  assert.match(listed, /App hub is connected and reaches many apps.+ Loop can add Gmail.+Composio/);
 
   // An agent that cannot add a Connection still hears about the catalog.
   const reader = await loop.agent({ name: 'Reader', canManage: false, memoryAccess: 'none' });

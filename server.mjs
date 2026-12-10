@@ -185,21 +185,24 @@ import {
   handleWorkspaceMcpHttp,
   handleWorkspaceMcpWhoami,
 } from './lib/app/mcp-http.mjs';
+import {
+  buildOwnerVaultStatusFields,
+  isValidAuthSession,
+  resolveOwnerPrincipal,
+} from './lib/principal.mjs';
+import {
+  isHostedLocalOnlyBlocked,
+  isPairedSharedWriteBlocked,
+  liveTopicOf,
+} from './lib/route-table.mjs';
 import { isMainModule } from './lib/main-module.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(here, 'public');
 
 // A workspace is a handler and its own stores, never another listening server.
-// What a page of Loop changes shows at once on each page that is open: the name of the live change, or null. The
-// routes of the agents, the skills, the notes and the profiles say it themselves.
-const LIVE_OF = { mcps: 'connections', vault: 'vault', policies: 'policies', settings: 'settings' };
-const ONLY_LOOKS = /\/(?:probe|test|start|reveal|code|capture)$/;
-function changedIn(method, pathname) {
-  if (['GET', 'HEAD', 'OPTIONS'].includes(method) || !pathname.startsWith('/api/') || ONLY_LOOKS.test(pathname)) return null;
-  const part = pathname.split('/')[2];
-  return Object.hasOwn(LIVE_OF, part) ? LIVE_OF[part] : null;
-}
+// Live SSE topic lookup lives in the single declarative route table (`lib/route-table.mjs`).
+const changedIn = liveTopicOf;
 
 function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPort = null, sharedSearch = null) {
   let closed = false;
@@ -1381,13 +1384,9 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           : url.pathname;
       const method = req.method;
 
-      // Import from the agents on this computer (/api/import/sources, /api/on-this-mac) reads their files here. A
-      // hosted workspace may do it only when it may already start programs on this computer: the three checks of
-      // lib/owner-computer.mjs (server not public, the workspace that restored this computer's Loop, and a
-      // request this computer sent straight to itself). Every other hosted request keeps the refusal.
-      const agentImport = pathname === '/api/import/sources' || /^\/api\/on-this-mac(?:\/|$)/.test(pathname);
-      if (isHostedWorkspace && ((agentImport && !localProgramsAllowed(localPrograms === true)) || pathname === '/api/memory/import/sources' ||
-          /\/tools\/test$/.test(pathname))) {
+      // Import from the agents on this computer (/api/import/sources, /api/on-this-mac) reads their files here.
+      // Rules live once in `lib/route-table.mjs` (`isHostedLocalOnlyBlocked`).
+      if (isHostedLocalOnlyBlocked(pathname, { isHostedWorkspace, canRunLocalPrograms: localProgramsAllowed(localPrograms === true) })) {
         return sendJson(res, 403, { error: 'This operation is only available in the local device workspace.' });
       }
 
@@ -1404,9 +1403,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           ...(gone ? { deleted: { until: gone.until } } : {}),
           ...(signedIn ? {
             name: ownerName,
-            vaultPinSet: await owner.hasPin(),
-            vaultPinDigits: await owner.pinDigits(),
-            vaultPinOff: await owner.pinOff(),
+            ...(await buildOwnerVaultStatusFields(owner)),
             ...(posthog?.enabled ? { analyticsId: posthog.analyticsId(wsAnalyticsKey) } : {}),
           } : {}),
         });
@@ -1576,13 +1573,9 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
         return;
       }
 
-      if (paired && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-        const shared = /^\/api\/(?:memory|skills|tasks|vault|profiles|defaults|agents|policies|setup|shares?|on-this-mac)(?:\/|$)/.test(pathname);
-        const deviceAction = pathname === '/api/agents/install';
-        if (shared && !deviceAction) {
-          return sendJson(res, 409, { code: 'USE_CLOUD_WORKSPACE', cloudUrl: paired.cloudUrl,
-            error: 'Open ' + paired.cloudUrl + ' to edit the shared workspace.' });
-        }
+      if (paired && isPairedSharedWriteBlocked(method, pathname)) {
+        return sendJson(res, 409, { code: 'USE_CLOUD_WORKSPACE', cloudUrl: paired.cloudUrl,
+          error: 'Open ' + paired.cloudUrl + ' to edit the shared workspace.' });
       }
       const what = changedIn(method, pathname);
       if (what) res.once('finish', () => { if (res.statusCode < 400) broadcastSse(what, { at: Date.now() }); });
@@ -1957,9 +1950,8 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
           agents: apps,
           agentKeys: await Promise.all(
             agents.map(async (a) => ({
-              ...publicAgent(a),
+              ...publicAgent(a, { lastSeenAt: await activity.lastSeenFor(a.id) }),
               pictureUrl: await agentPictures.url(a),
-              lastSeenAt: await activity.lastSeenFor(a.id),
             })),
           ),
           home,
@@ -2138,6 +2130,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
   async function revokeOAuthAccessToken(clientId, token) {
     const tokenHash = hashAgentToken(token);
     const agent = await store.revokeOAuthToken(clientId, tokenHash);
+    sharedSearch?.tokenRouter?.forgetHash?.(tokenHash);
     if (!agent) return;
     const hasOtherTokens = Boolean(agent.tokenHash) || (Array.isArray(agent.tokenHashes) && agent.tokenHashes.length > 0);
     mcpOAuth?.revokeRefreshTokens({
@@ -2154,6 +2147,7 @@ function createWorkspace(opts, dataDir, id, legacy, mcpOAuth = null, getServerPo
 
   async function revokeAllOAuthAccessTokens(agentId, clientId = null) {
     const agent = await store.revokeAllOAuthAgentTokens(agentId, clientId);
+    if (id && agentId) sharedSearch?.tokenRouter?.forgetAgent?.(id, agentId);
     if (!agent) return;
     await vault.delete(agentTokenVaultKey(agent.id)).catch(() => {});
     activity.record({ agentId: agent.id, agentName: agent.name, method: 'oauth/replay-revoke', target: agent.name, ok: true });
@@ -2646,6 +2640,8 @@ export async function startServer(options = {}) {
   const hosted = opts.hosted !== undefined
     ? Boolean(opts.hosted)
     : (process.env.LOOP_HOSTED === '1' || Boolean(process.env.LOOP_HUB_ALLOWED_HOSTS));
+  // www.<host> answers with a redirect to <host> when both are allowed hosts: one address for people and search engines.
+  const bareHosts = new Set(hosted ? validateAllowedHosts(undefined, { warn: false }).valid.map((h) => h.toLowerCase()) : []);
   // Hosted deployments refuse to boot without a valid Vault KEK (LOOP_VAULT_KEK or LOOP_VAULT_KEK_FILE)
   // so plaintext vault.key files are never created or read on a shared volume.
   if (hosted && !HAS_CLOUD_EXTENSION) {
@@ -2956,7 +2952,8 @@ export async function startServer(options = {}) {
   sharedSearch.ownerWorkspace = () => ownerComputerWorkspace({ hosted, legacy, publicServer, claimed: workspaces.claimed });
   sharedSearch.openWorkspace = (wsId) => workspaces.personal(wsId, false);
   // Has this account Loop Connect? Without a check of plans, everybody has.
-  sharedSearch.hasPlan = async (wsId) => !billing?.enabled || Boolean(wsId && (await checkHostedLoopConnect(wsId)).active);
+  // Hosted Loop is free (2026-12-10): a person with no Loop yet gets a free one, so they need no plan either.
+  sharedSearch.hasPlan = async (wsId) => !billing?.enabled || !wsId || (await checkHostedLoopConnect(wsId)).active;
   // For "Delete your Loop" (lib/routes/delete-loop.mjs). A plan that goes on would cost money for nothing.
   sharedSearch.planRuns = async (wsId) => {
     const plan = billing?.enabled ? await billing.getWorkspaceStatus(wsId) : null;
@@ -3112,6 +3109,15 @@ export async function startServer(options = {}) {
       const clientIp = resolveClientIp(req);
       for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
       res.setHeader('Cache-Control', 'no-store');
+      const reqHost = String(req.headers.host || '').toLowerCase();
+      if (reqHost.startsWith('www.') && bareHosts.has(reqHost) && bareHosts.has(reqHost.slice(4))) {
+        res.writeHead(308, { Location: `https://${reqHost.slice(4)}${rawReqUrl}` });
+        return res.end();
+      }
+      // Behind TLS (Fly sets X-Forwarded-Proto), browsers keep to HTTPS for a year. Browsers ignore it on plain HTTP.
+      if (hosted && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https') {
+        res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+      }
       const blocked = guardRequest(req, pathname, port);
       if (blocked) return sendJson(res, blocked.status, { error: blocked.error });
       // A Loop with a password that its owner deleted. (One of an account: AppWorkspaces opens it for nobody.)
@@ -3308,8 +3314,7 @@ export async function startServer(options = {}) {
             localOwnerOk = workspaces.local.owner.isSignedIn(req);
           } else if (authApp) {
             const idRes = await authApp.verifyRequest(req, port).catch(() => null);
-            const metricsIssuer = authApp.origin || authApp.frontendApi;
-            localOwnerOk = Boolean(metricsIssuer && idRes?.userId && idRes?.sessionId && idRes.issuer === metricsIssuer && idRes.expiresAt > Date.now());
+            localOwnerOk = isValidAuthSession(idRes, authApp);
           }
         }
         const loopbackNoTokenOk = !hosted && !metricsToken && isLocalDeviceRequest(req, port, { hosted });
@@ -3667,7 +3672,11 @@ export async function startServer(options = {}) {
         return await workspaces.local.handle(req, res, port);
       }
       if (retiredAuth.has(pathname) || pathname.startsWith('/auth/clerk/') || pathname.startsWith('/api/auth/clerk/')) return sendJson(res, 404, { error: 'Not found.' });
-      const identity = await authApp.verifyRequest(req, port, {
+      const ownerPrincipal = await resolveOwnerPrincipal(req, {
+        port,
+        hosted,
+        legacy: false,
+        authApp,
         onFailure: (reason, transport) => {
           const pathGroup = `/${pathname.split('/').filter(Boolean).slice(0, 2).join('/')}`;
           posthog.captureThrottled(`auth_verify:${reason}:${pathGroup}`, 30_000, 'auth_session_verify_failed', {
@@ -3676,9 +3685,8 @@ export async function startServer(options = {}) {
           });
         },
       });
-      // Better Auth names the public address of Loop as the issuer; a sign-in of a test names `frontendApi`.
-      const expectedIssuer = authApp.origin || authApp.frontendApi;
-      const verified = Boolean(expectedIssuer) && identity?.userId && identity?.sessionId && identity.issuer === expectedIssuer && identity.expiresAt > Date.now();
+      const identity = ownerPrincipal.identity;
+      const verified = ownerPrincipal.kind === 'owner';
       const workspace = verified ? workspaces.forUser(identity, device) : null;
       const gone = verified && !workspace ? workspaces.deleted?.(identity) : null;
       if (gone && pathname === '/api/auth/bring-back' && req.method === 'POST') {
@@ -3704,11 +3712,9 @@ export async function startServer(options = {}) {
             name: ownerName,
             image: identity.image || '',
             twoFactorEnabled: Boolean(identity.twoFactorEnabled),
-            vaultPinSet: await workspace.owner.hasPin(),
-            vaultPinDigits: await workspace.owner.pinDigits(),
-            vaultPinOff: await workspace.owner.pinOff(),
+            ...(await buildOwnerVaultStatusFields(workspace.owner)),
             ...(identity?.email ? { emailVerified: identity.emailVerified !== false } : {}),
-            localPrograms: Boolean(workspace.id) && workspace.id === sharedSearch.ownerWorkspace() && isLocalDeviceRequest(req, port, { hosted: false }),
+            localPrograms: Boolean(workspace.id) && workspace.id === sharedSearch.ownerWorkspace() && ownerPrincipal.isLocalDevice,
             canImportLocal: !workspace.id && device, localAvailable: device && !workspaces.claimed && !workspaces.claimCorrupt && await workspaces.local.owner.isSetUp() } : {}),
         });
       }

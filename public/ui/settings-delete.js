@@ -48,7 +48,7 @@ export function deleteLoop(app) {
           <div class="BS set-ask">${keep}${btn('Go on', { act: 'loop-go', kind: 'rd', size: 'sm' })}</div>`);
       }
       if (step === 'signin') {
-        return line(say({ icon: 'login', title: 'Sign in again first', text: 'Then come back here, in less than 10 minutes.', end: h`${btn('Sign out', { act: 'sign-out', size: 'sm' })}${btn('Cancel', { act: 'loop-keep', kind: 'g', size: 'sm' })}` }));
+        return line(say({ icon: 'login', title: "Confirm it's you", text: 'Sign in again, then come back here in less than 10 minutes.', end: h`${btn('Sign in again', { act: 'sign-out', size: 'sm' })}${btn('Cancel', { act: 'loop-keep', kind: 'g', size: 'sm' })}` }));
       }
       if (step === 'password' || step === 'word') {
         const word = step === 'word';

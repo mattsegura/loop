@@ -166,7 +166,7 @@ export default async function account(root, ui, route, tools) {
     },
     unsure: () => ({ title: `Did you sign in to ${name()}?`, body: box({ state: 'idle', size: 'md', text: 'Loop cannot see it from here.', buttons: [main('I signed in', 'sure'), btn('Try again', { act: 'again', kind: 'o' })] }) }),
     elsewhere: () => ({ title: `Do you know ${work.site}?`, body: box({ state: 'idle', size: 'md', text: `Its description says that ${name()} is there. Your key goes there, too.`, buttons: [main('Yes, connect it', 'there'), btn('Use a different app', { act: 'different', kind: 'o' })] }) }),
-    first: () => ({ title: `${name()} comes with Composio`, body: box({ state: 'idle', size: 'md', text: `Composio is one sign-in for 1,500 apps. Sign in to it one time, then to ${name()}.`, buttons: [main('Sign in to Composio', 'first'), btn('Use a different app', { act: 'different', kind: 'o' })] }) }),
+    first: () => ({ title: `Two quick steps for ${name()}`, body: box({ state: 'idle', size: 'md', text: `${name()} comes through Composio, with your own Composio account. Sign in to Composio one time, then to ${name()}. After that the other Popular apps are one click.`, buttons: [main('Start step 1', 'first'), btn('Use a different app', { act: 'different', kind: 'o' })] }) }),
     have() {
       const app = appsOf(ui.peek(OVERVIEW)).find((a) => a.accounts.some((m) => m.id === work.id));
       const good = (app?.accounts || []).filter((m) => accountState(m).state === 'works');

@@ -15,7 +15,7 @@ import { SkillStore } from '../lib/skills.mjs';
 
 async function tempDir(t) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'loop-skill-needs-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -90,7 +90,7 @@ async function localLoop(t) {
     try {
       await srv?.close();
     } finally {
-      await rm(dataDir, { recursive: true, force: true });
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
   srv = await startServer({ port: 0, dataDir, home: dataDir, authMode: 'local-test', detectLocalAgents: false, autoSync: false });

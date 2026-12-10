@@ -89,7 +89,16 @@ test('a Loop on one computer: first the agent, then the apps, and no plan', asyn
 
 // Hosted /mcp answers 402 to an account with no plan. The plan step was lost one time (17d5d9d), and every new
 // account then connected an agent that could not work.
-test('hosted Loop that sells plans: the plan comes before the agents; an invited account has no plan step', async (t) => {
+test('hosted Loop is free: no plan step, straight to the first agent', async (t) => {
+  const free = { ...BILLING_ON, loopConnectActive: true }; // what GET /api/billing says on hosted Loop since 2026-12-10
+  for (const at of ['', 'agent']) {
+    const page = await mount(t, { billing: free, at, data: onboardingData({ step: at ? 'agent' : 'holds' }) });
+    assert.equal(page.title(), 'Which agent do you use?', at);
+    assert.notEqual(page.location.hash, '#welcome/plan');
+  }
+});
+
+test('a Loop that still asks for a plan (no hosted access): the plan comes before the agents; an invited account has no plan step', async (t) => {
   for (const at of ['', 'agent', 'agent/claude-code']) {
     const page = await mount(t, { billing: BILLING_ON, at, data: onboardingData({ step: at ? 'agent' : 'holds' }) });
     assert.equal(page.title(), 'Start your free week', at);
@@ -200,19 +209,24 @@ test('Settings, Look: seven Looks; a pick is saved and shows at once, also when 
   assert.deepEqual(sent, [['PATCH', '/api/onboarding', { look: 'moss', autoNight: false }]]);
 });
 
-test('Settings, Plan: Team has a waitlist until people can buy it', () => {
-  const teamOf = (billing) => {
+test('Settings, Plan: hosted Loop is free; Loop Cloud has a waitlist; a subscriber can still manage Loop Connect', () => {
+  const planOf = (billing) => {
     const row = planRow({ ui: { auth: { email: 'owner@example.com' } }, get: (name) => (name === 'billing' ? billing : undefined), draw() {} });
     const before = visibleText(row.panel());
-    row.acts['plan-team']();
-    return [before, visibleText(row.panel()).slice(before.length)];
+    row.acts['plan-cloud']();
+    return [row, before, visibleText(row.panel()).slice(before.length)];
   };
-  const [cards, waitlist] = teamOf(BILLING_ON);
-  assert.match(cards, /Local \$0 .*Loop Connect \$12 a month .* 7 days for free\. Choose Team \$24 a person, a month .* Join the waitlist$/);
-  assert.match(waitlist, /You cannot buy Team yet\. .* Join the waitlist/);
-  const [open, seats] = teamOf({ ...BILLING_ON, teamCheckoutEnabled: true });
-  assert.match(open, /Team \$24 a person, a month .* Choose$/);
-  assert.match(seats, /Go on, \$48 a month/);
+  const free = { ...BILLING_ON, loopConnectActive: true };
+  const [row, cards, waitlist] = planOf(free);
+  assert.deepEqual([row.row().title, row.row().value], ['Loop', 'Free']);
+  assert.match(cards, /^Loop \$0 .* You have this Loop Cloud Soon .* Join the waitlist$/);
+  assert.doesNotMatch(cards, /Loop Connect|7 days|\$12/);
+  assert.match(waitlist, /Loop Cloud is not ready yet\. .* Join the waitlist/);
+  const [, onList] = planOf({ ...free, waitlistPlans: ['cloud'] });
+  assert.match(onList, /Loop Cloud Soon .* You are on the list$/);
+  const [paidRow, paid] = planOf({ ...free, plan: 'pro', planName: 'Loop Connect', canManageBilling: true });
+  assert.equal(paidRow.row().title, 'Loop Connect');
+  assert.match(paid, /Loop \$0 .* Loop Connect \$12 a month .* Manage or stop Loop Cloud Soon/);
 });
 
 test('Home: an empty Loop offers the first app and the first agent, without the old Get started list', async (t) => {

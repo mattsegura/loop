@@ -151,7 +151,7 @@ export async function welcome(root, ui, route) {
     root.querySelector('.sh-h')?.focus({ preventScroll: true });
   }
   const draw = () => { paint(root, PAGE[step]()); startInfinity(root); };
-  const later = (more = '') => h`<p class="gi-later">${more}${lk('Do this later', 'later', { kind: 'm' })}</p>`;
+  const later = (more = '') => h`<p class="gi-later">${more}${lk('Set up later', 'later', { kind: 'm' })}</p>`;
 
   /* ---------- the plan ---------- */
 
@@ -252,8 +252,8 @@ export async function welcome(root, ui, route) {
     const other = info.hosted ? 'Another agent, or one on another computer' : 'Another agent';
     return sheet({
       title: 'Which agent do you use?',
-      sub: found.length ? `Loop found ${inWords(found.length)} on ${thisComputer}.` : 'You can add your other agents later.',
-      body: h`<div class="GR c3 m1 gi-ags">${all.slice(0, 3).map(agentCard)}</div><div class="L gi-more"><div class="R"><button type="button" class="hit" data-act="more" aria-expanded="false" aria-label="${other}"></button>${faces(all.slice(3, 7).map((a) => kindFace({ id: a.kind, name: a.name })), 4)}<div class="T li wr"><b>${other}</b></div>${icon('chev')}</div></div>${dots(1)}${later()}`,
+      sub: found.length ? `Loop found ${inWords(found.length)} on ${thisComputer}. It gives your agents your apps, keys and notes, so you set them up once.` : 'Loop gives it your apps, keys and notes, so you set them up once for every agent.',
+      body: h`<div class="GR c3 m1 gi-ags">${all.slice(0, 3).map(agentCard)}</div><div class="L gi-more"><div class="R"><button type="button" class="hit" data-act="more" aria-expanded="false" aria-label="${other}"></button>${faces(all.slice(3, 7).map((a) => kindFace({ id: a.kind, name: a.name })), 4)}<div class="T li wr"><b>${other}</b></div>${icon('chev')}</div></div>${dots(1)}${later(lk('Skip to apps', 'skip', { kind: 'm' }))}`,
     });
   }
   const moreAgents = () => h`<div class="gi-all"><div class="GR c4 m2">${agentsToShow().slice(3).map((a) => h`<button type="button" class="TL hz" data-act="connect" data-kind="${a.kind}">${faceOf(a)}<span class="T li wr"><b>${a.name}</b></span></button>`)}</div></div>`;
@@ -510,6 +510,7 @@ export async function welcome(root, ui, route) {
     again: () => { pick.problem = ''; draw(); makeLink(); },
     way: (hit) => changeWay(hit.dataset.way),
     pick: () => to('agent'),
+    skip: () => { agent = null; to('tools'); },
     copy(hit) {
       ui.copy(hit.dataset.text);
       if (step === 'link') track('onboarding_agent_copied', { agent: pick.kind });

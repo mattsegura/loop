@@ -66,6 +66,9 @@ function agentTile(my, a) {
         : a.ephemeral ? endsIn(a) : isOut(a) && a.lastSeenAt ? 'Signed out' : a.doing;
   return h`<button type="button" class="TL hz ${a.enabled === false ? 'ag-off' : ''}" data-act="agent" data-id="${a.id}" data-key="agent:${a.id}" aria-expanded="false">${face(a, 'mb', { now: a.now })}<span class="T"><b>${a.name}</b><s>${line}</s></span>${profileChip(my, a.profile)}</button>`;
 }
+/** The agent never called Loop, it is on, and nothing waits for it: its connect link is not used yet. */
+const isPending = (my, a) => a.pending === true && a.enabled !== false && !a.now && !my.waits.has(a.id) && !a.ephemeral;
+const linkTile = (my, a) => h`<button type="button" class="TL hz ds" data-act="agent" data-id="${a.id}" data-key="agent:${a.id}" aria-expanded="false">${face(a, 'mb')}<span class="T"><b>${a.name}</b><s>Link not used yet</s></span>${profileChip(my, a.profile)}</button>`;
 function programTile(p) {
   const line = p.signIn ? h`<span class="w">Did not finish</span>` : p.lastSeenAt ? when(p.lastSeenAt) : 'Not connected yet';
   return h`<button type="button" class="TL hz" data-act="program" data-id="${p.key}" data-key="program:${p.key}" aria-expanded="false">${face(p, 'mb')}<span class="T"><b>${p.name || 'An agent'}</b><s>${line}</s></span></button>`;
@@ -140,10 +143,16 @@ async function allAgents(root, ui, route) {
         section('new', sec('Add an agent'), h`<div class="GR c3 m1">${fit}${fit.length ? '' : addTile(`Add “${q}”`, `#agents/add/other?name=${encodeURIComponent(input().value.trim())}`)}</div>`),
       ];
     }
-    const all = [...my.agents.map((a) => agentTile(my, a)), ...my.programs.map(programTile)];
+    // An agent whose link was never used is not an agent yet: it waits apart, and the count leaves it out.
+    const real = my.agents.filter((a) => !isPending(my, a));
+    const links = my.agents.filter((a) => isPending(my, a));
+    const all = [...real.map((a) => agentTile(my, a)), ...my.programs.map(programTile)];
     const shown = every || all.length <= MANY ? all : all.slice(0, FEW);
-    return section('agents', sec('Agents', { note: my.agents.length || '', action: all.length ? secLink('Activity', '#activity') : '' }),
-      h`<div class="GR c3 m1">${shown}${all.length ? '' : kinds.slice(0, 5).map(kindTile)}${shown.length < all.length ? restTile(all.length - shown.length, 'every') : ''}${addTile(all.length ? 'Add an agent' : 'Another agent', '#agents/add')}</div>`);
+    return [
+      section('agents', sec('Agents', { note: real.length || '', action: all.length ? secLink('Activity', '#activity') : '' }),
+        h`<div class="GR c3 m1">${shown}${all.length ? '' : kinds.slice(0, 5).map(kindTile)}${shown.length < all.length ? restTile(all.length - shown.length, 'every') : ''}${addTile(all.length ? 'Add an agent' : 'Another agent', '#agents/add')}</div>`),
+      links.length ? section('links', sec('Links not used yet', { note: links.length }), h`<div class="GR c3 m1">${links.map((a) => linkTile(my, a))}</div>`) : '',
+    ];
   }
 
   function profilesPart() {
@@ -170,7 +179,7 @@ async function allAgents(root, ui, route) {
       const all = computersOf(my.overview).filter((d) => !q || matches(q, d.name));
       if (q && !all.length) return '';
       return section('computers', sec('Computers', { note: all.length || '', action: q ? '' : secLink('Add a computer', '#agents/add-computer') }),
-        list(all.length ? all.map((d) => computerRow(my, d)) : row({ lead: tile('mac'), title: 'No computers yet', sub: 'Add one, and your agents can use the apps on it.', href: '#agents/add-computer', chev: true })));
+        list(all.length ? all.map((d) => computerRow(my, d)) : row({ lead: tile('mac'), title: 'No computers paired', sub: 'Agents still connect from any computer. Pair one so they can use the apps on it.', href: '#agents/add-computer', chev: true })));
     }
     if (q || !ui.onThisMac() || typeof my.overview.localConnectLinked !== 'boolean') return '';
     const cloud = String(my.overview.cloudWorkspaceUrl || ''); // this is a Loop on a computer
