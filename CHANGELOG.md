@@ -2,6 +2,20 @@
 
 Every release of Loop Core.
 
+## v2.0.1 · Prebuilt loop-net binaries, Homebrew tap, and loopsh npm package
+
+_2026-12-11_
+
+Fixed release binary packaging for macOS and Linux, added the Homebrew tap formula, and prepared the `loopsh` npm package with automatic verified `loop-net` setup.
+
+### New
+
+- Homebrew tap and `loopsh` npm package. Install Loop with `brew install mattsegura/tap/loop`, `npm install -g loopsh`, or `curl install.sh`.
+
+### Fixed
+
+- Prebuilt macOS and Linux `loop-net` release binaries. Removed the Unix-socket-incompatible Windows target from the `loop-net` release matrix so macOS (`arm64`, `x64`) and Linux (`x64`, `arm64`) binaries attach cleanly to every release.
+
 ## v2.0.0 · Loop Core: CLI, MCP, and P2P capability mesh
 
 _2026-12-11_

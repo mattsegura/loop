@@ -1,0 +1,34 @@
+name: Publish npm Package (loopsh)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish loopsh to npm
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.1'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Publish loopsh when configured
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          ENABLE_NPM_PUBLISH: ${{ vars.ENABLE_NPM_PUBLISH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${ENABLE_NPM_PUBLISH:-}" != "true" ]; then
+            echo "Skipping npm publish: add NPM_TOKEN secret or enable npm Trusted Publishing + repository variable ENABLE_NPM_PUBLISH=true."
+            exit 0
+          fi
+          LOOP_NO_BINARY=1 npm ci
+          npm run verify
+          npm publish --provenance --access public

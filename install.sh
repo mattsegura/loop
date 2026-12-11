@@ -122,7 +122,7 @@ main() {
   ' "$STAGE_DIR/package.json" </dev/null)
 
   printf 'Installing dependencies...\n'
-  ( cd "$STAGE_DIR" && npm ci --omit=dev --no-audit --no-fund </dev/null >/dev/null )
+  ( cd "$STAGE_DIR" && LOOP_NO_BINARY=1 npm ci --omit=dev --no-audit --no-fund </dev/null >/dev/null )
 
   printf 'Verifying Loop loads cleanly...\n'
   (

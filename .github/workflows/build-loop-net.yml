@@ -39,12 +39,6 @@ jobs:
             bin_name: loop-net
             artifact: loop-net-linux-arm64
             native: true
-          - id: win32-x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            bin_name: loop-net.exe
-            artifact: loop-net-win32-x64.exe
-            native: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4

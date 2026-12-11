@@ -1,20 +1,36 @@
 # Loop
 
-**Tailscale connects machines. Loop connects capabilities.**
+**Open-source, peer-to-peer capability pipe for AI agents.**
 
-Loop is an open-source, peer-to-peer CLI and MCP pipe for AI agents. Connect two machines across any NAT over end-to-end encrypted `iroh` QUIC streams, expose MCP servers, A2A agents, or CLI tools, and call them from Claude Code, Codex, Cursor, OpenCode, or any MCP client — with encrypted local Vault injection, automatic output redaction, and per-call owner approvals.
+Connect two machines across any NAT over end-to-end encrypted `iroh` QUIC streams, expose MCP servers, A2A agents, or CLI tools, and call them from Claude Code, Codex, Cursor, OpenCode, or any MCP client — with encrypted local Vault injection, automatic output redaction, and per-call owner approvals.
 
-Zero dashboard required. Zero open firewall ports. Zero plaintext secrets in agent configs.
+No VPN. No account. No dashboard required. Zero plaintext secrets in agent configs.
 
 ## Install
 
 Requires **Node.js 22.13+** on macOS or Linux.
 
+**Homebrew (macOS & Linux):**
+
+```sh
+brew install mattsegura/tap/loop
+```
+
+**One-line installer (macOS & Linux):**
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh
 ```
 
-The installer verifies SHA-256 checksums, installs the `loop` CLI, and downloads the prebuilt `loop-net` (`iroh` QUIC) binary automatically.
+**npm (`loopsh`):**
+
+```sh
+npm install -g loopsh
+# or run without installing globally:
+npx loopsh join <loop1_ticket>
+```
+
+Each install path verifies SHA-256 checksums, installs the `loop` CLI, and includes the prebuilt `loop-net` (`iroh` QUIC) binary automatically.
 
 ## Connect two machines in 60 seconds
 
