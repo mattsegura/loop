@@ -9,6 +9,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::state::{HookRecord, PeerStatus};
+use crate::whitelist::ResolvedScope;
+
 pub const LOOP_PIPE_ALPN: &[u8] = b"loop-pipe/1";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB per JSON control line
 
@@ -23,42 +26,50 @@ pub fn b64_decode(s: &str) -> Result<Vec<u8>> {
 }
 
 /// Reads a single newline-delimited JSON frame with a hard byte cap (prevents OOM DoS).
+/// Skips blank lines cleanly and returns `Ok(None)` only on genuine EOF.
 pub async fn read_json_line<R, T>(reader: &mut R) -> Result<Option<T>>
 where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
-    let mut buf = Vec::with_capacity(256);
     loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
+        let mut buf = Vec::with_capacity(256);
+        let mut saw_newline = false;
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
             }
-            break;
-        }
-        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
-            if buf.len() + nl > MAX_FRAME_BYTES {
+            if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+                if buf.len() + nl > MAX_FRAME_BYTES {
+                    return Err(anyhow!("Frame exceeds {MAX_FRAME_BYTES} byte limit"));
+                }
+                buf.extend_from_slice(&available[..nl]);
+                reader.consume(nl + 1);
+                saw_newline = true;
+                break;
+            }
+            if buf.len() + available.len() > MAX_FRAME_BYTES {
                 return Err(anyhow!("Frame exceeds {MAX_FRAME_BYTES} byte limit"));
             }
-            buf.extend_from_slice(&available[..nl]);
-            reader.consume(nl + 1);
-            break;
+            buf.extend_from_slice(available);
+            let len = available.len();
+            reader.consume(len);
         }
-        if buf.len() + available.len() > MAX_FRAME_BYTES {
-            return Err(anyhow!("Frame exceeds {MAX_FRAME_BYTES} byte limit"));
+        let line = std::str::from_utf8(&buf).context("Frame is not valid UTF-8")?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if saw_newline {
+                continue;
+            }
+            return Ok(None);
         }
-        buf.extend_from_slice(available);
-        let len = available.len();
-        reader.consume(len);
+        let value = serde_json::from_str(trimmed).context("Invalid JSON frame")?;
+        return Ok(Some(value));
     }
-    let line = std::str::from_utf8(&buf).context("Frame is not valid UTF-8")?;
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let value = serde_json::from_str(trimmed).context("Invalid JSON frame")?;
-    Ok(Some(value))
 }
 
 pub async fn write_json_line<W, T>(writer: &mut W, value: &T) -> Result<()>
@@ -114,6 +125,7 @@ pub enum PeerRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
 pub enum PeerResponse {
     JoinReply {
         ok: bool,
@@ -121,8 +133,6 @@ pub enum PeerResponse {
         status: String,
         #[serde(default)]
         host_name: String,
-        #[serde(default)]
-        host_endpoint_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -130,8 +140,6 @@ pub enum PeerResponse {
         ok: bool,
         #[serde(default)]
         machine: String,
-        #[serde(default)]
-        endpoint_id: String,
         #[serde(default)]
         targets: Vec<TargetSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,9 +150,6 @@ pub enum PeerResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    Error {
-        error: String,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +157,7 @@ pub enum PeerResponse {
 pub enum RunClientMsg {
     Stdin { data: String },
     Eof,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +226,14 @@ pub enum DaemonRequest {
         path: String,
         description: String,
     },
+    ExposePipe {
+        name: String,
+        program: String,
+        fixed_args: Vec<String>,
+        cwd: Option<String>,
+        env_allow: Vec<String>,
+        description: String,
+    },
     ExposeShell {
         name: String,
         cwd: Option<String>,
@@ -265,6 +279,13 @@ pub enum DaemonRequest {
         #[serde(default)]
         no_scope: bool,
     },
+    CheckTunnel {
+        target: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        no_scope: bool,
+    },
     Tunnel {
         target: String,
         #[serde(default)]
@@ -274,18 +295,201 @@ pub enum DaemonRequest {
     },
 }
 
+/* ---------- Strongly Typed Local RPC Replies ---------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusReply {
+    pub ok: bool,
+    pub name: String,
+    pub device_id: String,
+    pub endpoint_id: String,
+    pub addrs: Vec<String>,
+    pub relay_url: Option<String>,
+    pub data_dir: String,
+    pub socket: String,
+    pub peer_count: usize,
+    pub allowed_peers: usize,
+    pub target_count: usize,
+    pub hook_count: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub already_running: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownReply {
+    pub ok: bool,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteReply {
+    pub ok: bool,
+    pub ticket: String,
+    pub expires_at: u64,
+    pub max_uses: u32,
+    pub auto_allow: bool,
+    pub join_command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinReplyData {
+    pub ok: bool,
+    pub host_name: String,
+    pub host_endpoint_id: String,
+    pub host_device_id: String,
+    pub host_approval_status: String,
+    pub my_device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerSummary {
+    pub name: String,
+    pub device_id: String,
+    pub endpoint_id: String,
+    pub status: PeerStatus,
+    pub outbound: bool,
+    pub allow_targets: Option<Vec<String>>,
+    pub full_access: bool,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeersReply {
+    pub ok: bool,
+    pub peers: Vec<PeerSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowReply {
+    pub ok: bool,
+    pub peer: PeerSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeReply {
+    pub ok: bool,
+    pub revoked: bool,
+    pub device_id: String,
+    pub endpoint_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetReply {
+    pub ok: bool,
+    pub target: TargetSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetsReply {
+    pub ok: bool,
+    pub targets: Vec<TargetSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedReply {
+    pub ok: bool,
+    pub removed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookReply {
+    pub ok: bool,
+    pub hook: HookRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HooksReply {
+    pub ok: bool,
+    pub hooks: Vec<HookRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapMachine {
+    pub name: String,
+    pub device_id: String,
+    pub location: String,
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapTargetEntry {
+    pub target: String,
+    pub machine: String,
+    pub location: String,
+    pub name: String,
+    pub kind: String,
+    pub summary: String,
+    pub allow_args: bool,
+    pub allowed_subcommands: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapReplyData {
+    pub ok: bool,
+    pub machines: Vec<MapMachine>,
+    pub targets: Vec<MapTargetEntry>,
+    pub scope: Option<ResolvedScope>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelReadyReply {
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "replyType", rename_all = "snake_case")]
+pub enum DaemonData {
+    Status(StatusReply),
+    Shutdown(ShutdownReply),
+    Invite(InviteReply),
+    Join(JoinReplyData),
+    Peers(PeersReply),
+    Allow(AllowReply),
+    Revoke(RevokeReply),
+    Target(TargetReply),
+    Targets(TargetsReply),
+    Removed(RemovedReply),
+    Hook(HookReply),
+    Hooks(HooksReply),
+    Map(MapReplyData),
+    TunnelReady(TunnelReadyReply),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonReply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
+    pub data: Option<DaemonData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 impl DaemonReply {
-    pub fn ok(data: serde_json::Value) -> Self {
+    pub fn ok(data: DaemonData) -> Self {
         Self {
             ok: true,
             data: Some(data),
@@ -299,5 +503,43 @@ impl DaemonReply {
             data: None,
             error: Some(msg.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn read_json_line_skips_blank_lines_and_enforces_cap() {
+        let input = b"\n  \n{\"op\":\"map\"}\n";
+        let mut reader = BufReader::new(&input[..]);
+        let req: Option<PeerRequest> = read_json_line(&mut reader).await.unwrap();
+        assert!(matches!(req, Some(PeerRequest::Map)));
+        let eof: Option<PeerRequest> = read_json_line(&mut reader).await.unwrap();
+        assert!(eof.is_none());
+
+        let huge = vec![b'a'; MAX_FRAME_BYTES + 16];
+        let mut huge_reader = BufReader::new(&huge[..]);
+        let err = read_json_line::<_, PeerRequest>(&mut huge_reader).await;
+        assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn typed_daemon_reply_round_trip() {
+        let reply = DaemonReply::ok(DaemonData::Shutdown(ShutdownReply {
+            ok: true,
+            stopped: true,
+        }));
+        let mut buf = Vec::new();
+        write_json_line(&mut buf, &reply).await.unwrap();
+        let mut reader = BufReader::new(&buf[..]);
+        let decoded: DaemonReply = read_json_line(&mut reader).await.unwrap().unwrap();
+        assert!(decoded.ok);
+        assert!(matches!(
+            decoded.data,
+            Some(DaemonData::Shutdown(ShutdownReply { stopped: true, .. }))
+        ));
     }
 }

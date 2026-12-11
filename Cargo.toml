@@ -3,13 +3,21 @@ name = "loop-pipe"
 version = "4.0.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Standalone pure-Rust encrypted P2P agent pipe, optional command/port whitelist, and generic process hooks powered by iroh QUIC."
+description = "Standalone pure-Rust encrypted P2P capability pipe, default-deny command/port/stdio whitelist, and generic process hooks powered by iroh QUIC."
 homepage = "https://useloop.sh"
 repository = "https://github.com/mattsegura/loop"
+
+[lib]
+name = "loop_pipe"
+path = "src/lib.rs"
 
 [[bin]]
 name = "loop"
 path = "src/main.rs"
+
+[[bin]]
+name = "loop-mcp"
+path = "src/bin/loop_mcp.rs"
 
 [dependencies]
 anyhow = "1"

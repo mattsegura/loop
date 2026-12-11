@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
 // Generic language-agnostic process hooks (`before_call` / `after_call`) over stdin/stdout JSON.
-// Lets Vault, approvals, redaction, audit logs, or custom Pi add-ons plug into Layer 0 in any language.
+// Concurrent bounded I/O inside strict timeouts + process-group cleanup + fail-closed semantics.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -8,15 +8,18 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::state::{HookRecord, HookStage};
+use crate::sys::kill_process_group;
 use crate::whitelist::glob_match;
 
 pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 15;
 pub const MAX_HOOK_TIMEOUT_SECS: u64 = 120;
-const MAX_HOOK_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// 12 MiB cap (3x MAX_OUTPUT_BYTES) gives JSON-escaped redaction replies headroom for full 4 MiB outputs.
+pub const MAX_HOOK_OUTPUT_BYTES: usize = 12 * 1024 * 1024;
+const MAX_HOOK_STDERR_BYTES: usize = 64 * 1024;
 const HOOK_SAFE_ENV: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "TMP", "TEMP",
 ];
@@ -107,7 +110,9 @@ pub fn matching_hooks(
         .collect()
 }
 
-fn is_safe_hook_env_key(key: &str) -> bool {
+/// Defense-in-depth check preventing a `before_call` hook from injecting dangerous OS loader,
+/// shell startup, runtime code-injection, git exec, or base-path override variables.
+pub fn is_safe_hook_env_key(key: &str) -> bool {
     if key.is_empty()
         || key.len() > 128
         || key.contains('=')
@@ -119,9 +124,53 @@ fn is_safe_hook_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     if upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
         || matches!(
             upper.as_str(),
-            "PATH" | "BASH_ENV" | "ENV" | "IFS" | "GCONV_PATH" | "HOSTALIASES"
+            "PATH"
+                | "HOME"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "SHELL"
+                | "BASH_ENV"
+                | "ENV"
+                | "IFS"
+                | "ZDOTDIR"
+                | "PROMPT_COMMAND"
+                | "SHELLOPTS"
+                | "PS4"
+                | "GCONV_PATH"
+                | "HOSTALIASES"
+                | "LOCALDOMAIN"
+                | "RES_OPTIONS"
+                | "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "PYTHONHOME"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "JAVA_TOOL_OPTIONS"
+                | "CLASSPATH"
+                | "GIT_SSH"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXEC_PATH"
+                | "GIT_EXTERNAL_DIFF"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG_SYSTEM"
+                | "EDITOR"
+                | "VISUAL"
+                | "PAGER"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
         )
     {
         return false;
@@ -191,8 +240,8 @@ pub async fn run_before_call_hooks(
     Ok(BeforeCallOutcome { args, extra_env })
 }
 
-/// Runs all matching `after_call` hooks in deterministic name order. Fail-closed on any error
-/// so unredacted output cannot leak if a redaction hook fails.
+/// Runs all matching `after_call` hooks in deterministic name order. Fail-closed on any error,
+/// including empty stdout (a no-op hook must emit `{}`), so unredacted output cannot leak.
 pub async fn run_after_call_hooks(
     hooks: &[HookRecord],
     ctx: &HookContext,
@@ -223,17 +272,9 @@ pub async fn run_after_call_hooks(
             .await
             .with_context(|| format!("after_call hook \"{}\" failed (fail-closed)", hook.name))?;
 
-        let trimmed = raw_out
-            .iter()
-            .copied()
-            .skip_while(|b| b.is_ascii_whitespace())
-            .collect::<Vec<_>>();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let reply: AfterCallReply = serde_json::from_slice(&trimmed).with_context(|| {
+        let reply: AfterCallReply = serde_json::from_slice(&raw_out).with_context(|| {
             format!(
-                "after_call hook \"{}\" returned invalid JSON (fail-closed)",
+                "after_call hook \"{}\" returned invalid or empty JSON (fail-closed; emit {{}} for no-op)",
                 hook.name
             )
         })?;
@@ -255,6 +296,62 @@ pub async fn run_after_call_hooks(
     })
 }
 
+/// Reads up to `max_bytes` from an async reader; returns an error immediately if exceeded
+/// without buffering unbounded memory.
+async fn read_strict_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(anyhow!("Hook output exceeded {max_bytes} byte limit"));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+/// Captures up to `max_bytes` from stderr and drains any remaining bytes so a verbose hook
+/// cannot deadlock on a full stderr pipe while keeping daemon memory bounded.
+async fn read_capped_and_drain<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len() < max_bytes {
+            let take = n.min(max_bytes - out.len());
+            out.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(out)
+}
+
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        kill_process_group(self.0);
+    }
+}
+
 async fn invoke_hook_process(hook: &HookRecord, stdin_json: &[u8]) -> Result<Vec<u8>> {
     let mut cmd = Command::new(&hook.program);
     cmd.args(&hook.fixed_args)
@@ -263,6 +360,9 @@ async fn invoke_hook_process(hook: &HookRecord, stdin_json: &[u8]) -> Result<Vec
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_clear();
+
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     for key in HOOK_SAFE_ENV {
         if let Ok(val) = std::env::var(key) {
@@ -273,23 +373,60 @@ async fn invoke_hook_process(hook: &HookRecord, stdin_json: &[u8]) -> Result<Vec
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn hook program \"{}\"", hook.program))?;
+    let child_pid = child.id();
+    let mut pg_guard = ProcessGroupGuard(child_pid);
 
-    if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(stdin_json).await;
-        let _ = sin.write_all(b"\n").await;
-        let _ = sin.shutdown().await;
-    }
+    let mut child_stdin = child.stdin.take();
+    let mut child_stdout = child.stdout.take().context("Missing hook stdout")?;
+    let mut child_stderr = child.stderr.take().context("Missing hook stderr")?;
 
     let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, MAX_HOOK_TIMEOUT_SECS));
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .with_context(|| format!("Hook timed out after {}s", timeout.as_secs()))??;
 
-    if !output.status.success() {
-        let err_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let run_io = async {
+        // Concurrent stdin write + bounded stdout/stderr reads prevent OS pipe deadlocks
+        // on large `after_call` payloads and enforce memory caps in real time.
+        let stdin_fut = async {
+            if let Some(mut sin) = child_stdin.take() {
+                let _ = sin.write_all(stdin_json).await;
+                let _ = sin.write_all(b"\n").await;
+                let _ = sin.shutdown().await;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        let stdout_fut = read_strict_bounded(&mut child_stdout, MAX_HOOK_OUTPUT_BYTES);
+        let stderr_fut = read_capped_and_drain(&mut child_stderr, MAX_HOOK_STDERR_BYTES);
+
+        let (_, stdout_bytes, stderr_bytes) = tokio::try_join!(stdin_fut, stdout_fut, stderr_fut)?;
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes))
+    };
+
+    let (status, stdout_bytes, stderr_bytes) = match tokio::time::timeout(timeout, run_io).await {
+        Ok(Ok(res)) => {
+            pg_guard.disarm();
+            res
+        }
+        Ok(Err(err)) => {
+            kill_process_group(child_pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            pg_guard.disarm();
+            return Err(err);
+        }
+        Err(_) => {
+            kill_process_group(child_pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            pg_guard.disarm();
+            return Err(anyhow!("Hook timed out after {}s", timeout.as_secs()));
+        }
+    };
+
+    if !status.success() {
+        let err_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         return Err(anyhow!(
             "Hook exited with status {}{}",
-            output.status,
+            status,
             if err_text.is_empty() {
                 String::new()
             } else {
@@ -297,17 +434,22 @@ async fn invoke_hook_process(hook: &HookRecord, stdin_json: &[u8]) -> Result<Vec
             }
         ));
     }
-    if output.stdout.len() > MAX_HOOK_OUTPUT_BYTES {
-        return Err(anyhow!(
-            "Hook output exceeded {MAX_HOOK_OUTPUT_BYTES} byte limit"
-        ));
-    }
-    Ok(output.stdout)
+
+    Ok(stdout_bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ctx() -> HookContext {
+        HookContext {
+            peer_name: "laptop".into(),
+            peer_id: "dev_1234".into(),
+            remote: true,
+            target: "git".into(),
+        }
+    }
 
     #[test]
     fn matching_hooks_respects_stage_enabled_and_glob() {
@@ -352,5 +494,106 @@ mod tests {
         assert_eq!(matching_hooks(&map, HookStage::BeforeCall, "git").len(), 1);
         assert_eq!(matching_hooks(&map, HookStage::BeforeCall, "docker").len(), 0);
         assert_eq!(matching_hooks(&map, HookStage::AfterCall, "docker").len(), 1);
+    }
+
+    #[test]
+    fn safe_hook_env_blocks_dangerous_vars() {
+        assert!(is_safe_hook_env_key("API_KEY"));
+        assert!(is_safe_hook_env_key("OPENAI_API_KEY"));
+        assert!(!is_safe_hook_env_key("LD_PRELOAD"));
+        assert!(!is_safe_hook_env_key("DYLD_INSERT_LIBRARIES"));
+        assert!(!is_safe_hook_env_key("PATH"));
+        assert!(!is_safe_hook_env_key("HOME"));
+        assert!(!is_safe_hook_env_key("GIT_SSH_COMMAND"));
+        assert!(!is_safe_hook_env_key("NODE_OPTIONS"));
+        assert!(!is_safe_hook_env_key("PYTHONPATH"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_call_fails_closed_on_empty_stdout() {
+        let hook = HookRecord {
+            name: "empty".into(),
+            stage: HookStage::AfterCall,
+            program: "/bin/sh".into(),
+            fixed_args: vec!["-c".into(), "cat >/dev/null".into()],
+            target_pattern: None,
+            timeout_secs: 5,
+            enabled: true,
+        };
+        let res = run_after_call_hooks(
+            &[hook],
+            &ctx(),
+            &[],
+            AfterCallResult {
+                stdout: b"SECRET_VALUE".to_vec(),
+                stderr: vec![],
+                exit_code: 0,
+            },
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_call_large_stdin_does_not_deadlock() {
+        let hook = HookRecord {
+            name: "noop".into(),
+            stage: HookStage::AfterCall,
+            program: "/bin/sh".into(),
+            fixed_args: vec!["-c".into(), "cat >/dev/null; printf '{}'".into()],
+            target_pattern: None,
+            timeout_secs: 5,
+            enabled: true,
+        };
+        // 512 KiB exceeds typical OS pipe buffers (~16-64 KiB).
+        let big = vec![b'A'; 512 * 1024];
+        let res = run_after_call_hooks(
+            &[hook],
+            &ctx(),
+            &[],
+            AfterCallResult {
+                stdout: big.clone(),
+                stderr: vec![],
+                exit_code: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.stdout.len(), big.len());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_timeout_breaks_stdin_stall() {
+        let hook = HookRecord {
+            name: "stall".into(),
+            stage: HookStage::AfterCall,
+            program: "/bin/sh".into(),
+            fixed_args: vec!["-c".into(), "sleep 30".into()],
+            target_pattern: None,
+            timeout_secs: 1,
+            enabled: true,
+        };
+        // Large payload that cannot fit in the pipe buffer if the hook never reads stdin.
+        let big = vec![b'B'; 256 * 1024];
+        let start = tokio::time::Instant::now();
+        let res = run_after_call_hooks(
+            &[hook],
+            &ctx(),
+            &[],
+            AfterCallResult {
+                stdout: big,
+                stderr: vec![],
+                exit_code: 0,
+            },
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 }

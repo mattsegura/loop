@@ -1,30 +1,29 @@
-# Security policy
+# Security Policy
 
-Loop holds other people's credentials: Vault secrets, OAuth tokens, agent keys and payment details. Please report anything that could expose them or let one agent, user or workspace reach another's data.
+Loop Core is a standalone pure-Rust encrypted P2P agent pipe (`iroh` QUIC), default-deny command/port whitelist, and fail-closed process hook runner.
 
-## Reporting a vulnerability
+## Reporting a Vulnerability
 
-Report privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**. Please do not open a public issue or pull request for a security problem.
+Report security issues privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**. Do not open a public issue or pull request for a security bug.
 
-Include what you need for us to reproduce it: the Loop version or commit, local or hosted mode (`LOOP_HOSTED`), the steps or a script, and what an attacker gains.
+Include the Loop Core version or commit hash, OS and architecture, reproduction steps or a minimal script, and the security boundary violated.
 
-You can expect an acknowledgement within 3 working days and a first assessment within 10. We will tell you when a fix ships and credit you in the release notes unless you would rather not be named.
+You can expect an acknowledgement within 3 working days and an initial assessment within 10 working days. We will credit you in the release notes unless you prefer to remain anonymous.
 
-## What is in scope
+## What Is in Scope
 
-- An agent reading a secret value it was not given (Loop's rule is that agents see secret names and `{{vault:KEY}}` placeholders, never values).
-- Skipping, lowering or misrepresenting an approval.
-- One hosted user or workspace reaching another's connections, Vault, memory or activity.
-- Remote access to the local (device) workspace, or running programs on the server from a hosted personal workspace.
-- Server-side request forgery from hosted workspaces to private or internal addresses.
-- Flaws in Loop's OAuth 2.1 server, account sign-in handling (Better Auth session cookies, the cross-site request check, email codes, passkeys or two-factor sign-in) or upstream OAuth flows.
+- Bypassing peer authentication, invite code expiration/use limits, or directional peer trust (e.g., an unapproved or outbound-only peer invoking inbound targets).
+- Bypassing peer revocation, target allowlists (`--only`, `--allow-subcmds`, `--no-args`), or `shell` full-access isolation (`--all`).
+- Bypassing fail-closed `before_call` / `after_call` process hooks (for commands or tunnels), leaking unredacted output on hook failure, or bypassing the hook environment filter.
+- Denial-of-service bugs against the daemon control plane (lock starvation, unbounded memory/connection exhaustion, process-group escape past timeout).
+- Local privilege escalation or socket/file permission flaws on multi-user hosts (`device.key`, `state.json`, `loop.sock`, fallback socket directories).
 
-## What is out of scope
+## What Is Out of Scope
 
-- An agent or person that already has shell access as the same OS user on the machine running a local Loop. Agent keys are not a sandbox against local code execution.
-- Vulnerabilities in upstream Connections themselves, unless Loop makes them reachable when they otherwise would not be.
-- Missing hardening with no demonstrated impact.
+- Compromise of the same OS user account that owns `device.key` or `loop.sock`. Local CLI flags and `.loop.json` are not a sandbox against arbitrary local code execution as the same OS user.
+- Side effects performed by a binary that the host owner explicitly whitelisted (or granted via `expose shell` + `allow --all`).
+- Loop Cloud hosted services (dashboard, OAuth 2.1 gateway, Vault storage, hosted Memory), which live outside this repository.
 
-## Supported versions
+## Supported Versions
 
-Security fixes go into the latest release on `main`.
+Security fixes ship on the latest release on `main`.

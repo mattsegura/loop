@@ -1,73 +1,105 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
-// `loop`: Standalone pure-Rust encrypted P2P agent pipe + default-deny command/port whitelist.
-
-mod client;
-mod daemon;
-mod exec;
-mod hooks;
-mod identity;
-mod protocol;
-mod state;
-mod whitelist;
+// `loop`: Standalone pure-Rust encrypted P2P capability pipe + default-deny command/port/stdio whitelist.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{anyhow, Context, Result};
+use serde::Serialize;
 
-use crate::client::{
-    rpc_call, run_local_tunnel_listener, run_streaming, start_daemon_background,
+use loop_pipe::client::{
+    rpc_call, run_local_tunnel_listener, run_stdio_pipe, run_streaming, start_daemon_background,
 };
-use crate::daemon::{run_daemon, DaemonOptions};
-use crate::hooks::DEFAULT_HOOK_TIMEOUT_SECS;
-use crate::identity::default_data_dir;
-use crate::protocol::DaemonRequest;
-use crate::state::DEFAULT_CMD_TIMEOUT_SECS;
-use crate::whitelist::{resolve_folder_scope, update_project_scope};
+use loop_pipe::daemon::{run_daemon, DaemonOptions};
+use loop_pipe::hooks::DEFAULT_HOOK_TIMEOUT_SECS;
+use loop_pipe::identity::default_data_dir;
+use loop_pipe::protocol::{DaemonData, DaemonRequest};
+use loop_pipe::state::DEFAULT_CMD_TIMEOUT_SECS;
+use loop_pipe::whitelist::{resolve_folder_scope, update_project_scope};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn help_text() -> &'static str {
     "\
-loop — Encrypted peer-to-peer agent pipe and default-deny command/port whitelist (Rust + iroh QUIC)
+loop — Encrypted peer-to-peer capability pipe and default-deny command/port/stdio whitelist (Rust + iroh QUIC)
 
 Usage:
-  loop up [--name <label>] [--foreground] [--relay-url <url>] [--no-relay] [--dir <dir>] [--json]
-  loop down [--dir <dir>] [--json]
-  loop status [--dir <dir>] [--json]
+  loop [--dir <dir>] [--json] <command> [options]
 
-  loop invite [--auto-allow] [--ttl-hours 24] [--max-uses 1] [--dir <dir>] [--json]
-  loop join <loop1_ticket> [--name <label>] [--no-relay] [--dir <dir>] [--json]
-  loop peers [--dir <dir>] [--json]
-  loop allow <peer> [--only pat1,pat2 | --all] [--dir <dir>] [--json]
-  loop revoke <peer> [--dir <dir>] [--json]
+  loop up [--name <label>] [--foreground] [--relay-url <url>] [--no-relay]
+  loop down
+  loop status
+
+  loop invite [--auto-allow] [--ttl-hours 24] [--max-uses 1]
+  loop join <loop1_ticket> [--name <label>] [--relay-url <url>] [--no-relay]
+  loop peers
+  loop allow <peer> [--only pat1,pat2 | --all]
+  loop revoke <peer>
 
   loop expose cmd <name> [--allow-subcmds a,b] [--no-args] [--cwd <dir>] [--env KEY1,KEY2] [--timeout 60] [--desc <text>] -- <program> [fixed-args...]
-  loop expose tcp <name> <:port|host:port> [--allow-non-loopback] [--desc <text>] [--dir <dir>] [--json]
-  loop expose unix <name> </abs/path.sock> [--desc <text>] [--dir <dir>] [--json]
-  loop expose shell [name] [--cwd <dir>] [--timeout 300] [--desc <text>] [--dir <dir>] [--json]
-  loop expose list [--dir <dir>] [--json]
-  loop unexpose <name> [--dir <dir>] [--json]
-  loop use [pattern...] [--deny <pat>] [--default-peer <peer>] [--replace] [--clear] [--json]
+  loop expose pipe <name> [--cwd <dir>] [--env KEY1,KEY2] [--desc <text>] -- <program> [fixed-args...]
+  loop expose tcp <name> <:port|host:port> [--allow-non-loopback] [--desc <text>]
+  loop expose unix <name> </abs/path.sock> [--desc <text>]
+  loop expose shell [name] [--cwd <dir>] [--timeout 300] [--desc <text>]
+  loop expose list
+  loop unexpose <name>
+  loop use [pattern...] [--deny <pat>] [--default-peer <peer>] [--replace] [--clear]
 
   loop hook add <name> --on before_call|after_call [--target <glob>] [--timeout 15] -- <program> [fixed-args...]
-  loop hook list | remove <name> | enable <name> | disable <name> [--dir <dir>] [--json]
+  loop hook list | remove <name> | enable <name> | disable <name>
 
-  loop map [query] [--peer <name-or-id>] [--no-scope] [--dir <dir>] [--json]
-  loop run <target> [--no-scope] [--dir <dir>] [--json] [-- <args...>]
-  loop tunnel <target> --listen <127.0.0.1:port> [--no-scope] [--dir <dir>]
+  loop map [query] [--peer <name-or-id>] [--no-scope]
+  loop run [--no-scope] <target> [--no-scope] [-- <args...>]
+  loop pipe <target> [--no-scope]
+  loop tunnel <target> --listen <127.0.0.1:port> [--allow-non-loopback] [--no-scope]
 
 Notes:
-  - Default-deny: peers run ONLY exposed targets. Use `loop expose shell` + `loop allow <peer> --all` for trusted full access.
-  - Zero built-in add-ons: attach Vault, approvals, MCP, A2A, or custom plugins externally via `loop hook` (JSON over stdin/stdout).
-  - Portable folder scopes: `.loop.json` whitelists which peers/targets agents in a folder may use.
+  - Directional trust: `loop join` enables outbound calls to the host without exposing your local targets back. Run `loop allow <peer>` to grant inbound access.
+  - Default-deny: peers access ONLY exposed targets. Use `loop expose shell` + `loop allow <peer> --all` for trusted full access.
+  - Long-lived stdio streams: `loop expose pipe` + `loop pipe` bridges raw stdin/stdout across NAT with no byte cap or timeout (ideal for stdio MCP, LSP, or stream tools).
+  - Zero built-in add-ons: attach Vault, approvals, redaction, or audit logs via `loop hook`; plug any MCP client into `loop.sock` with the standalone `loop-mcp` binary.
+  - Portable folder scopes: `.loop.json` filters which peers/targets callers in a folder see and call.
 "
 }
 
-fn split_global_flags(raw: &[String]) -> Result<(PathBuf, bool, Vec<String>)> {
+/// Parses optional leading global flags (`--dir`, `--json`) before the subcommand.
+fn split_leading_flags(raw: &[String]) -> Result<(PathBuf, bool, &[String])> {
     let mut data_dir = default_data_dir();
     let mut json = false;
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--dir" => {
+                let val = raw
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow!("--dir requires a path"))?;
+                data_dir = PathBuf::from(val);
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other if other.starts_with("--dir=") => {
+                data_dir = PathBuf::from(&other["--dir=".len()..]);
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    Ok((data_dir, json, &raw[i..]))
+}
+
+/// Extracts trailing/interspersed `--dir` and `--json` flags for non-`run` subcommands,
+/// stopping at `--`.
+fn split_subcommand_global_flags(
+    initial_dir: PathBuf,
+    initial_json: bool,
+    raw: &[String],
+) -> Result<(PathBuf, bool, Vec<String>)> {
+    let mut data_dir = initial_dir;
+    let mut json = initial_json;
     let mut rest = Vec::new();
     let mut passthrough = false;
 
@@ -109,6 +141,119 @@ fn split_global_flags(raw: &[String]) -> Result<(PathBuf, bool, Vec<String>)> {
     Ok((data_dir, json, rest))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedRunArgs {
+    data_dir: PathBuf,
+    json: bool,
+    no_scope: bool,
+    target: String,
+    cmd_args: Vec<String>,
+}
+
+/// Parses `loop run` arguments accurately without stealing target command flags:
+/// - If `--` is present, everything before `--` is Loop options (`--dir`, `--json`, `--no-scope`,
+///   `<target>`), and everything after `--` is forwarded verbatim.
+/// - Without `--`, Loop flags are accepted before `<target>` and immediately after `<target>`
+///   until the first command argument begins; all remaining args are forwarded verbatim.
+fn parse_run_args(
+    initial_dir: PathBuf,
+    initial_json: bool,
+    raw: &[String],
+) -> Result<ParsedRunArgs> {
+    let mut data_dir = initial_dir;
+    let mut json = initial_json;
+    let mut no_scope = false;
+    let mut target: Option<String> = None;
+    let mut cmd_args: Vec<String> = Vec::new();
+
+    if let Some(sep_idx) = raw.iter().position(|a| a == "--") {
+        let loop_part = &raw[..sep_idx];
+        cmd_args = raw[sep_idx + 1..].to_vec();
+        let mut i = 0;
+        while i < loop_part.len() {
+            match loop_part[i].as_str() {
+                "--dir" => {
+                    data_dir = PathBuf::from(next_val(loop_part, &mut i, "--dir")?);
+                }
+                s if s.starts_with("--dir=") => {
+                    data_dir = PathBuf::from(&s["--dir=".len()..]);
+                    i += 1;
+                }
+                "--json" => {
+                    json = true;
+                    i += 1;
+                }
+                "--no-scope" => {
+                    no_scope = true;
+                    i += 1;
+                }
+                other if other.starts_with('-') => {
+                    return Err(anyhow!("Unknown option for `loop run`: {other}"));
+                }
+                pos => {
+                    if target.is_none() {
+                        target = Some(pos.to_string());
+                        i += 1;
+                    } else {
+                        return Err(anyhow!(
+                            "Unexpected argument \"{pos}\" before `--` (pass command args after `--`)"
+                        ));
+                    }
+                }
+            }
+        }
+    } else {
+        let mut i = 0;
+        let mut in_cmd_args = false;
+        while i < raw.len() {
+            let a = &raw[i];
+            if in_cmd_args {
+                cmd_args.push(a.clone());
+                i += 1;
+                continue;
+            }
+            match a.as_str() {
+                "--dir" => {
+                    data_dir = PathBuf::from(next_val(raw, &mut i, "--dir")?);
+                }
+                s if s.starts_with("--dir=") => {
+                    data_dir = PathBuf::from(&s["--dir=".len()..]);
+                    i += 1;
+                }
+                "--json" => {
+                    json = true;
+                    i += 1;
+                }
+                "--no-scope" => {
+                    no_scope = true;
+                    i += 1;
+                }
+                other if target.is_none() && other.starts_with('-') => {
+                    return Err(anyhow!("Unknown option for `loop run`: {other}"));
+                }
+                pos => {
+                    if target.is_none() {
+                        target = Some(pos.to_string());
+                    } else {
+                        in_cmd_args = true;
+                        cmd_args.push(pos.to_string());
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let target = target.ok_or_else(|| anyhow!("Usage: loop run <target> [-- <args...>]"))?;
+    Ok(ParsedRunArgs {
+        data_dir,
+        json,
+        no_scope,
+        target,
+        cmd_args,
+    })
+}
+
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
     let v = args
         .get(*i + 1)
@@ -117,7 +262,14 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
     Ok(v.as_str())
 }
 
-fn print_json(val: &serde_json::Value) {
+fn reject_extra_args(args: &[String], cmd: &str) -> Result<()> {
+    if let Some(first) = args.first() {
+        return Err(anyhow!("Unexpected argument for `{cmd}`: {first}"));
+    }
+    Ok(())
+}
+
+fn print_json<T: Serialize>(val: &T) {
     println!(
         "{}",
         serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into())
@@ -130,16 +282,39 @@ fn current_cwd_string() -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+fn env_relay_url() -> Option<String> {
+    std::env::var("LOOP_IROH_RELAY_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn wants_json_from_env_args() -> bool {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < raw.len() {
+        let a = &raw[i];
+        if a == "--" {
+            break;
+        }
+        if a == "--dir" {
+            i += 2;
+            continue;
+        }
+        if a == "--json" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run_cli().await {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(err) => {
-            let wants_json = std::env::args()
-                .skip(1)
-                .take_while(|a| a != "--")
-                .any(|a| a == "--json");
-            if wants_json {
+            if wants_json_from_env_args() {
                 print_json(&serde_json::json!({
                     "ok": false,
                     "error": format!("{err:#}"),
@@ -163,17 +338,48 @@ async fn run_cli() -> Result<i32> {
         return Ok(0);
     }
 
-    let sub = raw[0].to_lowercase();
-    let (data_dir, json, args) = split_global_flags(&raw[1..])?;
+    let (lead_dir, lead_json, after_lead) = split_leading_flags(&raw)?;
+    if after_lead.is_empty() || matches!(after_lead[0].as_str(), "help" | "-h" | "--help") {
+        println!("{}", help_text());
+        return Ok(0);
+    }
+    if matches!(after_lead[0].as_str(), "-v" | "--version" | "version") {
+        println!("loop {VERSION}");
+        return Ok(0);
+    }
+
+    let sub = after_lead[0].to_lowercase();
+    let sub_raw = &after_lead[1..];
+
+    if matches!(sub.as_str(), "run" | "call") {
+        let parsed = parse_run_args(lead_dir, lead_json, sub_raw)?;
+        let pipe_stdin = !std::io::stdin().is_terminal();
+        let (code, maybe_json) = run_streaming(
+            &parsed.data_dir,
+            &DaemonRequest::Run {
+                target: parsed.target,
+                args: parsed.cmd_args,
+                cwd: current_cwd_string(),
+                no_scope: parsed.no_scope,
+            },
+            pipe_stdin,
+            parsed.json,
+        )
+        .await?;
+
+        if let Some(payload) = maybe_json {
+            print_json(&payload);
+        }
+        return Ok(code);
+    }
+
+    let (data_dir, json, args) = split_subcommand_global_flags(lead_dir, lead_json, sub_raw)?;
 
     match sub.as_str() {
         "up" => {
             let mut name: Option<String> = None;
             let mut foreground = false;
-            let mut relay_url: Option<String> = std::env::var("LOOP_IROH_RELAY_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let mut relay_url: Option<String> = env_relay_url();
             let mut no_relay = false;
 
             let mut i = 0;
@@ -217,30 +423,21 @@ async fn run_cli() -> Result<i32> {
             if json {
                 print_json(&status);
             } else {
-                println!(
-                    "Loop pipe online: {} ({})",
-                    status["name"].as_str().unwrap_or("loop"),
-                    status["deviceId"].as_str().unwrap_or("?")
-                );
-                println!(
-                    "Endpoint ID: {}",
-                    status["endpointId"].as_str().unwrap_or("?")
-                );
-                println!("Control socket: {}", status["socket"].as_str().unwrap_or("?"));
+                println!("Loop pipe online: {} ({})", status.name, status.device_id);
+                println!("Endpoint ID: {}", status.endpoint_id);
+                println!("Control socket: {}", status.socket);
             }
             Ok(0)
         }
 
         "down" => {
-            let reply = rpc_call(&data_dir, &DaemonRequest::Shutdown).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Failed to stop daemon".into())
-                ));
-            }
+            reject_extra_args(&args, "loop down")?;
+            let DaemonData::Shutdown(reply) = rpc_call(&data_dir, &DaemonRequest::Shutdown).await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for shutdown"));
+            };
             if json {
-                print_json(&reply.data.unwrap_or_else(|| serde_json::json!({ "ok": true })));
+                print_json(&reply);
             } else {
                 println!("Loop daemon stopped.");
             }
@@ -248,31 +445,23 @@ async fn run_cli() -> Result<i32> {
         }
 
         "status" => {
-            let reply = rpc_call(&data_dir, &DaemonRequest::Status).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Status failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            reject_extra_args(&args, "loop status")?;
+            let DaemonData::Status(status) = rpc_call(&data_dir, &DaemonRequest::Status).await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for status"));
+            };
             if json {
-                print_json(&data);
+                print_json(&status);
             } else {
+                println!("Machine: {} ({})", status.name, status.device_id);
+                println!("Endpoint: {}", status.endpoint_id);
                 println!(
-                    "Machine: {} ({})",
-                    data["name"].as_str().unwrap_or("?"),
-                    data["deviceId"].as_str().unwrap_or("?")
+                    "Peers: {} inbound-allowed / {} total",
+                    status.allowed_peers, status.peer_count
                 );
-                println!("Endpoint: {}", data["endpointId"].as_str().unwrap_or("?"));
-                println!(
-                    "Peers: {} allowed / {} total",
-                    data["allowedPeers"].as_u64().unwrap_or(0),
-                    data["peerCount"].as_u64().unwrap_or(0)
-                );
-                println!("Exposed targets: {}", data["targetCount"].as_u64().unwrap_or(0));
-                println!("Hooks: {}", data["hookCount"].as_u64().unwrap_or(0));
-                println!("Socket: {}", data["socket"].as_str().unwrap_or("?"));
+                println!("Exposed targets: {}", status.target_count);
+                println!("Hooks: {}", status.hook_count);
+                println!("Socket: {}", status.socket);
             }
             Ok(0)
         }
@@ -301,7 +490,7 @@ async fn run_cli() -> Result<i32> {
                     other => return Err(anyhow!("Unknown option for `loop invite`: {other}")),
                 }
             }
-            let reply = rpc_call(
+            let DaemonData::Invite(inv) = rpc_call(
                 &data_dir,
                 &DaemonRequest::Invite {
                     ttl_hours,
@@ -309,19 +498,15 @@ async fn run_cli() -> Result<i32> {
                     auto_allow,
                 },
             )
-            .await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Invite failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for invite"));
+            };
             if json {
-                print_json(&data);
+                print_json(&inv);
             } else {
                 println!("Run this on the other computer:");
-                println!("  {}", data["joinCommand"].as_str().unwrap_or(""));
+                println!("  {}", inv.join_command);
                 if !auto_allow {
                     println!(
                         "\nThen approve it here with `loop peers` and `loop allow <deviceId>`."
@@ -334,11 +519,15 @@ async fn run_cli() -> Result<i32> {
         "join" => {
             let mut ticket: Option<String> = None;
             let mut name: Option<String> = None;
+            let mut relay_url: Option<String> = env_relay_url();
             let mut no_relay = false;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
                     "--name" => name = Some(next_val(&args, &mut i, "--name")?.to_string()),
+                    "--relay-url" => {
+                        relay_url = Some(next_val(&args, &mut i, "--relay-url")?.to_string())
+                    }
                     "--no-relay" => {
                         no_relay = true;
                         i += 1;
@@ -358,76 +547,62 @@ async fn run_cli() -> Result<i32> {
             }
             let ticket = ticket.ok_or_else(|| anyhow!("Usage: loop join <loop1_ticket>"))?;
 
-            // Auto-start daemon if not running yet.
-            let _ = start_daemon_background(&data_dir, name.as_deref(), None, no_relay).await?;
+            // Auto-start daemon if not running yet, honoring relay configuration.
+            let _ = start_daemon_background(
+                &data_dir,
+                name.as_deref(),
+                relay_url.as_deref(),
+                no_relay,
+            )
+            .await?;
 
-            let reply = rpc_call(&data_dir, &DaemonRequest::Join { ticket, name }).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Join failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            let DaemonData::Join(joined) =
+                rpc_call(&data_dir, &DaemonRequest::Join { ticket, name }).await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for join"));
+            };
             if json {
-                print_json(&data);
+                print_json(&joined);
             } else {
-                let host = data["hostName"].as_str().unwrap_or("host");
-                let status = data["hostApprovalStatus"].as_str().unwrap_or("pending");
-                println!("Joined {host} ({}). Status: {status}", data["hostDeviceId"].as_str().unwrap_or("?"));
-                if status == "pending" {
-                    println!(
-                        "Ask the host owner to run: loop allow {}",
-                        data["myDeviceId"].as_str().unwrap_or("<deviceId>")
-                    );
+                println!(
+                    "Joined {} ({}). Host approval status: {}",
+                    joined.host_name, joined.host_device_id, joined.host_approval_status
+                );
+                if joined.host_approval_status == "pending" {
+                    println!("Ask the host owner to run: loop allow {}", joined.my_device_id);
                 }
             }
             Ok(0)
         }
 
         "peers" => {
-            let reply = rpc_call(&data_dir, &DaemonRequest::Peers).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Peers failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            reject_extra_args(&args, "loop peers")?;
+            let DaemonData::Peers(reply) = rpc_call(&data_dir, &DaemonRequest::Peers).await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for peers"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
+            } else if reply.peers.is_empty() {
+                println!("No peers paired yet. Mint a ticket with `loop invite`.");
             } else {
-                let peers = data["peers"].as_array().cloned().unwrap_or_default();
-                if peers.is_empty() {
-                    println!("No peers paired yet. Mint a ticket with `loop invite`.");
-                } else {
-                    for p in peers {
-                        let only = p["allowTargets"]
-                            .as_array()
-                            .map(|arr| {
-                                format!(
-                                    " only=[{}]",
-                                    arr.iter()
-                                        .filter_map(|v| v.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(",")
-                                )
-                            })
-                            .unwrap_or_default();
-                        let full = if p["fullAccess"].as_bool().unwrap_or(false) {
-                            " [full-access]"
-                        } else {
-                            ""
-                        };
-                        println!(
-                            "  {}  {}  [{}]{}{}",
-                            p["deviceId"].as_str().unwrap_or("?"),
-                            p["name"].as_str().unwrap_or("?"),
-                            p["status"].as_str().unwrap_or("?"),
-                            full,
-                            only
-                        );
-                    }
+                for p in &reply.peers {
+                    let only = p
+                        .allow_targets
+                        .as_ref()
+                        .map(|arr| format!(" only=[{}]", arr.join(",")))
+                        .unwrap_or_default();
+                    let full = if p.full_access { " [full-access]" } else { "" };
+                    let out = if p.outbound { " | outbound" } else { "" };
+                    println!(
+                        "  {}  {}  [inbound:{}{}]{}{}",
+                        p.device_id,
+                        p.name,
+                        p.status.as_str(),
+                        out,
+                        full,
+                        only
+                    );
                 }
             }
             Ok(0)
@@ -454,6 +629,8 @@ async fn run_cli() -> Result<i32> {
                     pos => {
                         if peer.is_none() {
                             peer = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!("Unexpected extra argument for `loop allow`: {pos}"));
                         }
                         i += 1;
                     }
@@ -462,53 +639,49 @@ async fn run_cli() -> Result<i32> {
             if all && only.is_some() {
                 return Err(anyhow!("Cannot combine --all and --only on `loop allow`"));
             }
-            let peer =
-                peer.ok_or_else(|| anyhow!("Usage: loop allow <peer> [--only pat1,pat2 | --all]"))?;
-            let reply = rpc_call(&data_dir, &DaemonRequest::Allow { peer, only, all }).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Allow failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            let peer = peer
+                .ok_or_else(|| anyhow!("Usage: loop allow <peer> [--only pat1,pat2 | --all]"))?;
+            let DaemonData::Allow(reply) =
+                rpc_call(&data_dir, &DaemonRequest::Allow { peer, only, all }).await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for allow"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
-                let mode = if data["peer"]["fullAccess"].as_bool().unwrap_or(false) {
+                let mode = if reply.peer.full_access {
                     " (full-access trusted peer)"
                 } else {
                     ""
                 };
                 println!(
-                    "Allowed peer {} ({}){}.",
-                    data["peer"]["name"].as_str().unwrap_or("?"),
-                    data["peer"]["deviceId"].as_str().unwrap_or("?"),
-                    mode
+                    "Allowed inbound access for {} ({}){}.",
+                    reply.peer.name, reply.peer.device_id, mode
                 );
             }
             Ok(0)
         }
 
         "revoke" => {
-            let peer = args
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("Usage: loop revoke <peer>"))?;
-            let reply = rpc_call(&data_dir, &DaemonRequest::Revoke { peer }).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Revoke failed".into())
-                ));
+            if args.len() != 1 || args[0].starts_with('-') {
+                return Err(anyhow!("Usage: loop revoke <peer>"));
             }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            let DaemonData::Revoke(reply) = rpc_call(
+                &data_dir,
+                &DaemonRequest::Revoke {
+                    peer: args[0].clone(),
+                },
+            )
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for revoke"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
                 println!(
                     "Revoked peer {} and closed active connections.",
-                    data["deviceId"].as_str().unwrap_or("?")
+                    reply.device_id
                 );
             }
             Ok(0)
@@ -519,22 +692,23 @@ async fn run_cli() -> Result<i32> {
         "hook" | "hooks" => handle_hook(&data_dir, json, &args).await,
 
         "unexpose" => {
-            let name = args
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("Usage: loop unexpose <name>"))?;
-            let reply = rpc_call(&data_dir, &DaemonRequest::Unexpose { name }).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Unexpose failed".into())
-                ));
+            if args.len() != 1 || args[0].starts_with('-') {
+                return Err(anyhow!("Usage: loop unexpose <name>"));
             }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            let DaemonData::Removed(reply) = rpc_call(
+                &data_dir,
+                &DaemonRequest::Unexpose {
+                    name: args[0].clone(),
+                },
+            )
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for unexpose"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
-                println!("Removed target \"{}\".", data["removed"].as_str().unwrap_or("?"));
+                println!("Removed target \"{}\".", reply.removed);
             }
             Ok(0)
         }
@@ -577,7 +751,10 @@ async fn run_cli() -> Result<i32> {
                 if json {
                     print_json(&serde_json::json!({ "ok": true, "scope": scope }));
                 } else if let Some(sc) = scope {
-                    println!("Active scope ({}):", sc.file.as_deref().unwrap_or(".loop.json"));
+                    println!(
+                        "Active scope ({}):",
+                        sc.file.as_deref().unwrap_or(".loop.json")
+                    );
                     println!("  allow: {:?}", sc.allow);
                     if !sc.deny.is_empty() {
                         println!("  deny:  {:?}", sc.deny);
@@ -586,7 +763,7 @@ async fn run_cli() -> Result<i32> {
                         println!("  defaultPeer: {dp}");
                     }
                 } else {
-                    println!("No .loop.json whitelist in this folder (all paired targets visible).");
+                    println!("No .loop.json filter in this folder (all outbound targets visible).");
                 }
                 return Ok(0);
             }
@@ -628,13 +805,15 @@ async fn run_cli() -> Result<i32> {
                     pos => {
                         if query.is_none() {
                             query = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!("Unexpected extra argument for `loop map`: {pos}"));
                         }
                         i += 1;
                     }
                 }
             }
 
-            let reply = rpc_call(
+            let DaemonData::Map(map) = rpc_call(
                 &data_dir,
                 &DaemonRequest::Map {
                     query,
@@ -643,119 +822,78 @@ async fn run_cli() -> Result<i32> {
                     no_scope,
                 },
             )
-            .await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Map failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for map"));
+            };
             if json {
-                print_json(&data);
+                print_json(&map);
             } else {
-                let machines = data["machines"].as_array().cloned().unwrap_or_default();
-                let targets = data["targets"].as_array().cloned().unwrap_or_default();
-                println!("Machines ({}):", machines.len());
-                for m in machines {
-                    let state = if m["online"].as_bool().unwrap_or(false) {
-                        "online"
-                    } else {
-                        "offline"
-                    };
-                    println!(
-                        "  {} [{}] ({})",
-                        m["name"].as_str().unwrap_or("?"),
-                        state,
-                        m["deviceId"].as_str().unwrap_or("?")
-                    );
+                println!("Machines ({}):", map.machines.len());
+                for m in &map.machines {
+                    let state = if m.online { "online" } else { "offline" };
+                    println!("  {} [{}] ({})", m.name, state, m.device_id);
                 }
-                if targets.is_empty() {
-                    println!("\nNo whitelisted targets visible. Expose one with `loop expose cmd ...`.");
+                if map.targets.is_empty() {
+                    println!(
+                        "\nNo whitelisted targets visible. Expose one with `loop expose cmd ...`."
+                    );
                 } else {
-                    println!("\nTargets ({}):", targets.len());
-                    for t in targets {
-                        println!(
-                            "  {}  [{}]  {}",
-                            t["target"].as_str().unwrap_or("?"),
-                            t["kind"].as_str().unwrap_or("?"),
-                            t["summary"].as_str().unwrap_or("")
-                        );
+                    println!("\nTargets ({}):", map.targets.len());
+                    for t in &map.targets {
+                        println!("  {}  [{}]  {}", t.target, t.kind, t.summary);
                     }
                 }
             }
             Ok(0)
         }
 
-        "run" | "call" => {
+        "pipe" => {
             let mut target: Option<String> = None;
             let mut no_scope = false;
-            let mut cmd_args: Vec<String> = Vec::new();
-            let mut passthrough = false;
-
             let mut i = 0;
             while i < args.len() {
-                let a = &args[i];
-                if passthrough {
-                    cmd_args.push(a.clone());
-                    i += 1;
-                    continue;
-                }
-                if a == "--" {
-                    passthrough = true;
-                    i += 1;
-                    continue;
-                }
-                if a == "--no-scope" && target.is_none() {
-                    no_scope = true;
-                    i += 1;
-                    continue;
-                }
-                if target.is_none() {
-                    if a.starts_with('-') {
-                        return Err(anyhow!("Unknown option for `loop run`: {a}"));
+                match args[i].as_str() {
+                    "--no-scope" => {
+                        no_scope = true;
+                        i += 1;
                     }
-                    target = Some(a.clone());
-                    i += 1;
-                    continue;
+                    other if other.starts_with('-') => {
+                        return Err(anyhow!("Unknown option for `loop pipe`: {other}"))
+                    }
+                    pos => {
+                        if target.is_none() {
+                            target = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!(
+                                "Unexpected extra argument for `loop pipe`: {pos}"
+                            ));
+                        }
+                        i += 1;
+                    }
                 }
-                // After `<target>`, any remaining args go directly to the whitelisted command.
-                cmd_args.push(a.clone());
-                i += 1;
             }
-
-            let target =
-                target.ok_or_else(|| anyhow!("Usage: loop run <target> [-- <args...>]"))?;
-            let pipe_stdin = !std::io::stdin().is_terminal();
-
-            let (code, maybe_json) = run_streaming(
-                &data_dir,
-                &DaemonRequest::Run {
-                    target,
-                    args: cmd_args,
-                    cwd: current_cwd_string(),
-                    no_scope,
-                },
-                pipe_stdin,
-                json,
-            )
-            .await?;
-
-            if let Some(payload) = maybe_json {
-                print_json(&payload);
-            }
-            Ok(code)
+            let target = target.ok_or_else(|| {
+                anyhow!("Usage: loop pipe <peer>/<target> [--no-scope]")
+            })?;
+            run_stdio_pipe(&data_dir, &target, current_cwd_string(), no_scope).await?;
+            Ok(0)
         }
 
         "tunnel" => {
             let mut target: Option<String> = None;
             let mut listen: Option<String> = None;
+            let mut allow_non_loopback = false;
             let mut no_scope = false;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
                     "--listen" | "-L" => {
                         listen = Some(next_val(&args, &mut i, "--listen")?.to_string())
+                    }
+                    "--allow-non-loopback" => {
+                        allow_non_loopback = true;
+                        i += 1;
                     }
                     "--no-scope" => {
                         no_scope = true;
@@ -767,6 +905,10 @@ async fn run_cli() -> Result<i32> {
                     pos => {
                         if target.is_none() {
                             target = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!(
+                                "Unexpected extra argument for `loop tunnel`: {pos}"
+                            ));
                         }
                         i += 1;
                     }
@@ -776,14 +918,10 @@ async fn run_cli() -> Result<i32> {
                 anyhow!("Usage: loop tunnel <peer>/<target> --listen <127.0.0.1:port>")
             })?;
             let listen = listen.ok_or_else(|| anyhow!("--listen <127.0.0.1:port> is required"))?;
-            let normalized_listen = if let Some(port_only) = listen.strip_prefix(':') {
-                format!("127.0.0.1:{port_only}")
-            } else {
-                listen
-            };
             run_local_tunnel_listener(
                 &data_dir,
-                &normalized_listen,
+                &listen,
+                allow_non_loopback,
                 &target,
                 current_cwd_string(),
                 no_scope,
@@ -807,29 +945,18 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
 
     match kind.as_str() {
         "list" | "ls" => {
-            let reply = rpc_call(data_dir, &DaemonRequest::Targets).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "List targets failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            reject_extra_args(rest, "loop expose list")?;
+            let DaemonData::Targets(reply) = rpc_call(data_dir, &DaemonRequest::Targets).await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for targets"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
+            } else if reply.targets.is_empty() {
+                println!("No targets exposed. Expose one with `loop expose cmd|pipe|tcp|unix|shell`.");
             } else {
-                let targets = data["targets"].as_array().cloned().unwrap_or_default();
-                if targets.is_empty() {
-                    println!("No targets exposed. Expose one with `loop expose cmd|tcp|unix|shell`.");
-                } else {
-                    for t in targets {
-                        println!(
-                            "  {}  [{}]  {}",
-                            t["name"].as_str().unwrap_or("?"),
-                            t["kind"].as_str().unwrap_or("?"),
-                            t["summary"].as_str().unwrap_or("")
-                        );
-                    }
+                for t in &reply.targets {
+                    println!("  {}  [{}]  {}", t.name, t.kind, t.summary);
                 }
             }
             Ok(0)
@@ -904,10 +1031,12 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                 anyhow!("Usage: loop expose cmd <name> [options] -- <program> [fixed-args...]")
             })?;
             let (program, fixed_args) = command_vec.split_first().ok_or_else(|| {
-                anyhow!("Provide the whitelisted program after `--`, e.g.: loop expose cmd git -- git")
+                anyhow!(
+                    "Provide the whitelisted program after `--`, e.g.: loop expose cmd git -- git"
+                )
             })?;
 
-            let reply = rpc_call(
+            let DaemonData::Target(reply) = rpc_call(
                 data_dir,
                 &DaemonRequest::ExposeCmd {
                     name,
@@ -921,21 +1050,94 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     description,
                 },
             )
-            .await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Expose cmd failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for expose cmd"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
+            } else {
+                println!("Exposed cmd \"{}\" -> {}", reply.target.name, reply.target.summary);
+            }
+            Ok(0)
+        }
+
+        "pipe" => {
+            let mut name: Option<String> = None;
+            let mut cwd: Option<String> = None;
+            let mut env_allow: Vec<String> = Vec::new();
+            let mut description = String::new();
+            let mut command_vec: Vec<String> = Vec::new();
+            let mut after_sep = false;
+
+            let mut i = 0;
+            while i < rest.len() {
+                if after_sep {
+                    command_vec.push(rest[i].clone());
+                    i += 1;
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--" => {
+                        after_sep = true;
+                        i += 1;
+                    }
+                    "--cwd" => cwd = Some(next_val(rest, &mut i, "--cwd")?.to_string()),
+                    "--env" => {
+                        let list = next_val(rest, &mut i, "--env")?;
+                        env_allow = list
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    "--desc" | "--description" => {
+                        description = next_val(rest, &mut i, "--desc")?.to_string();
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(anyhow!("Unknown option for `loop expose pipe`: {other}"))
+                    }
+                    pos => {
+                        if name.is_none() {
+                            name = Some(pos.to_string());
+                        } else {
+                            command_vec.push(pos.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+
+            let name = name.ok_or_else(|| {
+                anyhow!("Usage: loop expose pipe <name> [options] -- <program> [fixed-args...]")
+            })?;
+            let (program, fixed_args) = command_vec.split_first().ok_or_else(|| {
+                anyhow!(
+                    "Provide the whitelisted program after `--`, e.g.: loop expose pipe fs-mcp -- npx -y @modelcontextprotocol/server-filesystem /data"
+                )
+            })?;
+
+            let DaemonData::Target(reply) = rpc_call(
+                data_dir,
+                &DaemonRequest::ExposePipe {
+                    name,
+                    program: program.clone(),
+                    fixed_args: fixed_args.to_vec(),
+                    cwd,
+                    env_allow,
+                    description,
+                },
+            )
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for expose pipe"));
+            };
+            if json {
+                print_json(&reply);
             } else {
                 println!(
-                    "Exposed cmd \"{}\" -> {}",
-                    data["target"]["name"].as_str().unwrap_or("?"),
-                    data["target"]["summary"].as_str().unwrap_or("")
+                    "Exposed pipe \"{}\" -> {}",
+                    reply.target.name, reply.target.summary
                 );
             }
             Ok(0)
@@ -964,14 +1166,20 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                             name = Some(pos.to_string());
                         } else if addr.is_none() {
                             addr = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!(
+                                "Unexpected extra argument for `loop expose tcp`: {pos}"
+                            ));
                         }
                         i += 1;
                     }
                 }
             }
-            let name = name.ok_or_else(|| anyhow!("Usage: loop expose tcp <name> <:port|host:port>"))?;
-            let addr = addr.ok_or_else(|| anyhow!("Usage: loop expose tcp <name> <:port|host:port>"))?;
-            let reply = rpc_call(
+            let name =
+                name.ok_or_else(|| anyhow!("Usage: loop expose tcp <name> <:port|host:port>"))?;
+            let addr =
+                addr.ok_or_else(|| anyhow!("Usage: loop expose tcp <name> <:port|host:port>"))?;
+            let DaemonData::Target(reply) = rpc_call(
                 data_dir,
                 &DaemonRequest::ExposeTcp {
                     name,
@@ -980,22 +1188,14 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     description,
                 },
             )
-            .await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Expose tcp failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for expose tcp"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
-                println!(
-                    "Exposed tcp \"{}\" -> {}",
-                    data["target"]["name"].as_str().unwrap_or("?"),
-                    data["target"]["summary"].as_str().unwrap_or("")
-                );
+                println!("Exposed tcp \"{}\" -> {}", reply.target.name, reply.target.summary);
             }
             Ok(0)
         }
@@ -1018,14 +1218,20 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                             name = Some(pos.to_string());
                         } else if path.is_none() {
                             path = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!(
+                                "Unexpected extra argument for `loop expose unix`: {pos}"
+                            ));
                         }
                         i += 1;
                     }
                 }
             }
-            let name = name.ok_or_else(|| anyhow!("Usage: loop expose unix <name> </abs/path.sock>"))?;
-            let path = path.ok_or_else(|| anyhow!("Usage: loop expose unix <name> </abs/path.sock>"))?;
-            let reply = rpc_call(
+            let name =
+                name.ok_or_else(|| anyhow!("Usage: loop expose unix <name> </abs/path.sock>"))?;
+            let path =
+                path.ok_or_else(|| anyhow!("Usage: loop expose unix <name> </abs/path.sock>"))?;
+            let DaemonData::Target(reply) = rpc_call(
                 data_dir,
                 &DaemonRequest::ExposeUnix {
                     name,
@@ -1033,21 +1239,16 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     description,
                 },
             )
-            .await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Expose unix failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for expose unix"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
                 println!(
                     "Exposed unix \"{}\" -> {}",
-                    data["target"]["name"].as_str().unwrap_or("?"),
-                    data["target"]["summary"].as_str().unwrap_or("")
+                    reply.target.name, reply.target.summary
                 );
             }
             Ok(0)
@@ -1076,13 +1277,17 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     pos => {
                         if name.is_none() {
                             name = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!(
+                                "Unexpected extra argument for `loop expose shell`: {pos}"
+                            ));
                         }
                         i += 1;
                     }
                 }
             }
             let name = name.unwrap_or_else(|| "shell".into());
-            let reply = rpc_call(
+            let DaemonData::Target(reply) = rpc_call(
                 data_dir,
                 &DaemonRequest::ExposeShell {
                     name,
@@ -1091,27 +1296,23 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     description,
                 },
             )
-            .await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Expose shell failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for expose shell"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
                 println!(
                     "Exposed open target \"{}\" (accessible only locally and to peers allowed with `--all`).",
-                    data["target"]["name"].as_str().unwrap_or("shell")
+                    reply.target.name
                 );
             }
             Ok(0)
         }
 
         other => Err(anyhow!(
-            "Unknown expose action \"{other}\". Use `cmd`, `tcp`, `unix`, `shell`, or `list`."
+            "Unknown expose action \"{other}\". Use `cmd`, `pipe`, `tcp`, `unix`, `shell`, or `list`."
         )),
     }
 }
@@ -1177,7 +1378,7 @@ async fn handle_hook(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
                 .split_first()
                 .ok_or_else(|| anyhow!("Provide the hook executable after `--`"))?;
 
-            let reply = rpc_call(
+            let DaemonData::Hook(reply) = rpc_call(
                 data_dir,
                 &DaemonRequest::HookAdd {
                     name,
@@ -1188,105 +1389,94 @@ async fn handle_hook(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
                     timeout_secs,
                 },
             )
-            .await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Hook add failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for hook add"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
                 println!(
                     "Added {} hook \"{}\" -> {}",
-                    data["hook"]["stage"].as_str().unwrap_or("?"),
-                    data["hook"]["name"].as_str().unwrap_or("?"),
-                    data["hook"]["program"].as_str().unwrap_or("?")
+                    reply.hook.stage.as_str(),
+                    reply.hook.name,
+                    reply.hook.program
                 );
             }
             Ok(0)
         }
 
         "list" | "ls" => {
-            let reply = rpc_call(data_dir, &DaemonRequest::HookList).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Hook list failed".into())
-                ));
-            }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            reject_extra_args(rest, "loop hook list")?;
+            let DaemonData::Hooks(reply) = rpc_call(data_dir, &DaemonRequest::HookList).await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for hook list"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
+            } else if reply.hooks.is_empty() {
+                println!("No hooks registered. Add one with `loop hook add <name> --on before_call|after_call -- <program>`.");
             } else {
-                let hooks = data["hooks"].as_array().cloned().unwrap_or_default();
-                if hooks.is_empty() {
-                    println!("No hooks registered. Add one with `loop hook add <name> --on before_call|after_call -- <program>`.");
-                } else {
-                    for h in hooks {
-                        let enabled = if h["enabled"].as_bool().unwrap_or(true) {
-                            "on"
-                        } else {
-                            "off"
-                        };
-                        let tgt = h["targetPattern"].as_str().unwrap_or("*");
-                        println!(
-                            "  {}  [{} | {} | target={}]  {}",
-                            h["name"].as_str().unwrap_or("?"),
-                            h["stage"].as_str().unwrap_or("?"),
-                            enabled,
-                            tgt,
-                            h["program"].as_str().unwrap_or("?")
-                        );
-                    }
+                for h in &reply.hooks {
+                    let enabled = if h.enabled { "on" } else { "off" };
+                    let tgt = h.target_pattern.as_deref().unwrap_or("*");
+                    println!(
+                        "  {}  [{} | {} | target={}]  {}",
+                        h.name,
+                        h.stage.as_str(),
+                        enabled,
+                        tgt,
+                        h.program
+                    );
                 }
             }
             Ok(0)
         }
 
         "remove" | "rm" => {
-            let name = rest
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("Usage: loop hook remove <name>"))?;
-            let reply = rpc_call(data_dir, &DaemonRequest::HookRemove { name }).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Hook remove failed".into())
-                ));
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(anyhow!("Usage: loop hook remove <name>"));
             }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            let DaemonData::Removed(reply) = rpc_call(
+                data_dir,
+                &DaemonRequest::HookRemove {
+                    name: rest[0].clone(),
+                },
+            )
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for hook remove"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
-                println!("Removed hook \"{}\".", data["removed"].as_str().unwrap_or("?"));
+                println!("Removed hook \"{}\".", reply.removed);
             }
             Ok(0)
         }
 
         "enable" | "disable" => {
-            let enabled = action == "enable";
-            let name = rest
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("Usage: loop hook {action} <name>"))?;
-            let reply = rpc_call(data_dir, &DaemonRequest::HookSetEnabled { name, enabled }).await?;
-            if !reply.ok {
-                return Err(anyhow!(
-                    "{}",
-                    reply.error.unwrap_or_else(|| "Hook update failed".into())
-                ));
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err(anyhow!("Usage: loop hook {action} <name>"));
             }
-            let data = reply.data.unwrap_or_else(|| serde_json::json!({}));
+            let enabled = action == "enable";
+            let DaemonData::Hook(reply) = rpc_call(
+                data_dir,
+                &DaemonRequest::HookSetEnabled {
+                    name: rest[0].clone(),
+                    enabled,
+                },
+            )
+            .await?
+            else {
+                return Err(anyhow!("Unexpected daemon reply for hook update"));
+            };
             if json {
-                print_json(&data);
+                print_json(&reply);
             } else {
                 println!(
                     "Hook \"{}\" is now {}.",
-                    data["hook"]["name"].as_str().unwrap_or("?"),
+                    reply.hook.name,
                     if enabled { "enabled" } else { "disabled" }
                 );
             }
@@ -1296,5 +1486,65 @@ async fn handle_hook(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
         other => Err(anyhow!(
             "Unknown hook action \"{other}\". Use `add`, `list`, `remove`, `enable`, or `disable`."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn leading_global_flags_work_before_subcommand() {
+        let raw = vec_s(&["--dir", "/tmp/x", "--json", "status"]);
+        let (dir, json, rest) = split_leading_flags(&raw).unwrap();
+        assert_eq!(dir, PathBuf::from("/tmp/x"));
+        assert!(json);
+        assert_eq!(rest, &["status"]);
+    }
+
+    #[test]
+    fn parse_run_args_handles_no_scope_and_passthrough() {
+        // `--no-scope` after `<target>` (with `--` separator)
+        let p = parse_run_args(
+            PathBuf::from("/default"),
+            false,
+            &vec_s(&["workstation/git", "--no-scope", "--json", "--", "status", "--short"]),
+        )
+        .unwrap();
+        assert_eq!(p.target, "workstation/git");
+        assert!(p.no_scope);
+        assert!(p.json);
+        assert_eq!(p.cmd_args, vec_s(&["status", "--short"]));
+
+        // `--no-scope` after `<target>` without `--` separator
+        let p2 = parse_run_args(
+            PathBuf::from("/default"),
+            false,
+            &vec_s(&["workstation/git", "--no-scope", "status", "--json"]),
+        )
+        .unwrap();
+        assert_eq!(p2.target, "workstation/git");
+        assert!(p2.no_scope);
+        // `--json` after command arg `status` belongs to the command, NOT Loop!
+        assert!(!p2.json);
+        assert_eq!(p2.cmd_args, vec_s(&["status", "--json"]));
+
+        // Flags after `--` are never stolen
+        let p3 = parse_run_args(
+            PathBuf::from("/default"),
+            false,
+            &vec_s(&["workstation/tool", "--", "--no-scope", "--json", "--dir", "/foo"]),
+        )
+        .unwrap();
+        assert!(!p3.no_scope);
+        assert!(!p3.json);
+        assert_eq!(
+            p3.cmd_args,
+            vec_s(&["--no-scope", "--json", "--dir", "/foo"])
+        );
     }
 }

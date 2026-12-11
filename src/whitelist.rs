@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
 // Two-layer default-deny whitelist:
 //   1. Host-side target & command argument validation (no shell interpolation, strict bounds).
-//   2. Folder-side `.loop.json` + operator scope enforcement (`allow` / `deny` glob matching).
+//   2. Folder-side `.loop.json` cooperative workspace filter (`allow` / `deny` glob matching).
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -72,8 +72,12 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Checks if a peer may access a target (enforces both `--only` allowlists and `full_access` for `shell`).
+/// Checks if a peer may access a target inbound (enforces `status == Allowed`,
+/// `--only` allowlists, and `full_access` for `shell`).
 pub fn peer_may_access_target(peer: &PeerRecord, target: &ExposedTarget) -> bool {
+    if !peer.allows_inbound() {
+        return false;
+    }
     if target.requires_full_access() && !peer.full_access {
         return false;
     }
@@ -93,11 +97,24 @@ pub fn peer_may_access_target(peer: &PeerRecord, target: &ExposedTarget) -> bool
 }
 
 /// Walks up from `cwd` to locate `.loop.json`, falling back to no folder restriction.
+/// Refuses world-writable `.loop.json` files on Unix to prevent tampering in shared dirs.
 pub fn resolve_folder_scope(cwd: &Path) -> Result<Option<ResolvedScope>> {
     let mut cur = Some(cwd.to_path_buf());
     while let Some(dir) = cur {
         let candidate = dir.join(PROJECT_SCOPE_FILE);
         if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = std::fs::metadata(&candidate)
+                    .with_context(|| format!("Failed to stat {}", candidate.display()))?;
+                if (meta.permissions().mode() & 0o002) != 0 {
+                    return Err(anyhow!(
+                        "Refusing world-writable scope file {}",
+                        candidate.display()
+                    ));
+                }
+            }
             let raw = std::fs::read_to_string(&candidate)
                 .with_context(|| format!("Failed to read {}", candidate.display()))?;
             let parsed: FolderScopeFile = serde_json::from_str(&raw)
@@ -115,24 +132,50 @@ pub fn resolve_folder_scope(cwd: &Path) -> Result<Option<ResolvedScope>> {
     Ok(None)
 }
 
-/// Checks whether a qualified target (`<peer>/<name>` or `local/<name>`) passes the active scope.
-pub fn scope_allows_target(scope: &ResolvedScope, peer_label: &str, target_name: &str) -> bool {
-    let full = format!("{peer_label}/{target_name}");
-    // Deny always wins.
-    if scope
-        .deny
-        .iter()
-        .any(|pat| glob_match(pat, &full) || glob_match(pat, target_name))
-    {
+fn pattern_matches_target(pat: &str, peer_alias: &str, target_name: &str) -> bool {
+    let trimmed = pat.trim();
+    if trimmed.is_empty() {
         return false;
     }
+    if let Some((pat_peer, pat_target)) = trimmed.split_once('/') {
+        glob_match(pat_peer, peer_alias) && glob_match(pat_target, target_name)
+    } else {
+        glob_match(trimmed, target_name)
+    }
+}
+
+/// Checks whether a target passes the active scope across all valid peer aliases
+/// (e.g. `["workstation", "local"]`). Deny ALWAYS wins if ANY alias matches ANY deny pattern.
+pub fn scope_allows_target_aliases(
+    scope: &ResolvedScope,
+    peer_aliases: &[&str],
+    target_name: &str,
+) -> bool {
+    // 1. Deny ALWAYS wins across all aliases.
+    for alias in peer_aliases {
+        if scope
+            .deny
+            .iter()
+            .any(|pat| pattern_matches_target(pat, alias, target_name))
+        {
+            return false;
+        }
+    }
+    // 2. Empty allow list permits everything not denied.
     if scope.allow.is_empty() {
         return true;
     }
-    scope
-        .allow
-        .iter()
-        .any(|pat| glob_match(pat, &full) || glob_match(pat, target_name))
+    // 3. Otherwise at least one alias must match an allow pattern.
+    for alias in peer_aliases {
+        if scope
+            .allow
+            .iter()
+            .any(|pat| pattern_matches_target(pat, alias, target_name))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn update_project_scope(
@@ -255,8 +298,11 @@ pub fn validate_cmd_invocation(target: &ExposedTarget, caller_args: &[String]) -
             }
             Ok(())
         }
+        ExposedTarget::Pipe { name, .. } => Err(anyhow!(
+            "Target \"{name}\" is a pipe target, not a command (use `loop pipe` or `loop tunnel`)"
+        )),
         _ => Err(anyhow!(
-            "Target \"{}\" is a {} tunnel target, not a command (use `loop tunnel`)",
+            "Target \"{}\" is a {} tunnel target, not a command (use `loop tunnel` or `loop pipe`)",
             target.name(),
             target.kind_str()
         )),
@@ -284,9 +330,29 @@ pub fn validate_tcp_addr(addr: &str, allow_non_loopback: bool) -> Result<String>
     Ok(parsed.to_string())
 }
 
+/// Validates a local tunnel `--listen` address; enforces loopback by default unless opted in
+/// (allows port 0 for OS-assigned ephemeral port).
+pub fn validate_listen_addr(addr: &str, allow_non_loopback: bool) -> Result<String> {
+    let normalized = if let Some(port_only) = addr.trim().strip_prefix(':') {
+        format!("127.0.0.1:{port_only}")
+    } else {
+        addr.trim().to_string()
+    };
+    let parsed: SocketAddr = normalized.parse().with_context(|| {
+        format!("Invalid --listen address \"{addr}\" (expected 127.0.0.1:port or :port)")
+    })?;
+    if !allow_non_loopback && !parsed.ip().is_loopback() {
+        return Err(anyhow!(
+            "Refused non-loopback --listen address \"{parsed}\" (pass --allow-non-loopback to allow)"
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::PeerStatus;
 
     #[test]
     fn glob_and_scope_rules() {
@@ -301,9 +367,95 @@ mod tests {
             deny: vec!["*/danger*".into()],
             default_peer: None,
         };
-        assert!(scope_allows_target(&scope, "workstation", "git"));
-        assert!(!scope_allows_target(&scope, "workstation", "danger-rm"));
-        assert!(!scope_allows_target(&scope, "otherbox", "git"));
+        assert!(scope_allows_target_aliases(&scope, &["workstation"], "git"));
+        assert!(!scope_allows_target_aliases(&scope, &["workstation"], "danger-rm"));
+        assert!(!scope_allows_target_aliases(&scope, &["otherbox"], "git"));
+    }
+
+    #[test]
+    fn deny_wins_across_all_aliases() {
+        let scope = ResolvedScope {
+            source: "project".into(),
+            file: None,
+            allow: vec![],
+            deny: vec!["local/shell".into()],
+            default_peer: None,
+        };
+        // Previously bypassed when checking macbook vs local separately with `&&`.
+        assert!(!scope_allows_target_aliases(
+            &scope,
+            &["macbook", "local"],
+            "shell"
+        ));
+        assert!(scope_allows_target_aliases(
+            &scope,
+            &["macbook", "local"],
+            "git"
+        ));
+
+        let scope2 = ResolvedScope {
+            source: "project".into(),
+            file: None,
+            allow: vec!["macbook/*".into()],
+            deny: vec!["local/shell".into()],
+            default_peer: None,
+        };
+        assert!(!scope_allows_target_aliases(
+            &scope2,
+            &["macbook", "local"],
+            "shell"
+        ));
+        assert!(scope_allows_target_aliases(
+            &scope2,
+            &["macbook", "local"],
+            "git"
+        ));
+
+        // Bare pattern without `/` matches only the target name, never accidentally the peer name.
+        let scope3 = ResolvedScope {
+            source: "project".into(),
+            file: None,
+            allow: vec![],
+            deny: vec!["work*".into()],
+            default_peer: None,
+        };
+        assert!(scope_allows_target_aliases(
+            &scope3,
+            &["workstation"],
+            "git"
+        ));
+        assert!(!scope_allows_target_aliases(
+            &scope3,
+            &["workstation"],
+            "work-deploy"
+        ));
+    }
+
+    #[test]
+    fn denied_peer_cannot_access_targets_inbound() {
+        let peer = PeerRecord {
+            endpoint_id: "aaaa".into(),
+            name: "workstation".into(),
+            status: PeerStatus::Denied,
+            outbound: true,
+            allow_targets: None,
+            full_access: false,
+            addrs: vec![],
+            relay_url: None,
+            updated_at: 1,
+        };
+        let target = ExposedTarget::Cmd {
+            name: "git".into(),
+            program: "/usr/bin/git".into(),
+            fixed_args: vec![],
+            allow_args: true,
+            allowed_subcommands: vec![],
+            cwd: None,
+            env_allow: vec![],
+            timeout_secs: 30,
+            description: String::new(),
+        };
+        assert!(!peer_may_access_target(&peer, &target));
     }
 
     #[test]
@@ -339,12 +491,19 @@ mod tests {
     }
 
     #[test]
-    fn tcp_loopback_enforced_by_default() {
+    fn tcp_and_listen_loopback_enforced_by_default() {
         assert_eq!(validate_tcp_addr(":11434", false).unwrap(), "127.0.0.1:11434");
         assert!(validate_tcp_addr("10.0.0.5:8080", false).is_err());
         assert_eq!(
             validate_tcp_addr("10.0.0.5:8080", true).unwrap(),
             "10.0.0.5:8080"
+        );
+
+        assert_eq!(validate_listen_addr(":0", false).unwrap(), "127.0.0.1:0");
+        assert!(validate_listen_addr("0.0.0.0:11434", false).is_err());
+        assert_eq!(
+            validate_listen_addr("0.0.0.0:11434", true).unwrap(),
+            "0.0.0.0:11434"
         );
     }
 }

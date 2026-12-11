@@ -11,6 +11,8 @@ use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::sys::{atomic_write_file, ensure_private_dir, set_private_file_mode};
+
 pub const TICKET_PREFIX: &str = "loop1_";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,9 +92,7 @@ pub fn generate_invite_code() -> Result<String> {
 
 /// Loads or creates the 32-byte raw Ed25519 key (`0600` on Unix) used directly by `iroh`.
 pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("Failed to create data directory {}", data_dir.display()))?;
-    set_private_dir_mode(data_dir);
+    ensure_private_dir(data_dir)?;
 
     let key_path = data_dir.join("device.key");
     if key_path.exists() {
@@ -102,15 +102,25 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
             .as_slice()
             .try_into()
             .map_err(|_| anyhow!("Invalid device.key length (expected 32 raw Ed25519 bytes)"))?;
-        set_private_file_mode(&key_path);
+        set_private_file_mode(&key_path)?;
         return Ok(SecretKey::from_bytes(&arr));
     }
 
     let mut seed = random_bytes::<32>()?;
     let key = SecretKey::from_bytes(&seed);
-    atomic_write_private(&key_path, &key.to_bytes())?;
-    seed.fill(0);
+    let mut raw = key.to_bytes();
+    let write_res = atomic_write_private(&key_path, &raw);
+    zero_bytes(&mut raw);
+    zero_bytes(&mut seed);
+    write_res?;
     Ok(key)
+}
+
+fn zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 pub fn short_device_id(endpoint_id: &str) -> String {
@@ -182,67 +192,13 @@ pub fn sanitize_label(raw: &str) -> String {
 }
 
 pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<()> {
-    atomic_write(path, data, true)
+    let suffix = hex_encode(&random_bytes::<6>()?);
+    atomic_write_file(path, data, true, &suffix)
 }
 
 pub fn atomic_write_public(path: &Path, data: &[u8]) -> Result<()> {
-    atomic_write(path, data, false)
-}
-
-fn atomic_write(path: &Path, data: &[u8], private: bool) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let rand_suffix = hex_encode(&random_bytes::<6>()?);
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}.{rand_suffix}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
-        std::process::id()
-    ));
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)
-            .with_context(|| format!("Failed to create temp file {}", tmp.display()))?;
-        if private {
-            set_private_file_mode(&tmp);
-        }
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("Failed to replace {}", path.display()))?;
-    if private {
-        set_private_file_mode(path);
-    }
-    Ok(())
-}
-
-pub fn set_private_file_mode(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-}
-
-pub fn set_private_dir_mode(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    let suffix = hex_encode(&random_bytes::<6>()?);
+    atomic_write_file(path, data, false, &suffix)
 }
 
 #[cfg(test)]

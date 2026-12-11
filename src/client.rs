@@ -1,56 +1,59 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
-// Local `0600` Unix control socket client and background daemon lifecycle helper.
+// Local `0600` Unix control socket client, hardened fallback socket dir, background daemon
+// lifecycle helper, streaming command runner with Ctrl+C cancellation, and TCP tunnel listener.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixStream};
+use tokio::sync::Mutex;
 
-use crate::identity::{set_private_dir_mode, sha256_hex};
+use crate::identity::sha256_hex;
 use crate::protocol::{
-    b64_decode, b64_encode, read_json_line, write_json_line, DaemonReply, DaemonRequest,
-    RunClientMsg, RunServerMsg,
+    b64_decode, b64_encode, read_json_line, write_json_line, DaemonData, DaemonReply,
+    DaemonRequest, RunClientMsg, RunServerMsg, StatusReply,
 };
+use crate::sys::{ensure_private_dir, open_private_append};
+use crate::whitelist::validate_listen_addr;
 
-/// Computes the control Unix socket path, falling back to a private per-user runtime directory
-/// when `data_dir` would exceed the 104-byte Unix domain socket path limit on macOS/Linux.
-pub fn control_socket_path(data_dir: &Path) -> PathBuf {
+/// Computes the control Unix socket path, falling back to an owner-verified `0700` runtime
+/// directory when `data_dir` would exceed the 104-byte Unix domain socket limit on macOS/Linux.
+pub fn control_socket_path(data_dir: &Path) -> Result<PathBuf> {
     let direct = data_dir.join("loop.sock");
     if direct.to_string_lossy().len() <= 92 {
-        return direct;
+        return Ok(direct);
     }
     let abs = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let hash = &sha256_hex(abs.to_string_lossy().as_bytes())[..16];
-    let runtime_dir = private_socket_fallback_dir();
-    runtime_dir.join(format!("lp-{hash}.sock"))
+    let runtime_dir = private_socket_fallback_dir()?;
+    Ok(runtime_dir.join(format!("lp-{hash}.sock")))
 }
 
-fn private_socket_fallback_dir() -> PathBuf {
+fn private_socket_fallback_dir() -> Result<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed).join("loop-pipe");
             if candidate.to_string_lossy().len() <= 68 {
-                let _ = std::fs::create_dir_all(&candidate);
-                set_private_dir_mode(&candidate);
-                return candidate;
+                ensure_private_dir(&candidate)?;
+                return Ok(candidate);
             }
         }
     }
     #[cfg(unix)]
-    let dir = PathBuf::from("/tmp").join(format!("loop-pipe-{}", libc_geteuid()));
+    let dir = PathBuf::from("/tmp").join(format!("loop-pipe-{}", crate::sys::geteuid()));
     #[cfg(not(unix))]
     let dir = std::env::temp_dir().join("loop-pipe");
-    let _ = std::fs::create_dir_all(&dir);
-    set_private_dir_mode(&dir);
-    dir
+    ensure_private_dir(&dir)?;
+    Ok(dir)
 }
 
 pub async fn connect_daemon(data_dir: &Path) -> Result<UnixStream> {
-    let sock = control_socket_path(data_dir);
+    let sock = control_socket_path(data_dir)?;
     UnixStream::connect(&sock).await.with_context(|| {
         format!(
             "Loop daemon is not running (socket {} unavailable). Start it with `loop up`.",
@@ -59,8 +62,8 @@ pub async fn connect_daemon(data_dir: &Path) -> Result<UnixStream> {
     })
 }
 
-/// Sends one request/reply RPC to the local daemon.
-pub async fn rpc_call(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonReply> {
+/// Sends one typed request/reply RPC to the local daemon and unwraps `DaemonReply`.
+pub async fn rpc_call(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonData> {
     let stream = connect_daemon(data_dir).await?;
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -68,7 +71,15 @@ pub async fn rpc_call(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonRepl
     let reply: DaemonReply = read_json_line(&mut reader)
         .await?
         .ok_or_else(|| anyhow!("Daemon closed connection without replying"))?;
-    Ok(reply)
+    if !reply.ok {
+        return Err(anyhow!(
+            "{}",
+            reply.error.unwrap_or_else(|| "Daemon request failed".into())
+        ));
+    }
+    reply
+        .data
+        .ok_or_else(|| anyhow!("Daemon returned empty success payload"))
 }
 
 /// Spawns `loop up --foreground` as a detached background process and waits until `loop.sock` answers.
@@ -77,27 +88,17 @@ pub async fn start_daemon_background(
     name: Option<&str>,
     relay_url: Option<&str>,
     no_relay: bool,
-) -> Result<serde_json::Value> {
+) -> Result<StatusReply> {
     // If already running, return live status immediately.
-    if let Ok(reply) = rpc_call(data_dir, &DaemonRequest::Status).await {
-        if reply.ok {
-            if let Some(mut data) = reply.data {
-                if let Some(obj) = data.as_object_mut() {
-                    obj.insert("alreadyRunning".into(), serde_json::Value::Bool(true));
-                }
-                return Ok(data);
-            }
-        }
+    if let Ok(DaemonData::Status(mut status)) = rpc_call(data_dir, &DaemonRequest::Status).await {
+        status.already_running = true;
+        return Ok(status);
     }
 
-    std::fs::create_dir_all(data_dir)?;
+    ensure_private_dir(data_dir)?;
     let exe = std::env::current_exe().context("Cannot locate current loop executable")?;
     let log_path = data_dir.join("daemon.log");
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("Failed to open {}", log_path.display()))?;
+    let log_file = open_private_append(&log_path)?;
     let err_file = log_file.try_clone()?;
 
     let mut cmd = std::process::Command::new(exe);
@@ -125,7 +126,7 @@ pub async fn start_daemon_background(
         // Put the daemon in its own session so it survives terminal close cleanly.
         unsafe {
             cmd.pre_exec(|| {
-                libc_setsid();
+                crate::sys::setsid();
                 Ok(())
             });
         }
@@ -133,7 +134,7 @@ pub async fn start_daemon_background(
 
     let mut child = cmd.spawn().context("Failed to spawn background loop daemon")?;
 
-    // Wait up to 8s for loop.sock to answer Status.
+    // Wait up to 8s for loop.sock to answer Status; clean up child on timeout.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -141,15 +142,22 @@ pub async fn start_daemon_background(
             return Err(anyhow!(
                 "Loop daemon exited prematurely ({status}). Log ({}):\n{}",
                 log_path.display(),
-                tail.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+                tail.lines()
+                    .rev()
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n")
             ));
         }
-        if let Ok(reply) = rpc_call(data_dir, &DaemonRequest::Status).await {
-            if reply.ok {
-                return Ok(reply.data.unwrap_or_else(|| serde_json::json!({ "ok": true })));
-            }
+        if let Ok(DaemonData::Status(status)) = rpc_call(data_dir, &DaemonRequest::Status).await {
+            return Ok(status);
         }
         if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(anyhow!(
                 "Timed out waiting for Loop daemon to start (check {})",
                 log_path.display()
@@ -159,26 +167,8 @@ pub async fn start_daemon_background(
     }
 }
 
-#[cfg(unix)]
-fn libc_setsid() {
-    extern "C" {
-        fn setsid() -> i32;
-    }
-    unsafe {
-        let _ = setsid();
-    }
-}
-
-#[cfg(unix)]
-fn libc_geteuid() -> u32 {
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    unsafe { geteuid() }
-}
-
 /// Runs a streaming command through the local daemon and pipes live stdin/stdout/stderr.
-/// Returns the remote process exit code and optional JSON summary when `json_mode` is true.
+/// Forwards Ctrl+C as `RunClientMsg::Cancel` so remote/local process groups terminate immediately.
 pub async fn run_streaming(
     data_dir: &Path,
     req: &DaemonRequest,
@@ -186,10 +176,15 @@ pub async fn run_streaming(
     json_mode: bool,
 ) -> Result<(i32, Option<serde_json::Value>)> {
     let stream = connect_daemon(data_dir).await?;
-    let (r, mut w) = stream.into_split();
+    let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
-    write_json_line(&mut w, req).await?;
+    let writer = Arc::new(Mutex::new(w));
+    {
+        let mut guard = writer.lock().await;
+        write_json_line(&mut *guard, req).await?;
+    }
 
+    let stdin_writer = writer.clone();
     let stdin_task = tokio::spawn(async move {
         if pipe_stdin {
             let mut stdin = tokio::io::stdin();
@@ -201,14 +196,21 @@ pub async fn run_streaming(
                         let msg = RunClientMsg::Stdin {
                             data: b64_encode(&buf[..n]),
                         };
-                        if write_json_line(&mut w, &msg).await.is_err() {
+                        let mut guard = stdin_writer.lock().await;
+                        if write_json_line(&mut *guard, &msg).await.is_err() {
                             return;
                         }
                     }
                 }
             }
         }
-        let _ = write_json_line(&mut w, &RunClientMsg::Eof).await;
+        {
+            let mut guard = stdin_writer.lock().await;
+            let _ = write_json_line(&mut *guard, &RunClientMsg::Eof).await;
+        }
+        // Keep the Unix socket write half alive until Exit or Ctrl+C so early client exit
+        // is distinguishable from normal stdin EOF.
+        std::future::pending::<()>().await;
     });
 
     let mut stdout_buf = Vec::<u8>::new();
@@ -219,40 +221,56 @@ pub async fn run_streaming(
     let mut final_code = 1i32;
     let mut final_timed_out = false;
     let mut final_truncated = false;
-    let mut final_error: Option<String> = None;
+    let final_error: Option<String>;
 
-    while let Some(msg) = read_json_line::<_, RunServerMsg>(&mut reader).await? {
-        match msg {
-            RunServerMsg::Stdout { data } => {
-                if let Ok(bytes) = b64_decode(&data) {
-                    if json_mode {
-                        stdout_buf.extend_from_slice(&bytes);
-                    } else {
-                        let _ = out.write_all(&bytes).await;
-                        let _ = out.flush().await;
+    loop {
+        tokio::select! {
+            res = read_json_line::<_, RunServerMsg>(&mut reader) => {
+                match res? {
+                    Some(RunServerMsg::Stdout { data }) => {
+                        if let Ok(bytes) = b64_decode(&data) {
+                            if json_mode {
+                                stdout_buf.extend_from_slice(&bytes);
+                            } else {
+                                let _ = out.write_all(&bytes).await;
+                                let _ = out.flush().await;
+                            }
+                        }
+                    }
+                    Some(RunServerMsg::Stderr { data }) => {
+                        if let Ok(bytes) = b64_decode(&data) {
+                            if json_mode {
+                                stderr_buf.extend_from_slice(&bytes);
+                            } else {
+                                let _ = err.write_all(&bytes).await;
+                                let _ = err.flush().await;
+                            }
+                        }
+                    }
+                    Some(RunServerMsg::Exit {
+                        code,
+                        timed_out,
+                        truncated,
+                        error,
+                    }) => {
+                        final_code = code;
+                        final_timed_out = timed_out;
+                        final_truncated = truncated;
+                        final_error = error;
+                        break;
+                    }
+                    None => {
+                        final_error =
+                            Some("Daemon closed the command stream unexpectedly.".into());
+                        break;
                     }
                 }
             }
-            RunServerMsg::Stderr { data } => {
-                if let Ok(bytes) = b64_decode(&data) {
-                    if json_mode {
-                        stderr_buf.extend_from_slice(&bytes);
-                    } else {
-                        let _ = err.write_all(&bytes).await;
-                        let _ = err.flush().await;
-                    }
-                }
-            }
-            RunServerMsg::Exit {
-                code,
-                timed_out,
-                truncated,
-                error,
-            } => {
-                final_code = code;
-                final_timed_out = timed_out;
-                final_truncated = truncated;
-                final_error = error;
+            _ = tokio::signal::ctrl_c() => {
+                let mut guard = writer.lock().await;
+                let _ = write_json_line(&mut *guard, &RunClientMsg::Cancel).await;
+                final_code = 130;
+                final_error = Some("Interrupted".into());
                 break;
             }
         }
@@ -279,17 +297,32 @@ pub async fn run_streaming(
     Ok((final_code, None))
 }
 
-/// Starts a local TCP listener that forwards every accepted socket through the daemon's QUIC tunnel.
+/// Validates `--listen` (loopback-only by default), preflights target route/scope, and starts
+/// a local TCP listener forwarding every accepted socket through the daemon's QUIC tunnel.
 pub async fn run_local_tunnel_listener(
     data_dir: &Path,
     listen_addr: &str,
+    allow_non_loopback: bool,
     target: &str,
     cwd: Option<String>,
     no_scope: bool,
 ) -> Result<()> {
-    let listener = TcpListener::bind(listen_addr)
+    let valid_listen = validate_listen_addr(listen_addr, allow_non_loopback)?;
+
+    // Preflight target resolution & folder scope before binding the local port.
+    let _ = rpc_call(
+        data_dir,
+        &DaemonRequest::CheckTunnel {
+            target: target.to_string(),
+            cwd: cwd.clone(),
+            no_scope,
+        },
+    )
+    .await?;
+
+    let listener = TcpListener::bind(&valid_listen)
         .await
-        .with_context(|| format!("Failed to bind local tunnel listener on {listen_addr}"))?;
+        .with_context(|| format!("Failed to bind local tunnel listener on {valid_listen}"))?;
     let bound = listener.local_addr()?;
     eprintln!("Tunnel listening on {bound} -> {target} (press Ctrl+C to stop)");
 
@@ -346,5 +379,150 @@ async fn forward_one_tunnel(
         tcp.write_all(&leftover).await?;
     }
     let _ = tokio::io::copy_bidirectional(tcp, &mut daemon_stream).await;
+    Ok(())
+}
+
+/// Captured result of a single `DaemonRequest::Run` invocation (reusable by thin adapters like `loop-mcp`).
+#[derive(Debug, Clone)]
+pub struct RunCapture {
+    pub exit_code: i32,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub error: Option<String>,
+}
+
+/// Runs a `DaemonRequest::Run` through the local daemon and captures stdout/stderr/exit status.
+pub async fn run_capture(
+    data_dir: &Path,
+    req: &DaemonRequest,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<RunCapture> {
+    let stream = connect_daemon(data_dir).await?;
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    write_json_line(&mut w, req).await?;
+
+    if let Some(bytes) = stdin_bytes {
+        for chunk in bytes.chunks(8192) {
+            write_json_line(
+                &mut w,
+                &RunClientMsg::Stdin {
+                    data: b64_encode(chunk),
+                },
+            )
+            .await?;
+        }
+    }
+    write_json_line(&mut w, &RunClientMsg::Eof).await?;
+
+    let mut out = RunCapture {
+        exit_code: 1,
+        timed_out: false,
+        truncated: false,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        error: None,
+    };
+
+    while let Some(msg) = read_json_line::<_, RunServerMsg>(&mut reader).await? {
+        match msg {
+            RunServerMsg::Stdout { data } => {
+                if let Ok(bytes) = b64_decode(&data) {
+                    out.stdout.extend_from_slice(&bytes);
+                }
+            }
+            RunServerMsg::Stderr { data } => {
+                if let Ok(bytes) = b64_decode(&data) {
+                    out.stderr.extend_from_slice(&bytes);
+                }
+            }
+            RunServerMsg::Exit {
+                code,
+                timed_out,
+                truncated,
+                error,
+            } => {
+                out.exit_code = code;
+                out.timed_out = timed_out;
+                out.truncated = truncated;
+                out.error = error;
+                break;
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Live bidirectional raw tunnel stream opened through `loop.sock` (`pipe`, `tcp`, or `unix`).
+pub struct RawTunnel {
+    pub reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    pub writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+/// Opens a raw bidirectional stream to a local or remote `pipe`, `tcp`, or `unix` target
+/// through `loop.sock`, preserving any already-buffered bytes inside `RawTunnel.reader`.
+pub async fn open_raw_tunnel(
+    data_dir: &Path,
+    target: &str,
+    cwd: Option<String>,
+    no_scope: bool,
+) -> Result<RawTunnel> {
+    let stream = connect_daemon(data_dir).await?;
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let req = DaemonRequest::Tunnel {
+        target: target.to_string(),
+        cwd,
+        no_scope,
+    };
+    write_json_line(&mut w, &req).await?;
+    let reply: DaemonReply = read_json_line(&mut reader)
+        .await?
+        .ok_or_else(|| anyhow!("Daemon closed pipe setup"))?;
+    if !reply.ok {
+        return Err(anyhow!(
+            "{}",
+            reply.error.unwrap_or_else(|| "Pipe refused".into())
+        ));
+    }
+    Ok(RawTunnel { reader, writer: w })
+}
+
+/// Bridges local stdin/stdout directly to a remote or local `pipe`, `tcp`, or `unix` target
+/// through the daemon's raw QUIC tunnel (no byte cap, no execution timeout).
+pub async fn run_stdio_pipe(
+    data_dir: &Path,
+    target: &str,
+    cwd: Option<String>,
+    no_scope: bool,
+) -> Result<()> {
+    let RawTunnel {
+        mut reader,
+        mut writer,
+    } = open_raw_tunnel(data_dir, target, cwd, no_scope).await?;
+
+    let in2d = tokio::spawn(async move {
+        let mut stdin = tokio::io::stdin();
+        let _ = tokio::io::copy(&mut stdin, &mut writer).await;
+        let _ = writer.shutdown().await;
+    });
+    let mut d2out = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        let _ = tokio::io::copy(&mut reader, &mut stdout).await;
+        let _ = stdout.flush().await;
+    });
+
+    tokio::select! {
+        _ = &mut d2out => {
+            in2d.abort();
+        }
+        _ = tokio::signal::ctrl_c() => {
+            in2d.abort();
+            d2out.abort();
+        }
+    }
     Ok(())
 }

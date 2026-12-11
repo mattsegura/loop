@@ -1,14 +1,15 @@
 # Loop
 
-**One encrypted peer-to-peer pipe for AI agents. Plug in anything.**
+**One encrypted peer-to-peer capability pipe. Plug in anything.**
 
-Loop Core is a single ~11 MB pure-Rust binary powered by [`iroh`](https://iroh.computer) QUIC. Zero Node.js. Zero accounts. Zero pre-written integrations baked into the core.
+Loop Core is a pure-Rust binary powered by [`iroh`](https://iroh.computer) QUIC. Zero Node.js. Zero accounts. Zero AI or SaaS integrations baked into the daemon.
 
 Connect laptops, workstations, GPU servers, and containers across any NAT with:
-- **Cryptographic peer identity:** local `0600` Ed25519 keypair (`device.key`), single-use `loop1_` invite tickets, and instant peer revocation.
-- **Default-deny whitelists (and optional open mode):** expose specific commands (`loop expose cmd`), local TCP/Unix ports (`loop expose tcp|unix`), or open command execution (`loop expose shell` for peers granted `loop allow <peer> --all`).
-- **Portable folder scopes (`.loop.json`):** commit allow/deny globs inside any repo so agents see and call only what that folder permits.
-- **Language-agnostic process hooks (`loop hook`):** attach `before_call` and `after_call` programs in Rust, Go, Python, JS, or bash over stdin/stdout JSON for Vault injection, output redaction, guardrails, or audit logs.
+- **Cryptographic peer identity & directional trust:** local `0600` Ed25519 keypair (`device.key`), single-use `loop1_` invite tickets, directional trust (`loop join` enables outbound calls without exposing your local targets back), and instant peer revocation (closing sockets and cancelling running commands).
+- **Default-deny whitelists (and optional open mode):** expose specific commands (`loop expose cmd`), long-lived stdio streams (`loop expose pipe`), local TCP/Unix ports (`loop expose tcp|unix`), or open command execution (`loop expose shell` for peers granted `loop allow <peer> --all`).
+- **Portable folder scopes (`.loop.json`):** commit allow/deny globs inside a workspace to filter what local callers see and invoke (host-side whitelists remain the security boundary).
+- **Language-agnostic process hooks (`loop hook`):** attach fail-closed `before_call` (commands, pipes, and tunnels) and `after_call` (command output) programs in Rust, Go, Python, JS, or bash over stdin/stdout JSON for Vault injection, output redaction, guardrails, or audit logs.
+- **Thin standalone MCP adapter (`loop-mcp`):** optional companion binary that exposes a constant 3-tool surface (`loop_search`, `loop_inspect`, `loop_run`) over `loop.sock` for `cmd`, `shell`, and lazily pooled `pipe` stdio MCP servers — zero Cloud or Node.js dependency.
 
 > Looking for the managed web dashboard, OAuth 2.1 MCP gateway, encrypted Vault, Guard PIN approvals, Profiles, Skills, or hosted Memory? Those live separately in **Loop Cloud** ([useloop.sh](https://useloop.sh)).
 
@@ -22,7 +23,7 @@ Supports **macOS** and **Linux** (`arm64` and `x64`).
 git clone https://github.com/mattsegura/loop.git
 cd loop
 cargo build --release
-cp target/release/loop ~/.local/bin/loop
+cp target/release/loop target/release/loop-mcp ~/.local/bin/
 ```
 
 **Homebrew (macOS & Linux):**
@@ -44,6 +45,7 @@ curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | s
 ```sh
 loop up --name workstation
 loop expose cmd git --allow-subcmds status,diff,log -- git
+loop expose pipe fs-mcp -- npx -y @modelcontextprotocol/server-filesystem /data
 loop expose tcp ollama :11434
 loop expose list
 loop invite
@@ -70,14 +72,31 @@ loop allow laptop --all
 ### 4. Discover, scope per folder, run commands, or tunnel ports
 
 ```sh
-loop use workstation/git workstation/ollama   # writes portable .loop.json
+loop use workstation/git workstation/fs-mcp workstation/ollama   # writes portable .loop.json
 loop map
 loop run workstation/git -- status
 loop run workstation/shell -- nvidia-smi
+loop pipe workstation/fs-mcp                                     # raw stdio stream (no cap/timeout)
 loop tunnel workstation/ollama --listen 127.0.0.1:11434
 ```
 
-### 5. Plug in external hooks (Vault, redaction, approvals, MCP, A2A)
+### 5. Plug any MCP client into `core/` (zero Cloud, zero Node.js)
+
+Add **one** `loop-mcp` entry to any agent. It exposes a fixed 3-tool surface (`loop_search`, `loop_inspect`, `loop_run`) that scales to dozens of `cmd`, `shell`, and `pipe` stdio MCP targets without flooding the context window (with lazy session pooling, live `.loop.json` checks, per-call timeouts, and 48 KiB result spilling):
+
+```json
+{
+  "mcpServers": {
+    "loop": {
+      "command": "loop-mcp"
+    }
+  }
+}
+```
+
+You can also bridge a single remote stdio MCP server directly with `"command": "loop", "args": ["pipe", "workstation/fs-mcp"]`.
+
+### 6. Plug in external hooks (Vault, redaction, approvals, audit logs)
 
 ```sh
 loop hook add vault-fill --on before_call -- ./my-vault-hook
@@ -97,9 +116,9 @@ loop hook remove vault-fill
 - **`after_call` stdin:**
   `{ "stage": "after_call", "peer": "laptop", "peerId": "dev_...", "remote": true, "target": "git", "args": ["..."], "exitCode": 0, "timedOut": false, "stdout": "...", "stderr": "..." }`
 - **`after_call` stdout:**
-  `{ "stdout": "...", "stderr": "...", "exitCode": 0 }` (omitted fields stay unchanged)
+  `{ "stdout": "...", "stderr": "...", "exitCode": 0 }` (omitted fields stay unchanged; emit `{}` for a no-op)
 
-Any non-zero exit, timeout, invalid JSON, or forbidden OS loader environment variable (`LD_*`, `DYLD_*`, `PATH`, `BASH_ENV`, `ENV`, `IFS`, `GCONV_PATH`, `HOSTALIASES`) fails closed.
+Any non-zero exit, timeout, empty or invalid JSON, or forbidden environment variable (`LD_*`, `DYLD_*`, `PATH`, `HOME`, shell/runtime injection, git exec, or proxy variables) fails closed. `before_call` hooks also run on pipes and TCP/Unix tunnels (and inject approved env vars into `pipe` processes).
 
 ## License
 
