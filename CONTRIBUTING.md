@@ -1,31 +1,35 @@
-# Contributing to Loop
+# Contributing to Loop Core
 
-Thanks for contributing to Loop.
+Thanks for contributing to Loop Core.
 
 ## Setup
 
-Requires **Node.js 22.13+**. Rust/Cargo is optional unless you are modifying `native/loop-net/`.
+Requires **Rust 1.82+** (macOS or Linux).
 
 ```sh
 git clone https://github.com/mattsegura/loop.git
 cd loop
-npm ci
-npm run verify
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
 ```
 
 ## Architecture
 
-Loop Core stays intentionally small and headless:
+Loop Core stays intentionally minimal—a pure-Rust encrypted P2P pipe with zero built-in third-party integrations:
 
-- `scripts/loop.mjs` & `scripts/loop-connect.mjs` — top-level CLI (`loop up`, `expose`, `invite`, `join`, `map`, `call`, `vault`, `approvals`, `link`, `doctor`, etc.).
-- `lib/connect/` — `LoopNode` daemon, `LoopNet` encrypted P2P pipe, grants, hooks pipeline, MCP stdio surface, agent linker, and binary installer.
-- `lib/addons/` — built-in capability adapters (`mcp`, `a2a`, `cmd`).
-- `lib/policy/` — encrypted Vault, secret placeholder injection, redaction, and approval queue.
-- `lib/agents/` & `lib/storage/` & `lib/base/` — local agent config detection, SQLite persistence, and shared utilities.
-- `native/loop-net/` — optional Rust `iroh` QUIC P2P sidecar for direct cross-NAT connections.
+- `src/main.rs` — CLI parser and command dispatch (`up`, `down`, `status`, `invite`, `join`, `peers`, `allow`, `revoke`, `expose`, `unexpose`, `hook`, `use`, `map`, `run`, `tunnel`).
+- `src/identity.rs` — `0600` Ed25519 key generation (`device.key`), SHA-256 helpers, atomic file writes, and `loop1_` invite ticket encoding.
+- `src/state.rs` — atomic persisted `state.json` (peers, hashed invites, exposed targets, hooks).
+- `src/whitelist.rs` — two-layer default-deny whitelist (host target/arg validation + portable `.loop.json` glob scopes).
+- `src/protocol.rs` — bounded 1 MiB JSON-line framing for `loop-pipe/1` QUIC streams and `loop.sock` local RPC.
+- `src/hooks.rs` — fail-closed `before_call` / `after_call` external process hook runner with env-key validation.
+- `src/exec.rs` — zero-shell OS command executor with streaming fast-path, chunked post-hook emission, timeouts, and output caps.
+- `src/daemon.rs` — `iroh` QUIC endpoint, peer connection pool, instant revocation, streaming command/tunnel handlers, and `SIGINT`/`SIGTERM` shutdown.
+- `src/client.rs` — `loop.sock` RPC client, per-UID fallback socket directory, background daemon spawner, and local TCP tunnel listener.
 
 ## Pull requests
 
-1. Keep changes focused and minimal.
-2. Run `npm run verify` before opening a PR.
-3. New contributors must sign the CLA ([CLA.md](CLA.md)), which the CLA workflow checks automatically on your PR.
+1. Keep Layer 0 small—do not bake third-party MCPs, API clients, or SaaS integrations into Loop Core.
+2. Run `cargo test` and `cargo clippy --all-targets -- -D warnings` before opening a PR.
+3. New contributors must sign the CLA ([CLA.md](CLA.md)), which the CLA workflow checks automatically.

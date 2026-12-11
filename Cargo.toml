@@ -1,0 +1,27 @@
+[package]
+name = "loop-pipe"
+version = "4.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Standalone pure-Rust encrypted P2P agent pipe, optional command/port whitelist, and generic process hooks powered by iroh QUIC."
+homepage = "https://useloop.sh"
+repository = "https://github.com/mattsegura/loop"
+
+[[bin]]
+name = "loop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+getrandom = "0.4"
+iroh = "1.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

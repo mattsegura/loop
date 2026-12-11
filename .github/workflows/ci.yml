@@ -4,26 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
-
-permissions:
-  contents: read
 
 jobs:
-  open-core-verify:
-    name: Open-Core Verify
-    runs-on: ubuntu-24.04
+  rust:
+    name: Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: '22.13.1'
-          cache: npm
-      - run: npm ci
-      - run: npm run verify
-      - name: Smoke check CLI entry and MCP surface
-        run: |
-          node scripts/loop.mjs version
-          node scripts/loop.mjs help >/dev/null
-          node scripts/loop.mjs doctor --json >/dev/null
-          sh -n install.sh
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release

@@ -1,14 +1,29 @@
 # Loop
 
-**Open-source, peer-to-peer capability pipe for AI agents.**
+**One encrypted peer-to-peer pipe for AI agents. Plug in anything.**
 
-Connect an agent on Machine A to a tool, MCP server, A2A agent, or CLI command on Machine B safely across any NAT over end-to-end encrypted `iroh` QUIC streams — with local AES-256-GCM Vault secret injection, automatic secret removal from outputs, and per-call owner approvals.
+Loop Core is a single ~11 MB pure-Rust binary powered by [`iroh`](https://iroh.computer) QUIC. Zero Node.js. Zero accounts. Zero pre-written integrations baked into the core.
 
-No VPN. No account. No dashboard required. Zero plaintext secrets in agent configs.
+Connect laptops, workstations, GPU servers, and containers across any NAT with:
+- **Cryptographic peer identity:** local `0600` Ed25519 keypair (`device.key`), single-use `loop1_` invite tickets, and instant peer revocation.
+- **Default-deny whitelists (and optional open mode):** expose specific commands (`loop expose cmd`), local TCP/Unix ports (`loop expose tcp|unix`), or open command execution (`loop expose shell` for peers granted `loop allow <peer> --all`).
+- **Portable folder scopes (`.loop.json`):** commit allow/deny globs inside any repo so agents see and call only what that folder permits.
+- **Language-agnostic process hooks (`loop hook`):** attach `before_call` and `after_call` programs in Rust, Go, Python, JS, or bash over stdin/stdout JSON for Vault injection, output redaction, guardrails, or audit logs.
+
+> Looking for the managed web dashboard, OAuth 2.1 MCP gateway, encrypted Vault, Guard PIN approvals, Profiles, Skills, or hosted Memory? Those live separately in **Loop Cloud** ([useloop.sh](https://useloop.sh)).
 
 ## Install
 
-Requires **Node.js 22.13+** on macOS or Linux.
+Supports **macOS** and **Linux** (`arm64` and `x64`).
+
+**Build from source (Rust 1.82+):**
+
+```sh
+git clone https://github.com/mattsegura/loop.git
+cd loop
+cargo build --release
+cp target/release/loop ~/.local/bin/loop
+```
 
 **Homebrew (macOS & Linux):**
 
@@ -16,129 +31,76 @@ Requires **Node.js 22.13+** on macOS or Linux.
 brew install mattsegura/tap/loop
 ```
 
-**One-line installer (macOS & Linux):**
+**One-line installer (macOS & Linux, SHA-256 verified):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh
 ```
 
-**npm (`loopsh`):**
+## Quick Start
+
+### 1. Start the daemon and expose targets on Machine A
 
 ```sh
-npm install -g loopsh
-# or run without installing globally:
-npx loopsh join <loop1_ticket>
+loop up --name workstation
+loop expose cmd git --allow-subcmds status,diff,log -- git
+loop expose tcp ollama :11434
+loop expose list
+loop invite
 ```
 
-Each install path verifies SHA-256 checksums, installs the `loop` CLI, and includes the prebuilt `loop-net` (`iroh` QUIC) binary automatically.
-
-## Connect two machines in two commands
-
-### 1. On the host machine (the one with the agent or tool)
+### 2. Join from Machine B
 
 ```sh
-loop share http://127.0.0.1:9000 --name research
-# or share a local stdio MCP server or CLI command:
-# loop share -- npx -y @modelcontextprotocol/server-filesystem /path/to/dir
-# loop share --cmd --name deploy -- ./scripts/deploy.sh
+loop join <loop1_ticket> --name laptop
 ```
 
-`loop share` starts Loop if needed, exposes the capability, and prints a single-use expiring `loop1_...` join command (with owner approval **ON** by default; add `--auto-allow` to auto-approve):
+### 3. Approve Machine B on Machine A
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh -s -- join loop1_...
+loop peers
+# Scoped whitelist access:
+loop allow laptop --only git,ollama
+
+# Or trusted full-access mode (required for `loop expose shell`):
+loop expose shell
+loop allow laptop --all
 ```
 
-### 2. On the second machine
-
-Paste that one command (or run `loop join loop1_...` if Loop is already installed).
-
-That single command:
-1. Installs Loop and the SHA-256-verified `loop-net` (`iroh` QUIC) binary.
-2. Connects to the host machine over encrypted P2P QUIC.
-3. Links detected local agents (Claude Code, Codex, Cursor, OpenCode, VS Code, etc.) to the unified `loop` MCP server over a local `0600` Unix socket (`connect.sock`) without touching other MCP entries.
-
-*(If you omitted `--auto-allow`, approve the guest once on the host with `loop allow <deviceId>`.)*
-
-### 3. Call remote capabilities from your agent or shell
-
-Open a fresh session in Claude Code, Codex, or Cursor and ask it to use the remote agent or tool — or run it directly from the CLI:
+### 4. Discover, scope per folder, run commands, or tunnel ports
 
 ```sh
+loop use workstation/git workstation/ollama   # writes portable .loop.json
 loop map
-loop call workstation/a2a.research/send --args '{"message":"Hello from my laptop"}'
+loop run workstation/git -- status
+loop run workstation/shell -- nvidia-smi
+loop tunnel workstation/ollama --listen 127.0.0.1:11434
 ```
 
-## How it works
-
-```text
-  Your AI Agents (Claude Code, Codex, Cursor, OpenCode, any MCP client)
-        │
-        │  Unified `loop` MCP (loop_map + loop_call) or CLI over 0600 Unix socket
-        ▼
-┌────────────────────────────────────────────────────────────────────────┐
-│ Loop Core (lib/connect/)                                               │
-│  • Built-in adapters: MCP (stdio & HTTP) · A2A agents · CLI commands   │
-│  • Guardrails: Ed25519 grants · per-call approvals · Vault injection   │
-│  • Floor redaction: secrets never leave the host or enter agent output │
-│  • Transport: iroh QUIC P2P (NAT hole-punch) · direct LAN · E2E relay  │
-└────────────────────────────────────────────────────────────────────────┘
-```
-
-## Core commands
-
-| Command | What it does |
-| --- | --- |
-| `loop share <url\|:port\|./script>` | Start Loop if needed, expose an MCP/A2A/CLI capability, and print one join command |
-| `loop share [--cmd] -- <command...>` | Start Loop, expose a stdio MCP server or CLI command, and print one join command |
-| `loop up [--name <label>]` | Start Loop daemon and link local agents |
-| `loop expose <url\|:port\|./script>` | Expose an additional MCP server, A2A agent, or local script |
-| `loop unexpose <name>` | Stop sharing one item without touching sibling items |
-| `loop import [--all]` | Import existing MCP servers from local agents and migrate detected tokens to Vault |
-| `loop invite [--auto-allow]` | Mint a single-use expiring `loop1_...` ticket and one-line install+join command |
-| `loop join <loop1_ticket>` | Connect this machine to a host and link local agents |
-| `loop peers` / `allow <id>` / `revoke <id>` | Manage paired machines and capability scopes (`--only pat1,pat2`) |
-| `loop map [query]` | List online machines and compact call signatures (`device/capability(arg: type)`) |
-| `loop call <target> --args '{...}'` | Call any local or remote capability |
-| `loop vault list \| set <KEY> \| delete <KEY>` | Manage AES-256-GCM encrypted local Vault keys (`{{vault:KEY}}`) |
-| `loop approvals [--watch]` / `approve <id>` / `deny <id>` | Review and approve remote calls (`--session` or `--always`) |
-| `loop link` / `unlink` | Register or remove the unified `loop` stdio MCP entry in local agents |
-| `loop logs [--follow]` | Inspect live capability call activity |
-| `loop doctor` | Check Node version, `loop-net` binary, device key permissions, daemon, and skill |
-| `loop service <install\|uninstall\|status>` | Manage OS login auto-start (`launchd` on macOS, `systemd --user` on Linux) |
-| `loop down` | Stop the local daemon |
-
-## MCP surface
-
-Agents linked by `loop link` see a constant 2-tool stdio MCP surface (zero context bloat regardless of how many tools or machines you connect):
-
-- **`loop_map({ query?, device?, verbose? })`** — lists online machines and compact call signatures.
-- **`loop_call({ target, args?, approvalId?, callId?, calls? })`** — executes a capability (or parallel batch via `calls`), resumes an approved call, or waits on a slow remote job.
-
-## Security model
-
-- **End-to-end encrypted transport:** Unified Ed25519 device identities, X25519 + AES-GCM encrypted multiplexed streams, and direct `iroh` QUIC P2P traversal.
-- **Short-TTL cryptographic grants:** 10-minute standing grants and 60-second attenuated call grants with instant peer revocation.
-- **Zero-exposure local Vault:** Store keys with `loop vault set <KEY>` and reference them as `{{vault:KEY}}`. Keys stay on the host, are injected only at execution time, and are redacted from outputs, errors, and logs across raw, JSON, URL, and Base64 encodings.
-- **Per-call owner approvals:** Exposed tools default to safe access modes (`local_only`, `ask_approval`, `remote_auto`) and pause restricted calls until the host owner runs `loop approve <id>`.
-
-See [THREAT_MODEL.md](THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
-
-## Running from source
+### 5. Plug in external hooks (Vault, redaction, approvals, MCP, A2A)
 
 ```sh
-git clone https://github.com/mattsegura/loop.git
-cd loop
-npm ci
-node scripts/loop.mjs share http://127.0.0.1:9000
+loop hook add vault-fill --on before_call -- ./my-vault-hook
+loop hook add vault-redact --on after_call -- ./my-redact-hook
+loop hook list
+loop hook disable vault-fill
+loop hook enable vault-fill
+loop hook remove vault-fill
 ```
 
-To build the `iroh` QUIC sidecar from Rust source instead of running `loop install-binary`:
+## Hook JSON Contract (Fail-Closed)
 
-```sh
-cargo build --release --manifest-path native/loop-net/Cargo.toml
-```
+- **`before_call` stdin:**
+  `{ "stage": "before_call", "peer": "laptop", "peerId": "dev_...", "remote": true, "target": "git", "args": ["status"] }`
+- **`before_call` stdout:**
+  `{ "allow": true, "args": ["..."], "env": { "API_KEY": "..." } }` or `{ "allow": false, "reason": "Denied" }`
+- **`after_call` stdin:**
+  `{ "stage": "after_call", "peer": "laptop", "peerId": "dev_...", "remote": true, "target": "git", "args": ["..."], "exitCode": 0, "timedOut": false, "stdout": "...", "stderr": "..." }`
+- **`after_call` stdout:**
+  `{ "stdout": "...", "stderr": "...", "exitCode": 0 }` (omitted fields stay unchanged)
+
+Any non-zero exit, timeout, invalid JSON, or forbidden OS loader environment variable (`LD_*`, `DYLD_*`, `PATH`, `BASH_ENV`, `ENV`, `IFS`, `GCONV_PATH`, `HOSTALIASES`) fails closed.
 
 ## License
 
-AGPL-3.0-only. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [LICENSE](LICENSE), [NOTICE](NOTICE), and [THREAT_MODEL.md](THREAT_MODEL.md).

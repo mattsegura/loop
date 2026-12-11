@@ -1,37 +1,19 @@
 # Third-Party Notices
 
-Loop is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`, see [LICENSE](LICENSE)). The repository also includes the third-party files and trademarks listed below.
+Loop Core is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`, see [LICENSE](LICENSE)).
 
-## Bundled open-source libraries and icons
+## Direct Rust Dependencies
 
-### markdown-it (`public/vendor/markdown-it.js`)
-- Source: https://github.com/markdown-it/markdown-it
-- License: MIT License
-- Copyright: Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin
-- Full license text: [public/vendor/markdown-it.LICENSE](public/vendor/markdown-it.LICENSE)
+See [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock) for exact pinned versions and transitive crate licenses:
 
-### @lobehub/icons (`public/agent-logos/`)
-- Source: https://github.com/lobehub/lobe-icons
-- License: MIT License
-- Copyright: Copyright (c) LobeHub
-- Used for agent mark SVG icons such as `public/agent-logos/antigravity.svg`.
-
-### Lucide (`public/index.html`)
-- Source: https://lucide.dev
-- License: ISC License
-- Copyright: Copyright (c) Lucide Contributors; portions Copyright (c) 2013-2022 Cole Bemis
-- Used for the settings gear icon SVG in `public/index.html`.
-
-### vercel-labs/skills (`lib/agents/agent-paths.json`)
-- Source: https://github.com/vercel-labs/skills (`src/agents/definitions.ts`)
-- License: MIT License
-- Copyright: Copyright (c) Vercel, Inc.
-- Used for the folders where each agent app reads Skills. `scripts/check-agent-paths.mjs` compares the table with its source.
+- **iroh** — MIT / Apache-2.0 (n0, Inc.) — peer-to-peer QUIC transport and NAT traversal
+- **tokio** — MIT — async runtime
+- **serde / serde_json** — MIT / Apache-2.0 — serialization
+- **sha2** — MIT / Apache-2.0 — SHA-256 hashing
+- **base64** — MIT / Apache-2.0 — base64 encoding
+- **getrandom** — MIT / Apache-2.0 — OS CSPRNG entropy
+- **anyhow** — MIT / Apache-2.0 — error handling
 
 ## Loop Brand and Trademarks
 
-The "Loop" name, `useloop.sh`, Loop's logos and icons (`public/logo.svg`, `public/favicon.svg`, `public/favicon.png`, `public/apple-touch-icon.png`, `public/icon-512.png`), and marketing assets are trademarks and proprietary brand assets of Matthew Segura. They are **not** covered by the `AGPL-3.0-only` license (see [NOTICE](NOTICE)). Forks and modified distributions must use a distinct name and logo and must not imply affiliation with Loop or `useloop.sh`.
-
-## Third-party trademarks and brand logos (`public/agent-logos/`)
-
-All third-party product names, brand logos, and trademarks in `public/agent-logos/` (including Antigravity, Claude, Codex/OpenAI, Cursor, Gemini, Grok, Kimi, OpenCode, VS Code, Windsurf, and Zed) are the property of their respective owners. These marks are used solely to identify compatible AI clients and are **not** covered by Loop's `AGPL-3.0-only` license. Use of these names and logos does not imply endorsement or affiliation.
+The "Loop" name, `useloop.sh`, Loop's logos and icons, and marketing assets are trademarks and proprietary brand assets of Matthew Segura. They are **not** covered by the `AGPL-3.0-only` license (see [NOTICE](NOTICE)). Forks and modified distributions must use a distinct name and logo and must not imply affiliation with Loop or `useloop.sh`.

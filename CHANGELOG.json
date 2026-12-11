@@ -1,8 +1,36 @@
 {
   "schema": 1,
   "repo": "mattsegura/loop",
-  "updatedAt": "2026-12-11T16:12:00.000Z",
+  "updatedAt": "2026-12-11T17:15:00.000Z",
   "releases": [
+    {
+      "version": "v4.0.0",
+      "date": "2026-12-11",
+      "publishedAt": "2026-12-11T17:15:00.000Z",
+      "title": "Pure-Rust P2P agent pipe (zero Node.js, zero built-in add-ons)",
+      "summary": "Replaced the Node.js + loop-net sidecar stack with a single ~11 MB standalone Rust binary powered by iroh 1.7 QUIC, default-deny whitelists, .loop.json scopes, optional trusted open mode, and generic fail-closed process hooks.",
+      "source": "loop@v4.0.0",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "Single static Rust binary with zero Node.js dependency",
+          "detail": "Loop Core now compiles to one ~11 MB Rust binary on iroh 1.7 QUIC with Ed25519 peer identity, single-use invites, instant revocation, and encrypted TCP/Unix tunnels.",
+          "icon": "spark"
+        },
+        {
+          "kind": "new",
+          "title": "Generic fail-closed before_call and after_call process hooks",
+          "detail": "Attach Vault injection, secret redaction, approvals, or custom plugins in any language over stdin/stdout JSON using loop hook add.",
+          "icon": "shield"
+        },
+        {
+          "kind": "improved",
+          "title": "Zero pre-written integrations in Layer 0",
+          "detail": "Removed all Node.js dependencies and pre-written add-ons from Loop Core. Plug in any MCP, A2A, CLI, or custom tool externally, or connect Loop Cloud separately.",
+          "icon": "link"
+        }
+      ]
+    },
     {
       "version": "v3.0.0",
       "date": "2026-12-11",

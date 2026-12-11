@@ -2,6 +2,22 @@
 
 Every release of Loop Core.
 
+## v4.0.0 · Pure-Rust P2P agent pipe (zero Node.js, zero built-in add-ons)
+
+_2026-12-11_
+
+Replaced the Node.js + `loop-net` sidecar stack with a single ~11 MB standalone Rust binary powered by `iroh 1.7` QUIC, default-deny command/port whitelists, portable `.loop.json` scopes, optional trusted open mode, and generic stdin/stdout JSON process hooks.
+
+### New
+
+- Standalone pure-Rust `loop` binary (~11 MB static binary, zero Node.js runtime dependency).
+- Generic fail-closed `before_call` and `after_call` process hooks (`loop hook add|list|enable|disable|remove`) in any language over stdin/stdout JSON.
+- Optional trusted open mode (`loop expose shell` + `loop allow <peer> --all`) alongside default-deny `cmd`, `tcp`, and `unix` exposure (`loop expose list`) and portable `.loop.json` folder scopes (`loop use`).
+
+### Improved
+
+- Removed all pre-written add-ons (`mcp`, `a2a`, `cmd`), Node.js runtime dependencies, and built-in Vault from Loop Core—everything beyond the encrypted P2P pipe plugs in externally or runs in Loop Cloud.
+
 ## v3.0.0 · One-command `loop share` and first-principles slimdown
 
 _2026-12-11_
