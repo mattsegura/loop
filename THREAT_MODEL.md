@@ -1,31 +1,36 @@
-# Loop Core Threat Model
+# Loop Core threat model
 
-Loop Core is a standalone pure-Rust encrypted P2P agent pipe (`iroh` QUIC). This document summarizes its trust boundaries and security invariants.
+The authorization boundary for an incoming request is the receiving daemon. Encryption identifies the remote device and protects traffic in transit. It does not tell you which person or process is using a device, or make an exposed program safe.
 
-## 1. Identity & Transport
+## Device identity and pairing
 
-- **Device identity:** Each node generates a 32-byte raw Ed25519 secret key from the OS CSPRNG (`getrandom`) and stores it atomically at `device.key` (`0600`) inside a `0700` data directory (`~/.loop/pipe` by default).
-- **Mutually authenticated QUIC:** `iroh 1.7` authenticates both endpoints using their Ed25519 identities (ALPN `loop-pipe/1`) with TLS 1.3 encryption end to end, whether direct UDP or relayed.
-- **Ticket pinning:** `loop invite` hashes the random invite code with SHA-256 before writing `state.json` (`0600`). Invite codes expire and enforce `max_uses` (default `1`). On `loop join`, the client pins the host record strictly to the QUIC-authenticated `EndpointId` in the ticket, never trusting unverified IDs in JSON payloads.
-- **Instant revocation:** `loop revoke <peer>` marks the peer `revoked`, clears `full_access`, persists state atomically, and closes all active inbound and outbound QUIC connections for that peer immediately. Revoked peers cannot re-enroll with invite codes.
+Core uses a local Ed25519 device key for iroh QUIC (`loop-pipe/1`). An invite contains the host endpoint ID, connection information and a bearer code. Share the entire ticket privately. The host stores a hash of the code and checks expiry and remaining uses. Defaults are 24 hours, one use, and a pending peer that needs host approval. An auto-allow invite skips that approval.
 
-## 2. Default-Deny Execution & Tunnels
+Joining pins the host to the ticket's endpoint ID. **Trust is directional:** on v4.0.0 the joining machine immediately records the host as allowed for all its exposed non-shell targets, even while the joining peer is pending on the host. A fresh daemon exposes nothing, but existing targets and grants persist across restarts. Check `loop peers --json` and `loop expose list` on both machines. Verify endpoint IDs separately; labels are not proof of identity.
 
-- **Zero implicit exposure:** A freshly started daemon exposes zero commands and zero ports.
-- **No implicit shell:** Both `loop expose cmd` and `loop expose shell` invoke OS exec directly (`tokio::process::Command::new`), never `/bin/sh -c`.
-- **Bounded arguments & outputs:** Commands enforce `MAX_CALLER_ARGS` (64), `MAX_ARG_BYTES` (16 KiB), NUL-byte rejection, `allowed_subcommands` / `--no-args` checks, timeouts (default 60s, max 3600s), minimal environment allowlists, and a 4 MiB total stdout+stderr cap.
-- **Trusted open mode (`shell` + `--all`):** `loop expose shell` targets are invisible and unreachable to remote peers unless the host owner explicitly runs `loop allow <peer> --all`.
-- **Loopback-only TCP by default:** `loop expose tcp` rejects non-loopback targets unless `--allow-non-loopback` is explicitly passed. `loop expose unix` requires absolute paths.
-- **Portable folder scopes (`.loop.json`):** Local `map`, `run`, and `tunnel` calls walk up from `cwd` to load `.loop.json` `allow` / `deny` globs (`deny` always wins).
+## Host grants and target behavior
 
-## 3. Control Socket & Process Hooks
+For remote `map`, `run` and `tunnel` requests, the host looks up the authenticated peer, checks its status, and applies its target-name grant to the host's exposures. Use `--only` with an explicit target name. Wildcards can include targets added later. In v4.0.0 a bare `allow` changes the peer's status but retains its target settings; for a new peer with no target restriction this permits every exposed non-shell target. It does not narrow a previous full grant.
 
-- **Private control socket:** `loop.sock` is bound inside the `0700` data directory with `0600` file permissions. When the path would exceed Unix's 104-byte socket limit, fallback sockets are placed in a `0700` per-UID directory (`$XDG_RUNTIME_DIR/loop-pipe` or `/tmp/loop-pipe-<uid>`).
-- **Bounded framing:** All control and P2P JSON lines enforce `MAX_FRAME_BYTES` (1 MiB) to prevent memory exhaustion DoS; buffered `after_call` outputs are chunked into 64 KiB frames.
-- **Fail-closed hooks:** `before_call` and `after_call` hooks run with a minimal environment and strict timeout (default 15s, max 120s). Any non-zero exit, timeout, invalid JSON, or attempt to inject dangerous OS loader variables (`LD_*`, `DYLD_*`, `PATH`, `BASH_ENV`, `ENV`, `IFS`, `GCONV_PATH`, `HOSTALIASES`) aborts the call without leaking unredacted output.
+- **Commands:** Core launches the configured executable directly with fixed arguments followed by permitted caller arguments. `--no-args` blocks caller arguments, not stdin. `--allow-subcmds` checks only the first caller argument; the program interprets the rest. Choose a fixed absolute executable with a narrow behavior. Working directory, timeouts, environment filtering and output limits are not filesystem, network or process isolation.
+- **Open execution:** An exposed `shell` target lets a remote peer with a full grant (`--all`) select the program and arguments. It need not start a shell interpreter to have the authority of the daemon's OS user. An exposed interpreter, powerful command, or privileged service can confer comparable authority even without a `shell` target.
+- **Tunnels:** The host connects to the configured TCP address or absolute Unix socket path. TCP exposure defaults to loopback destinations; non-loopback exposure requires explicit opt-in. Once connected, the peer can speak the service's protocol. Keep service authentication in place. Bind the caller's listener to a loopback address: anyone who can reach that listener may use the forward. A loopback destination or listener is not a per-user access check.
+- **Revocation:** `loop revoke <peer>` marks that device revoked and closes tracked peer connections. It does not undo completed requests, reverse external side effects, recall disclosed data, or guarantee termination of every process already started. Unexpose a target to remove it from future calls.
 
-## 4. Out of Scope
+## Folder filters belong to the caller
 
-- Compromise of the host OS user account that owns `device.key` or `loop.sock`.
-- Side effects performed by a binary that the host owner explicitly whitelisted (or granted via `expose shell` + `allow --all`).
-- Hosted multi-tenant accounts, Vault storage, or web dashboard controls (those live in Loop Cloud).
+`map`, `run` and `tunnel` use the nearest `.loop.json` found by walking up from the caller's working directory. The caller can edit the file, change directories, or skip it with `--no-scope`. A folder filter is not transmitted as host policy. It is a project convenience, not a sandbox for an agent or a way to grant access the host denied.
+
+## Local owner and command hooks
+
+The local Unix control socket is an owner interface. The default data directory is `~/.loop/pipe` (`LOOP_DIR` or `--dir` can override it). Use a private directory and protect `device.key`, `state.json`, the control socket and backups. Code running as the same OS user can operate the daemon or read its files. Use separate OS users or stronger isolation for mutually untrusted local workloads.
+
+Enabled matching hooks run on the machine executing the command, as the daemon's OS user. Core sends JSON to the hook's stdin and reads its stdout. A `before_call` hook can deny, rewrite caller arguments or add environment variables. Core validates caller arguments before and after rewrites. An `after_call` hook receives buffered output and may replace stdout, stderr or exit code. Without a matching after-hook, output streams to the caller.
+
+**Version difference:** In v4.0.0, empty stdout from an otherwise successful after-hook passes command output through unchanged. A nonzero hook exit can return hook stderr to the caller. In the 4.0.1 source, an after-hook must return valid JSON: `{}` explicitly leaves fields unchanged, while an empty or invalid reply fails without returning the buffered command output. Hook stderr is discarded. A successful hook that returns sensitive text or omits a field it meant to redact can still disclose it.
+
+A failing before-hook blocks execution. A failing after-hook reports an error *after* the program has run. Neither undoes side effects. Hooks can see sensitive inputs or outputs, and their error messages may reach the caller. Keep diagnostics free of secrets. Command hooks do not inspect tunnel traffic. Use reviewed, owner-controlled executables and protect their files and dependencies.
+
+## Separate systems
+
+Core has no hosted accounts, credential vault, OAuth gateway or per-secret approval service. An application or owner-installed hook can use credentials; the security of that storage, injection and redaction belongs to that integration. Cloud controls do not automatically apply to Core traffic.

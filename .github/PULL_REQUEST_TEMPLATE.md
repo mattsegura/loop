@@ -1,15 +1,12 @@
-## Summary
-Briefly describe what this PR changes and why.
+## Change
 
-## Related Issues
-Closes #
+What changed, and why? Link any related public issue. Report security problems privately instead of describing them here.
 
 ## Verification
-- [ ] `npm test` passes
-- [ ] `npm run test:audit` passes (required for any auth, OAuth, Vault, approval, or outbound-policy changes)
-- [ ] Added or updated tests for new behavior / edge cases
-- [ ] No secrets, tokens, or local paths committed
-- [ ] Read and signed the [Contributor License Agreement](CLA.md) (via the PR CLA check)
 
-## Notes for Reviewers
-Any trade-offs, migration notes, or screenshots (for UI changes).
+- [ ] Ran `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings`, or explained why they do not apply.
+- [ ] Added or updated checks for changed behavior, including denied requests where relevant.
+- [ ] Checked that the patch and logs contain no real tickets, keys or credentials.
+- [ ] Reviewed the [contributor license agreement](https://github.com/mattsegura/loop/blob/main/CLA.md) and completed the CLA check if required.
+
+List any remaining limitations or migration steps.

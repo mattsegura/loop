@@ -5,9 +5,14 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Optional immutable source commit for a build-only recovery run
+        type: string
+        required: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -17,10 +22,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact: loop-darwin-arm64
-          - os: macos-15
+          - os: macos-latest
             target: x86_64-apple-darwin
             artifact: loop-darwin-x64
           - os: ubuntu-latest
@@ -33,6 +38,9 @@ jobs:
             musl: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.source_sha) || github.sha }}
+          persist-credentials: false
       - name: Install musl tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -40,11 +48,22 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Verify native tests and installer contract
+        run: |
+          cargo test --locked
+          sh scripts/test-install.sh
       - name: Build stripped release binary
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Stage artifact & checksum
         shell: bash
         run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+          binary=target/${{ matrix.target }}/release/loop
+          # The macOS arm64 runner can run the Intel binary under Rosetta.
+          test "$("$binary" --version)" = "loop $version"
+          LOOP_BIN="$PWD/$binary" ./examples/smoke.sh
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/loop" "dist/${{ matrix.artifact }}"
           chmod +x "dist/${{ matrix.artifact }}"
@@ -55,22 +74,43 @@ jobs:
           path: dist/*
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the tagged source to be on main
+        run: git merge-base --is-ancestor HEAD origin/main
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Combine checksums
+      - name: Verify every binary and attach the installer from this tag
         run: |
+          set -eu
+          cp install.sh artifacts/install.sh
           cd artifacts
-          cat loop-*.sha256 | sort > SHA256SUMS.txt
-          rm -f loop-*.sha256
-      - name: Attach binaries to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/loop-*
-            artifacts/SHA256SUMS.txt
+          for name in loop-darwin-arm64 loop-darwin-x64 loop-linux-arm64 loop-linux-x64; do
+            test -s "$name" && sha256sum -c "$name.sha256"
+          done
+          sha256sum loop-darwin-arm64 loop-darwin-x64 loop-linux-arm64 loop-linux-x64 install.sh > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          rm loop-*.sha256
+      - name: Publish the complete stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Loop Core $GITHUB_REF_NAME" --generate-notes artifacts/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+      - name: Smoke test the advertised public download
+        run: |
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/install.sh" -o "$RUNNER_TEMP/loop-install.sh"
+          cmp install.sh "$RUNNER_TEMP/loop-install.sh"
+          LOOP_REPO="$GITHUB_REPOSITORY" LOOP_RELEASE="$GITHUB_REF_NAME" LOOP_BIN_DIR="$RUNNER_TEMP/loop-smoke" sh "$RUNNER_TEMP/loop-install.sh"
+          test "$("$RUNNER_TEMP/loop-smoke/loop" --version)" = "loop ${GITHUB_REF_NAME#v}"

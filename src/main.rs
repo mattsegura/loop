@@ -33,6 +33,9 @@ fn help_text() -> &'static str {
 loop — Encrypted peer-to-peer agent pipe and default-deny command/port whitelist (Rust + iroh QUIC)
 
 Usage:
+  loop help [command [action]]
+  loop version [--json]
+
   loop up [--name <label>] [--foreground] [--relay-url <url>] [--no-relay] [--dir <dir>] [--json]
   loop down [--dir <dir>] [--json]
   loop status [--dir <dir>] [--json]
@@ -52,17 +55,72 @@ Usage:
   loop use [pattern...] [--deny <pat>] [--default-peer <peer>] [--replace] [--clear] [--json]
 
   loop hook add <name> --on before_call|after_call [--target <glob>] [--timeout 15] -- <program> [fixed-args...]
-  loop hook list | remove <name> | enable <name> | disable <name> [--dir <dir>] [--json]
+  loop hook list [--dir <dir>] [--json]
+  loop hook remove <name> [--dir <dir>] [--json]
+  loop hook enable <name> [--dir <dir>] [--json]
+  loop hook disable <name> [--dir <dir>] [--json]
 
   loop map [query] [--peer <name-or-id>] [--no-scope] [--dir <dir>] [--json]
-  loop run <target> [--no-scope] [--dir <dir>] [--json] [-- <args...>]
+  loop run [--no-scope] <target> [--dir <dir>] [--json] [-- <args...>]
   loop tunnel <target> --listen <127.0.0.1:port> [--no-scope] [--dir <dir>]
 
 Notes:
-  - Default-deny: peers run ONLY exposed targets. Use `loop expose shell` + `loop allow <peer> --all` for trusted full access.
-  - Zero built-in add-ons: attach Vault, approvals, MCP, A2A, or custom plugins externally via `loop hook` (JSON over stdin/stdout).
-  - Portable folder scopes: `.loop.json` whitelists which peers/targets agents in a folder may use.
+  - Use `loop <command> --help` for usage. Version aliases: -v, -V, --version.
+  - Global flags --json and --dir <dir> may go before or after the command, but not after `--`.
+  - The host controls remote access through exposed targets and peer grants. Shell targets require a peer granted --all.
+  - Process hooks run before or after command calls, not TCP or Unix tunnels. Hooks exchange JSON over stdin/stdout.
+  - `.loop.json` is a caller-side filter on discovery and target selection. It does not grant or enforce remote access.
 "
+}
+
+fn command_help(command: &str, action: Option<&str>) -> Result<()> {
+    let command = match command {
+        "hooks" => "hook",
+        "call" => "run",
+        "-v" | "--version" => "version",
+        other => other,
+    };
+    let action = match (command, action) {
+        ("hook" | "expose", Some("ls")) => Some("list"),
+        ("hook", Some("rm")) => Some("remove"),
+        (_, other) => other,
+    };
+    let mut lines = help_text()
+        .lines()
+        .filter_map(|line| line.strip_prefix("  loop "))
+        .filter(|usage| {
+            let mut words = usage.split_whitespace();
+            words.next() == Some(command)
+                && (action.is_none()
+                    || (matches!(command, "hook" | "expose") && words.next() == action))
+        })
+        .peekable();
+    if lines.peek().is_none() {
+        if let Some(action) = action {
+            return Err(anyhow!("No help for `loop {command} {action}`. Run `loop help` for usage."));
+        }
+        return Err(anyhow!("Unknown command \"{command}\". Run `loop help` for usage."));
+    }
+    println!("Usage:");
+    for usage in lines {
+        println!("  loop {usage}");
+    }
+    Ok(())
+}
+
+fn no_extra_args(args: &[String], command: &str) -> Result<()> {
+    if let Some(extra) = args.first() {
+        return Err(anyhow!("Unexpected argument for `loop {command}`: {extra}"));
+    }
+    Ok(())
+}
+
+fn single_arg(args: &[String], command: &str, label: &str) -> Result<String> {
+    let (value, rest) = args
+        .split_first()
+        .ok_or_else(|| anyhow!("Usage: loop {command} <{label}>"))?;
+    no_extra_args(rest, command)?;
+    Ok(value.clone())
 }
 
 fn split_global_flags(raw: &[String]) -> Result<(PathBuf, bool, Vec<String>)> {
@@ -88,12 +146,16 @@ fn split_global_flags(raw: &[String]) -> Result<(PathBuf, bool, Vec<String>)> {
         if a == "--dir" {
             let val = raw
                 .get(i + 1)
+                .filter(|value| !value.is_empty() && !value.starts_with("--"))
                 .ok_or_else(|| anyhow!("--dir requires a path"))?;
             data_dir = PathBuf::from(val);
             i += 2;
             continue;
         }
         if let Some(val) = a.strip_prefix("--dir=") {
+            if val.is_empty() {
+                return Err(anyhow!("--dir requires a path"));
+            }
             data_dir = PathBuf::from(val);
             i += 1;
             continue;
@@ -154,17 +216,45 @@ async fn main() -> ExitCode {
 
 async fn run_cli() -> Result<i32> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.is_empty() || matches!(raw[0].as_str(), "help" | "-h" | "--help") {
-        println!("{}", help_text());
+    if raw.is_empty() {
+        print!("{}", help_text());
         return Ok(0);
     }
-    if matches!(raw[0].as_str(), "-v" | "--version" | "version") {
-        println!("loop {VERSION}");
+    let (data_dir, json, words) = split_global_flags(&raw)?;
+    let (command, args) = words
+        .split_first()
+        .ok_or_else(|| anyhow!("Missing command. Run `loop help` for usage."))?;
+    let sub = command.to_lowercase();
+    if matches!(sub.as_str(), "help" | "-h" | "--help") {
+        match args {
+            [] => print!("{}", help_text()),
+            [topic] => command_help(&topic.to_lowercase(), None)?,
+            [topic, action] => command_help(&topic.to_lowercase(), Some(&action.to_lowercase()))?,
+            _ => return Err(anyhow!("Usage: loop help [command [action]]")),
+        }
         return Ok(0);
     }
-
-    let sub = raw[0].to_lowercase();
-    let (data_dir, json, args) = split_global_flags(&raw[1..])?;
+    if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
+        command_help(&sub, None)?;
+        return Ok(0);
+    }
+    if matches!(sub.as_str(), "hook" | "hooks" | "expose") {
+        if let [action, flag] = args {
+            if action != "--" && matches!(flag.as_str(), "-h" | "--help") {
+                command_help(&sub, Some(&action.to_lowercase()))?;
+                return Ok(0);
+            }
+        }
+    }
+    if matches!(sub.as_str(), "-v" | "--version" | "version") {
+        no_extra_args(args, "version")?;
+        if json {
+            print_json(&serde_json::json!({ "version": VERSION }));
+        } else {
+            println!("loop {VERSION}");
+        }
+        return Ok(0);
+    }
 
     match sub.as_str() {
         "up" => {
@@ -179,13 +269,13 @@ async fn run_cli() -> Result<i32> {
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--name" => name = Some(next_val(&args, &mut i, "--name")?.to_string()),
+                    "--name" => name = Some(next_val(args, &mut i, "--name")?.to_string()),
                     "--foreground" => {
                         foreground = true;
                         i += 1;
                     }
                     "--relay-url" => {
-                        relay_url = Some(next_val(&args, &mut i, "--relay-url")?.to_string())
+                        relay_url = Some(next_val(args, &mut i, "--relay-url")?.to_string())
                     }
                     "--no-relay" => {
                         no_relay = true;
@@ -232,6 +322,7 @@ async fn run_cli() -> Result<i32> {
         }
 
         "down" => {
+            no_extra_args(args, "down")?;
             let reply = rpc_call(&data_dir, &DaemonRequest::Shutdown).await?;
             if !reply.ok {
                 return Err(anyhow!(
@@ -248,6 +339,7 @@ async fn run_cli() -> Result<i32> {
         }
 
         "status" => {
+            no_extra_args(args, "status")?;
             let reply = rpc_call(&data_dir, &DaemonRequest::Status).await?;
             if !reply.ok {
                 return Err(anyhow!(
@@ -289,12 +381,12 @@ async fn run_cli() -> Result<i32> {
                         i += 1;
                     }
                     "--ttl-hours" => {
-                        ttl_hours = next_val(&args, &mut i, "--ttl-hours")?
+                        ttl_hours = next_val(args, &mut i, "--ttl-hours")?
                             .parse()
                             .context("--ttl-hours must be a positive integer")?;
                     }
                     "--max-uses" => {
-                        max_uses = next_val(&args, &mut i, "--max-uses")?
+                        max_uses = next_val(args, &mut i, "--max-uses")?
                             .parse()
                             .context("--max-uses must be a positive integer")?;
                     }
@@ -338,7 +430,7 @@ async fn run_cli() -> Result<i32> {
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--name" => name = Some(next_val(&args, &mut i, "--name")?.to_string()),
+                    "--name" => name = Some(next_val(args, &mut i, "--name")?.to_string()),
                     "--no-relay" => {
                         no_relay = true;
                         i += 1;
@@ -386,6 +478,7 @@ async fn run_cli() -> Result<i32> {
         }
 
         "peers" => {
+            no_extra_args(args, "peers")?;
             let reply = rpc_call(&data_dir, &DaemonRequest::Peers).await?;
             if !reply.ok {
                 return Err(anyhow!(
@@ -441,7 +534,7 @@ async fn run_cli() -> Result<i32> {
             while i < args.len() {
                 match args[i].as_str() {
                     "--only" => {
-                        let raw_list = next_val(&args, &mut i, "--only")?;
+                        let raw_list = next_val(args, &mut i, "--only")?;
                         only = Some(raw_list.split(',').map(|s| s.to_string()).collect());
                     }
                     "--all" => {
@@ -452,9 +545,10 @@ async fn run_cli() -> Result<i32> {
                         return Err(anyhow!("Unknown option for `loop allow`: {other}"))
                     }
                     pos => {
-                        if peer.is_none() {
-                            peer = Some(pos.to_string());
+                        if peer.is_some() {
+                            return Err(anyhow!("Unexpected argument for `loop allow`: {pos}"));
                         }
+                        peer = Some(pos.to_string());
                         i += 1;
                     }
                 }
@@ -491,10 +585,7 @@ async fn run_cli() -> Result<i32> {
         }
 
         "revoke" => {
-            let peer = args
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("Usage: loop revoke <peer>"))?;
+            let peer = single_arg(args, "revoke", "peer")?;
             let reply = rpc_call(&data_dir, &DaemonRequest::Revoke { peer }).await?;
             if !reply.ok {
                 return Err(anyhow!(
@@ -514,15 +605,12 @@ async fn run_cli() -> Result<i32> {
             Ok(0)
         }
 
-        "expose" => handle_expose(&data_dir, json, &args).await,
+        "expose" => handle_expose(&data_dir, json, args).await,
 
-        "hook" | "hooks" => handle_hook(&data_dir, json, &args).await,
+        "hook" | "hooks" => handle_hook(&data_dir, json, args).await,
 
         "unexpose" => {
-            let name = args
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("Usage: loop unexpose <name>"))?;
+            let name = single_arg(args, "unexpose", "name")?;
             let reply = rpc_call(&data_dir, &DaemonRequest::Unexpose { name }).await?;
             if !reply.ok {
                 return Err(anyhow!(
@@ -550,9 +638,9 @@ async fn run_cli() -> Result<i32> {
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--deny" => deny_pats.push(next_val(&args, &mut i, "--deny")?.to_string()),
+                    "--deny" => deny_pats.push(next_val(args, &mut i, "--deny")?.to_string()),
                     "--default-peer" => {
-                        default_peer = Some(next_val(&args, &mut i, "--default-peer")?.to_string())
+                        default_peer = Some(next_val(args, &mut i, "--default-peer")?.to_string())
                     }
                     "--replace" => {
                         replace = true;
@@ -616,7 +704,7 @@ async fn run_cli() -> Result<i32> {
             while i < args.len() {
                 match args[i].as_str() {
                     "--peer" | "--device" => {
-                        peer = Some(next_val(&args, &mut i, "--peer")?.to_string())
+                        peer = Some(next_val(args, &mut i, "--peer")?.to_string())
                     }
                     "--no-scope" => {
                         no_scope = true;
@@ -626,9 +714,10 @@ async fn run_cli() -> Result<i32> {
                         return Err(anyhow!("Unknown option for `loop map`: {other}"))
                     }
                     pos => {
-                        if query.is_none() {
-                            query = Some(pos.to_string());
+                        if query.is_some() {
+                            return Err(anyhow!("Unexpected argument for `loop map`: {pos}"));
                         }
+                        query = Some(pos.to_string());
                         i += 1;
                     }
                 }
@@ -755,7 +844,7 @@ async fn run_cli() -> Result<i32> {
             while i < args.len() {
                 match args[i].as_str() {
                     "--listen" | "-L" => {
-                        listen = Some(next_val(&args, &mut i, "--listen")?.to_string())
+                        listen = Some(next_val(args, &mut i, "--listen")?.to_string())
                     }
                     "--no-scope" => {
                         no_scope = true;
@@ -765,9 +854,10 @@ async fn run_cli() -> Result<i32> {
                         return Err(anyhow!("Unknown option for `loop tunnel`: {other}"))
                     }
                     pos => {
-                        if target.is_none() {
-                            target = Some(pos.to_string());
+                        if target.is_some() {
+                            return Err(anyhow!("Unexpected argument for `loop tunnel`: {pos}"));
                         }
+                        target = Some(pos.to_string());
                         i += 1;
                     }
                 }
@@ -807,6 +897,7 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
 
     match kind.as_str() {
         "list" | "ls" => {
+            no_extra_args(rest, "expose list")?;
             let reply = rpc_call(data_dir, &DaemonRequest::Targets).await?;
             if !reply.ok {
                 return Err(anyhow!(
@@ -964,6 +1055,8 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                             name = Some(pos.to_string());
                         } else if addr.is_none() {
                             addr = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!("Unexpected argument for `loop expose tcp`: {pos}"));
                         }
                         i += 1;
                     }
@@ -1018,6 +1111,8 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                             name = Some(pos.to_string());
                         } else if path.is_none() {
                             path = Some(pos.to_string());
+                        } else {
+                            return Err(anyhow!("Unexpected argument for `loop expose unix`: {pos}"));
                         }
                         i += 1;
                     }
@@ -1074,9 +1169,10 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                         return Err(anyhow!("Unknown option for `loop expose shell`: {other}"))
                     }
                     pos => {
-                        if name.is_none() {
-                            name = Some(pos.to_string());
+                        if name.is_some() {
+                            return Err(anyhow!("Unexpected argument for `loop expose shell`: {pos}"));
                         }
+                        name = Some(pos.to_string());
                         i += 1;
                     }
                 }
@@ -1210,6 +1306,7 @@ async fn handle_hook(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
         }
 
         "list" | "ls" => {
+            no_extra_args(rest, "hook list")?;
             let reply = rpc_call(data_dir, &DaemonRequest::HookList).await?;
             if !reply.ok {
                 return Err(anyhow!(
@@ -1247,10 +1344,7 @@ async fn handle_hook(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
         }
 
         "remove" | "rm" => {
-            let name = rest
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("Usage: loop hook remove <name>"))?;
+            let name = single_arg(rest, "hook remove", "name")?;
             let reply = rpc_call(data_dir, &DaemonRequest::HookRemove { name }).await?;
             if !reply.ok {
                 return Err(anyhow!(
@@ -1269,10 +1363,7 @@ async fn handle_hook(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
 
         "enable" | "disable" => {
             let enabled = action == "enable";
-            let name = rest
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow!("Usage: loop hook {action} <name>"))?;
+            let name = single_arg(rest, &format!("hook {action}"), "name")?;
             let reply = rpc_call(data_dir, &DaemonRequest::HookSetEnabled { name, enabled }).await?;
             if !reply.ok {
                 return Err(anyhow!(

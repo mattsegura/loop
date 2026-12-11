@@ -117,16 +117,12 @@ fn is_safe_hook_env_key(key: &str) -> bool {
         return false;
     }
     let upper = key.to_ascii_uppercase();
-    if upper.starts_with("LD_")
+    !(upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || matches!(
             upper.as_str(),
             "PATH" | "BASH_ENV" | "ENV" | "IFS" | "GCONV_PATH" | "HOSTALIASES"
-        )
-    {
-        return false;
-    }
-    true
+        ))
 }
 
 /// Runs all matching `before_call` hooks in deterministic name order. Fail-closed on any error.
@@ -223,15 +219,7 @@ pub async fn run_after_call_hooks(
             .await
             .with_context(|| format!("after_call hook \"{}\" failed (fail-closed)", hook.name))?;
 
-        let trimmed = raw_out
-            .iter()
-            .copied()
-            .skip_while(|b| b.is_ascii_whitespace())
-            .collect::<Vec<_>>();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let reply: AfterCallReply = serde_json::from_slice(&trimmed).with_context(|| {
+        let reply: AfterCallReply = serde_json::from_slice(&raw_out).with_context(|| {
             format!(
                 "after_call hook \"{}\" returned invalid JSON (fail-closed)",
                 hook.name
@@ -260,7 +248,7 @@ async fn invoke_hook_process(hook: &HookRecord, stdin_json: &[u8]) -> Result<Vec
     cmd.args(&hook.fixed_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .env_clear();
 
@@ -274,28 +262,26 @@ async fn invoke_hook_process(hook: &HookRecord, stdin_json: &[u8]) -> Result<Vec
         .spawn()
         .with_context(|| format!("Failed to spawn hook program \"{}\"", hook.program))?;
 
-    if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(stdin_json).await;
-        let _ = sin.write_all(b"\n").await;
-        let _ = sin.shutdown().await;
-    }
-
     let timeout = Duration::from_secs(hook.timeout_secs.clamp(1, MAX_HOOK_TIMEOUT_SECS));
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .with_context(|| format!("Hook timed out after {}s", timeout.as_secs()))??;
+    let output = tokio::time::timeout(timeout, async move {
+        let stdin = child.stdin.take();
+        // Drain stdout while writing stdin so a large valid exchange cannot deadlock.
+        let write_input = async move {
+            if let Some(mut sin) = stdin {
+                let _ = sin.write_all(stdin_json).await;
+                let _ = sin.write_all(b"\n").await;
+                let _ = sin.shutdown().await;
+            }
+        };
+        let (_, result) = tokio::join!(write_input, child.wait_with_output());
+        result
+    })
+    .await
+    .with_context(|| format!("Hook timed out after {}s", timeout.as_secs()))??;
 
     if !output.status.success() {
-        let err_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(anyhow!(
-            "Hook exited with status {}{}",
-            output.status,
-            if err_text.is_empty() {
-                String::new()
-            } else {
-                format!(": {err_text}")
-            }
-        ));
+        // Hook stderr may contain the original data passed to a redactor.
+        return Err(anyhow!("Hook exited with status {}", output.status));
     }
     if output.stdout.len() > MAX_HOOK_OUTPUT_BYTES {
         return Err(anyhow!(

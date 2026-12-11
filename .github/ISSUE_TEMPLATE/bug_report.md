@@ -1,29 +1,23 @@
 ---
 name: Bug report
-about: Report a non-security bug in Loop
+about: Report a non-security bug in Loop Core
 title: "[Bug]: "
 labels: bug
 ---
 
-> **Security issue?** Please do **not** open a public issue. Report it privately following [SECURITY.md](../../SECURITY.md).
+Security issue? Do not open a public issue. Use the [private reporting instructions](https://github.com/mattsegura/loop/blob/main/SECURITY.md).
 
-## Description
-A clear and concise description of what went wrong.
+## What happened?
 
-## Steps to Reproduce
-1. ...
-2. ...
-3. ...
+Describe the expected behavior and what you observed instead.
 
-## Expected Behavior
-What you expected to happen.
+## Smallest reproducible setup
+
+List the commands and identify which machine ran each one. Replace all invite tickets, device keys, credentials, private addresses and sensitive output with placeholders.
 
 ## Environment
-- **Loop version / commit**:
-- **Mode**: Local / Hosted (`LOOP_HOSTED=1`)
-- **OS**:
-- **Node.js version**:
-- **Agent / MCP client** (if applicable): Claude Code / Codex / Cursor / etc.
 
-## Logs / Screenshots
-Add any relevant logs or screenshots (please redact any tokens or private URLs).
+- `loop --version` (or source commit):
+- Install method:
+- OS and architecture on each affected machine:
+- Did this involve a local call, peer command, tunnel, or command hook?

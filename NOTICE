@@ -3,8 +3,8 @@ Copyright (c) 2026 Matthew Segura (https://useloop.sh)
 
 Open-Source Core License
 ------------------------
-Unless stated otherwise in a file or directory LICENSE, the open-source Loop local
-gateway and client source code in this repository is licensed under the GNU Affero
+Unless stated otherwise in a file or directory LICENSE, the open-source Loop Core
+CLI and daemon source code in this repository is licensed under the GNU Affero
 General Public License v3.0 (AGPL-3.0-only). See the LICENSE file for full terms.
 
 Commercial licensing (non-AGPL) and hosted Loop Cloud plans are available from
@@ -12,6 +12,7 @@ Matthew Segura at https://useloop.sh (contact: sales@useloop.sh).
 
 Proprietary Cloud Extension Exclusion
 -------------------------------------
+The separate commercial Loop Cloud service is not part of this distribution.
 Any files under `cloud/` or `deploy/` (when present in a commercial or hosted build)
 are proprietary and All Rights Reserved (see `cloud/LICENSE`). They are not licensed
 under AGPL-3.0-only.
