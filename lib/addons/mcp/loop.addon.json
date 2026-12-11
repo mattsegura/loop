@@ -1,0 +1,16 @@
+{
+  "id": "mcp",
+  "version": "1.0.0",
+  "name": "MCP Server Bridge",
+  "description": "Bridges local stdio or HTTP MCP servers into Loop Connect so every agent on every paired computer can discover and call their tools.",
+  "entry": "./index.mjs",
+  "remoteAccess": "ask_approval",
+  "provides": ["service:mcp", "capabilities"],
+  "permissions": {
+    "network": ["loopback", "outbound"],
+    "spawn": true
+  },
+  "defaultConfig": {
+    "servers": []
+  }
+}

@@ -1,74 +1,29 @@
 name: CI
 
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
-  workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  verify:
+  open-core-verify:
     name: Open-Core Verify
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund
-
-      - name: Syntax check entrypoints
+          node-version: '22.13.1'
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+      - name: Smoke check CLI entry and MCP surface
         run: |
-          node --check server.mjs
-          node --check stdio.mjs
-          node --check lib/cloud.mjs
-          node --check lib/loop-connect.mjs
-          node --check lib/relay-daemon.mjs
-          node --check lib/relay-service.mjs
-          node --check lib/runtime/memory-coord.mjs
-          node --check scripts/loop.mjs
-          node --check scripts/loop-cli.mjs
-          node --check scripts/cli/commands.mjs
-          node --check scripts/loop-relay.mjs
-          node --check scripts/package-release.mjs
-
-      - name: Check that each route has a mark
-        run: node scripts/route-marks.mjs
-
-      - name: Verify local open-core boot
-        run: |
-          node --input-type=module -e '
-            import fs from "node:fs";
-            import os from "node:os";
-            import path from "node:path";
-            import { HAS_CLOUD_EXTENSION } from "./lib/cloud.mjs";
-            import { startServer } from "./server.mjs";
-            if (HAS_CLOUD_EXTENSION !== false) throw new Error("Expected HAS_CLOUD_EXTENSION === false");
-            const dir = fs.mkdtempSync(path.join(os.tmpdir(), "loop-ci-"));
-            const srv = await startServer({ port: 0, dataDir: dir, authMode: "local-test" });
-            try {
-              const base = "http://127.0.0.1:" + srv.port;
-              const h = await (await fetch(base + "/health")).json();
-              const r = await (await fetch(base + "/ready")).json();
-              if (!h.ok || !r.ready) throw new Error("Local boot check failed");
-            } finally {
-              await srv.close();
-              fs.rmSync(dir, { recursive: true, force: true });
-            }
-          '
-
-      - name: Run tests
-        run: node scripts/run-tests.mjs --mode=all
+          node scripts/loop.mjs version
+          node scripts/loop.mjs help >/dev/null
+          node scripts/loop.mjs doctor --json >/dev/null
+          sh -n install.sh

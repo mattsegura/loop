@@ -1,24 +1,5 @@
-node_modules
+node_modules/
+native/loop-net/target/
 .DS_Store
-*.sqlite*
-*.db*
-*.key
-*.dek
-.env*
-!.env.example
-.claude/
-clients/
-service.lock
 *.log
-.sms-sim/
-
-eval/real/
-eval/runtime/
-eval/models/
-
-# Python bytecode (plugins/hermes-loop-memory)
-__pycache__/
-*.pyc
-
-# Made by the open-core export. Not a part of the source.
-.loop-open-core-export
+.loop-connect/

@@ -1,8 +1,36 @@
 {
   "schema": 1,
   "repo": "mattsegura/loop",
-  "updatedAt": "2026-12-10T21:05:51.063Z",
+  "updatedAt": "2026-12-11T09:45:00.000Z",
   "releases": [
+    {
+      "version": "v2.0.0",
+      "date": "2026-12-11",
+      "publishedAt": "2026-12-11T09:45:00.000Z",
+      "title": "Loop Core: CLI, MCP, and P2P capability mesh",
+      "summary": "Loop is now a focused, headless CLI + MCP tool for connecting capabilities across machines over encrypted iroh P2P streams. Dashboard UI and hosted features moved to useloop.",
+      "source": "useloop@b15c3da",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "One-command cross-machine connect",
+          "detail": "Run loop up, loop expose, and loop invite on the host; run one curl | sh -s -- join <ticket> command on any Mac or Linux machine to install Loop, download loop-net, pair over iroh QUIC, and link local agents.",
+          "icon": "link"
+        },
+        {
+          "kind": "new",
+          "title": "Top-level CLI commands",
+          "detail": "Use loop up, expose, invite, join, map, call, vault, approve, and doctor directly (with loop connect aliases preserved).",
+          "icon": "spark"
+        },
+        {
+          "kind": "improved",
+          "title": "Slim zero-dashboard architecture",
+          "detail": "Built-in MCP, A2A, and CLI adapters with encrypted local Vault, floor secret redaction, and per-call owner approvals in 3 npm dependencies.",
+          "icon": "shield"
+        }
+      ]
+    },
     {
       "version": "v1.2.0",
       "date": "2026-12-10",

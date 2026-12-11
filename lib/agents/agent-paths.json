@@ -7,7 +7,7 @@
     "url": "https://raw.githubusercontent.com/vercel-labs/skills/main/src/agents/definitions.ts",
     "license": "MIT",
     "syncedAt": "2026-12-06",
-    "check": "node scripts/check-agent-paths.mjs (weekly: .github/workflows/agent-paths-sync.yml)"
+    "check": "node scripts/checks/check-agent-paths.mjs (weekly: .github/workflows/agent-paths-sync.yml)"
   },
   "globalSkillDirs": [
     {

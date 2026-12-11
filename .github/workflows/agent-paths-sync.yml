@@ -34,7 +34,7 @@ jobs:
         id: diff
         run: |
           set +e
-          node scripts/check-agent-paths.mjs --markdown > agent-paths-diff.md
+          node scripts/checks/check-agent-paths.mjs --markdown > agent-paths-diff.md
           code=$?
           cat agent-paths-diff.md
           echo "code=$code" >> "$GITHUB_OUTPUT"

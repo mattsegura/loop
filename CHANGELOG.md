@@ -1,6 +1,21 @@
 # Changelog
 
-Every release of the Loop open core. Also at https://useloop.sh/changelog.
+Every release of Loop Core.
+
+## v2.0.0 · Loop Core: CLI, MCP, and P2P capability mesh
+
+_2026-12-11_
+
+Loop is now a focused, headless CLI + MCP tool for connecting capabilities across machines over encrypted iroh P2P streams. Dashboard UI and hosted features moved to `useloop`.
+
+### New
+
+- One-command cross-machine connect. Run `loop up`, `loop expose`, and `loop invite` on the host; run one `curl | sh -s -- join <ticket>` command on any Mac or Linux machine to install Loop, download `loop-net`, pair over `iroh` QUIC, and link local agents.
+- Top-level CLI commands. Use `loop up`, `expose`, `invite`, `join`, `map`, `call`, `vault`, `approve`, and `doctor` directly (with `loop connect` aliases preserved).
+
+### Improved
+
+- Slim zero-dashboard architecture. Built-in MCP, A2A, and CLI adapters with encrypted local Vault, floor secret redaction, and per-call owner approvals in 3 npm dependencies.
 
 ## v1.2.0 · Stronger Vault PIN and agent guards
 

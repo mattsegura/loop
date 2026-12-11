@@ -1,0 +1,19 @@
+{
+  "id": "a2a",
+  "version": "1.0.0",
+  "name": "A2A Agent Bridge",
+  "description": "Exposes and delegates Agent-to-Agent (A2A) tasks over LoopNet streams with /.well-known/agent-card.json discovery and JSON-RPC task execution.",
+  "entry": "./index.mjs",
+  "remoteAccess": "ask_approval",
+  "provides": ["service:a2a", "capabilities"],
+  "permissions": {
+    "network": ["loopback", "outbound"],
+    "spawn": false
+  },
+  "defaultConfig": {
+    "name": "local",
+    "description": "Loop A2A agent on this computer",
+    "url": "",
+    "skills": []
+  }
+}
