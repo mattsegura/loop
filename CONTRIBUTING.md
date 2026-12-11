@@ -1,35 +1,29 @@
 # Contributing to Loop Core
 
-Thanks for contributing to Loop Core.
+Work from a development checkout on macOS or Linux with a current stable Rust toolchain and Clippy. To install a published release instead, use the [README install instructions](README.md#install).
 
-## Setup
+## Verify a change
 
-Requires **Rust 1.82+** (macOS or Linux).
+From the repository root:
 
 ```sh
-git clone https://github.com/mattsegura/loop.git
-cd loop
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
+./target/release/loop --version
 ```
 
-## Architecture
+For local daemon tests, set `LOOP_DIR` to a fresh private temporary directory so the test cannot change your usual identity or grants. Use synthetic inputs, keep listeners on loopback, and stop test daemons when finished. See [examples](examples/README.md) for constrained use cases and the [release guide](docs/releasing.md) for release checks.
 
-Loop Core stays intentionally minimal—a pure-Rust encrypted P2P pipe with zero built-in third-party integrations:
+## Where to make changes
 
-- `src/main.rs` — CLI parser and command dispatch (`up`, `down`, `status`, `invite`, `join`, `peers`, `allow`, `revoke`, `expose`, `unexpose`, `hook`, `use`, `map`, `run`, `tunnel`).
-- `src/identity.rs` — `0600` Ed25519 key generation (`device.key`), SHA-256 helpers, atomic file writes, and `loop1_` invite ticket encoding.
-- `src/state.rs` — atomic persisted `state.json` (peers, hashed invites, exposed targets, hooks).
-- `src/whitelist.rs` — two-layer default-deny whitelist (host target/arg validation + portable `.loop.json` glob scopes).
-- `src/protocol.rs` — bounded 1 MiB JSON-line framing for `loop-pipe/1` QUIC streams and `loop.sock` local RPC.
-- `src/hooks.rs` — fail-closed `before_call` / `after_call` external process hook runner with env-key validation.
-- `src/exec.rs` — zero-shell OS command executor with streaming fast-path, chunked post-hook emission, timeouts, and output caps.
-- `src/daemon.rs` — `iroh` QUIC endpoint, peer connection pool, instant revocation, streaming command/tunnel handlers, and `SIGINT`/`SIGTERM` shutdown.
-- `src/client.rs` — `loop.sock` RPC client, per-UID fallback socket directory, background daemon spawner, and local TCP tunnel listener.
+- [main.rs](src/main.rs) parses CLI arguments. [client.rs](src/client.rs) connects to the local control socket, starts the daemon and runs caller-side tunnel listeners.
+- [daemon.rs](src/daemon.rs) handles incoming peer requests and host authorization. [state.rs](src/state.rs) persists peers, invites, exposures and hooks. [identity.rs](src/identity.rs) handles device keys and tickets.
+- [whitelist.rs](src/whitelist.rs) contains distinct checks for host target grants, command arguments and caller-side folder filters. A check applied by the caller is not protection for the host.
+- [protocol.rs](src/protocol.rs) defines the control and peer messages. [exec.rs](src/exec.rs) launches command targets; [hooks.rs](src/hooks.rs) runs trusted owner-installed command hooks.
 
 ## Pull requests
 
-1. Keep Layer 0 small—do not bake third-party MCPs, API clients, or SaaS integrations into Loop Core.
-2. Run `cargo test` and `cargo clippy --all-targets -- -D warnings` before opening a PR.
-3. New contributors must sign the CLA ([CLA.md](CLA.md)), which the CLA workflow checks automatically.
+Describe the behavior change and how you tested it. For a permission change, identify which machine enforces the rule and test both the granted and denied cases. Do not include real tickets, credentials or private machine details. Keep hosted services and third-party integrations separate from Core.
+
+Review the [code of conduct](CODE_OF_CONDUCT.md) and sign the [contributor license agreement](CLA.md) through the PR check if required. Report security issues [privately](SECURITY.md).

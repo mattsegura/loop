@@ -2,6 +2,12 @@
 
 Every release of Loop Core.
 
+## Unreleased: v4.0.1
+
+- Install a single resolved release, verify its checksum and reported version, and keep the previous binary if validation fails. The public release workflow now ships the matching installer and tests the actual binaries.
+- Exercise two disposable peers through pairing, authorization, command execution, hooks and revocation. Runnable examples demonstrate a fixed stock-report command and before/after hooks.
+- Clarify CLI help, exit behavior and the boundary between host permissions, local folder filters and Loop Cloud. After-call hooks must return JSON; failed hooks do not forward diagnostic stderr.
+
 ## v4.0.0 · Pure-Rust P2P agent pipe (zero Node.js, zero built-in add-ons)
 
 _2026-12-11_

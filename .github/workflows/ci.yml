@@ -19,6 +19,21 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo build --release
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Exercise installer and example contracts
+        run: |
+          sh scripts/test-install.sh
+          LOOP_BIN="$PWD/target/release/loop" ./examples/smoke.sh
+
+  verify:
+    name: Open-Core Verify
+    if: always()
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the complete platform matrix
+        env:
+          RESULT: ${{ needs.rust.result }}
+        run: test "$RESULT" = success

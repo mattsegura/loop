@@ -2,8 +2,8 @@
 # Loop Core installer for macOS and Linux (zero Node.js dependency).
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh -s -- join <loop1_ticket>
+#   curl -fsSL https://github.com/mattsegura/loop/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/mattsegura/loop/releases/latest/download/install.sh | sh -s -- join <loop1_ticket>
 #
 # Environment variables:
 #   LOOP_REPO       GitHub repository (default: mattsegura/loop)
@@ -70,21 +70,23 @@ main() {
   need_cmd curl
   artifact="$(detect_artifact)"
 
-  case "$LOOP_REPO" in
-    *[!A-Za-z0-9_./-]*)
-      printf 'Error: invalid LOOP_REPO.\n' >&2
-      exit 1
-      ;;
-  esac
-
-  if [ "$LOOP_RELEASE" = "latest" ]; then
-    base_url="https://github.com/${LOOP_REPO}/releases/latest/download"
-  else
-    base_url="https://github.com/${LOOP_REPO}/releases/download/${LOOP_RELEASE}"
+  if ! printf '%s\n' "$LOOP_REPO" | grep -Eq '^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$'; then
+    printf 'Error: invalid LOOP_REPO.\n' >&2; exit 1
   fi
-
-  TMP="$(mktemp -d)"
-  trap cleanup EXIT INT TERM
+  if [ "$LOOP_RELEASE" = latest ]; then
+    release_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$LOOP_REPO/releases/latest")"
+    prefix="https://github.com/$LOOP_REPO/releases/tag/"
+    case "$release_url" in "$prefix"*) LOOP_RELEASE=${release_url#"$prefix"} ;; *) printf 'Error: latest release did not resolve to a tag.\n' >&2; exit 1 ;; esac
+  fi
+  if ! printf '%s\n' "$LOOP_RELEASE" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    printf 'Error: expected a stable release tag such as v4.0.0.\n' >&2; exit 1
+  fi
+  base_url="https://github.com/$LOOP_REPO/releases/download/$LOOP_RELEASE"
+  mkdir -p "$LOOP_BIN_DIR"
+  [ ! -d "$LOOP_BIN_DIR/loop" ] || { printf 'Error: install target is a directory.\n' >&2; exit 1; }
+  TMP="$(mktemp -d "$LOOP_BIN_DIR/.loop-install.XXXXXX")"
+  trap cleanup EXIT
+  trap 'exit 1' HUP INT TERM
 
   printf 'Downloading %s from %s...\n' "$artifact" "$LOOP_REPO"
   curl -fsSL "${base_url}/${artifact}" -o "${TMP}/${artifact}"
@@ -102,11 +104,14 @@ main() {
     exit 1
   fi
 
-  mkdir -p "$LOOP_BIN_DIR"
   chmod 0755 "${TMP}/${artifact}"
+  reported="$("${TMP}/${artifact}" --version)" || { printf 'Error: downloaded binary did not run.\n' >&2; exit 1; }
+  if [ "$reported" != "loop ${LOOP_RELEASE#v}" ]; then
+    printf 'Error: downloaded binary did not report the requested version.\n' >&2; exit 1
+  fi
   mv "${TMP}/${artifact}" "${LOOP_BIN_DIR}/loop"
 
-  printf 'Installed %s (%s)\n' "${LOOP_BIN_DIR}/loop" "$("${LOOP_BIN_DIR}/loop" --version)"
+  printf 'Installed %s (%s)\n' "${LOOP_BIN_DIR}/loop" "$reported"
 
   case ":${PATH}:" in
     *":${LOOP_BIN_DIR}:"*) ;;
@@ -115,6 +120,8 @@ main() {
       ;;
   esac
 
+  cleanup
+  TMP=""
   if [ "$#" -gt 0 ]; then
     exec "${LOOP_BIN_DIR}/loop" "$@"
   fi

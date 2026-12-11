@@ -1,30 +1,9 @@
-# Security policy
+# Reporting a Loop Core security issue
 
-Loop holds other people's credentials: Vault secrets, OAuth tokens, agent keys and payment details. Please report anything that could expose them or let one agent, user or workspace reach another's data.
+Please do not put security reports, invite tickets, device keys, tokens or unredacted logs in public issues or pull requests. Contact the maintainer at [sales@useloop.sh](mailto:sales@useloop.sh) with the subject `Loop Core security report` to request a private reporting channel. Do not include secrets in that first message. If GitHub shows **Report a vulnerability** on the repository's Security tab, you can use that private route instead.
 
-## Reporting a vulnerability
+In the private report, include the `loop --version` output (or the source commit), OS, the expected and observed behavior, the affected trust boundary, and the smallest sanitized setup that demonstrates the issue. Use disposable identities and placeholders. Do not test someone else's device or service.
 
-Report privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**. Please do not open a public issue or pull request for a security problem.
+This repository covers the local CLI, daemon and release installer. Examples of relevant issues include a peer reaching a target the host did not grant, improper invite handling, unsafe handling of local keys or control sockets, or a failed command check that still permits execution. See the [threat model](THREAT_MODEL.md) for the limits of host grants, caller-side folder filters and trusted hook programs.
 
-Include what you need for us to reproduce it: the Loop version or commit, local or hosted mode (`LOOP_HOSTED`), the steps or a script, and what an attacker gains.
-
-You can expect an acknowledgement within 3 working days and a first assessment within 10. We will tell you when a fix ships and credit you in the release notes unless you would rather not be named.
-
-## What is in scope
-
-- An agent reading a secret value it was not given (Loop's rule is that agents see secret names and `{{vault:KEY}}` placeholders, never values).
-- Skipping, lowering or misrepresenting an approval.
-- One hosted user or workspace reaching another's connections, Vault, memory or activity.
-- Remote access to the local (device) workspace, or running programs on the server from a hosted personal workspace.
-- Server-side request forgery from hosted workspaces to private or internal addresses.
-- Flaws in Loop's OAuth 2.1 server, account sign-in handling (Better Auth session cookies, the cross-site request check, email codes, passkeys or two-factor sign-in) or upstream OAuth flows.
-
-## What is out of scope
-
-- An agent or person that already has shell access as the same OS user on the machine running a local Loop. Agent keys are not a sandbox against local code execution.
-- Vulnerabilities in upstream Connections themselves, unless Loop makes them reachable when they otherwise would not be.
-- Missing hardening with no demonstrated impact.
-
-## Supported versions
-
-Security fixes go into the latest release on `main`.
+Core is not a same-user sandbox or a hosted credential service. For a managed [Loop Cloud](https://useloop.sh) issue, identify the hosted product when contacting the maintainer; do not post customer data here. Report the version you observed rather than assuming the development branch is a released fix.
