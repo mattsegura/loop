@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Optional immutable source commit for a build-only recovery run
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -17,10 +22,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact: loop-darwin-arm64
-          - os: macos-15
+          - os: macos-latest
             target: x86_64-apple-darwin
             artifact: loop-darwin-x64
           - os: ubuntu-latest
@@ -33,6 +38,9 @@ jobs:
             musl: true
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.source_sha) || github.sha }}
+          persist-credentials: false
       - name: Install musl tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -55,7 +63,7 @@ jobs:
           path: dist/*
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
