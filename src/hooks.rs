@@ -117,16 +117,12 @@ fn is_safe_hook_env_key(key: &str) -> bool {
         return false;
     }
     let upper = key.to_ascii_uppercase();
-    if upper.starts_with("LD_")
+    !(upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || matches!(
             upper.as_str(),
             "PATH" | "BASH_ENV" | "ENV" | "IFS" | "GCONV_PATH" | "HOSTALIASES"
-        )
-    {
-        return false;
-    }
-    true
+        ))
 }
 
 /// Runs all matching `before_call` hooks in deterministic name order. Fail-closed on any error.
