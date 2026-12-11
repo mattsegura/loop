@@ -6,7 +6,7 @@
 import { readFileSync } from 'node:fs';
 
 let minimum = '22.13.0';
-let version = '2.0.0';
+let version = '3.0.0';
 try {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const stated = /(\d+)\.(\d+)\.(\d+)/.exec(String(pkg?.engines?.node || ''));

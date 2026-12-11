@@ -2,7 +2,7 @@
 
 **Open-source, peer-to-peer capability pipe for AI agents.**
 
-Connect two machines across any NAT over end-to-end encrypted `iroh` QUIC streams, expose MCP servers, A2A agents, or CLI tools, and call them from Claude Code, Codex, Cursor, OpenCode, or any MCP client — with encrypted local Vault injection, automatic output redaction, and per-call owner approvals.
+Connect an agent on Machine A to a tool, MCP server, A2A agent, or CLI command on Machine B safely across any NAT over end-to-end encrypted `iroh` QUIC streams — with local AES-256-GCM Vault secret injection, automatic secret removal from outputs, and per-call owner approvals.
 
 No VPN. No account. No dashboard required. Zero plaintext secrets in agent configs.
 
@@ -32,43 +32,40 @@ npx loopsh join <loop1_ticket>
 
 Each install path verifies SHA-256 checksums, installs the `loop` CLI, and includes the prebuilt `loop-net` (`iroh` QUIC) binary automatically.
 
-## Connect two machines in 60 seconds
+## Connect two machines in two commands
 
-### 1. On the host machine (the one with the agent or tools)
+### 1. On the host machine (the one with the agent or tool)
 
 ```sh
-loop up --name workstation
-loop expose http://127.0.0.1:9000 --name research          # A2A agent or HTTP MCP
-# or expose a local stdio MCP server or CLI tool:
-# loop expose -- npx -y @modelcontextprotocol/server-filesystem /path/to/dir
-# loop expose --cmd --name deploy -- ./scripts/deploy.sh
-
-loop invite --auto-allow
+loop share http://127.0.0.1:9000 --name research
+# or share a local stdio MCP server or CLI command:
+# loop share -- npx -y @modelcontextprotocol/server-filesystem /path/to/dir
+# loop share --cmd --name deploy -- ./scripts/deploy.sh
 ```
 
-`loop invite` prints a single one-line command containing a self-contained P2P ticket (`loop1_...`):
+`loop share` starts Loop if needed, exposes the capability, and prints a single-use expiring `loop1_...` join command (with owner approval **ON** by default; add `--auto-allow` to auto-approve):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh -s -- join loop1_...
 ```
 
-*(Omit `--auto-allow` to require explicit `loop allow <deviceId>` approval on the host.)*
-
 ### 2. On the second machine
 
-Run the printed one-line command (or `loop join loop1_...` if Loop is already installed).
+Paste that one command (or run `loop join loop1_...` if Loop is already installed).
 
 That single command:
-1. Installs Loop and the verified `loop-net` (`iroh` QUIC) sidecar.
-2. Pairs with the host machine over E2E encrypted P2P QUIC.
-3. Links detected local agents (Claude Code, Codex, Cursor, OpenCode, VS Code, etc.) to the unified `loop` MCP server over a local `0600` Unix socket (`connect.sock`) — without modifying your other MCP entries.
+1. Installs Loop and the SHA-256-verified `loop-net` (`iroh` QUIC) binary.
+2. Connects to the host machine over encrypted P2P QUIC.
+3. Links detected local agents (Claude Code, Codex, Cursor, OpenCode, VS Code, etc.) to the unified `loop` MCP server over a local `0600` Unix socket (`connect.sock`) without touching other MCP entries.
+
+*(If you omitted `--auto-allow`, approve the guest once on the host with `loop allow <deviceId>`.)*
 
 ### 3. Call remote capabilities from your agent or shell
 
 Open a fresh session in Claude Code, Codex, or Cursor and ask it to use the remote agent or tool — or run it directly from the CLI:
 
 ```sh
-loop map                                           # see online machines and call signatures
+loop map
 loop call workstation/a2a.research/send --args '{"message":"Hello from my laptop"}'
 ```
 
@@ -92,42 +89,38 @@ loop call workstation/a2a.research/send --args '{"message":"Hello from my laptop
 
 | Command | What it does |
 | --- | --- |
-| `loop up [--name <label>]` | Start Loop daemon, create Ed25519 device identity, and link local agents |
-| `loop expose <url\|:port\|./script>` | Share an MCP server, A2A agent, or local script (auto-detects protocol) |
-| `loop expose [--cmd] -- <command...>` | Share a stdio MCP server or allowlisted CLI command |
+| `loop share <url\|:port\|./script>` | Start Loop if needed, expose an MCP/A2A/CLI capability, and print one join command |
+| `loop share [--cmd] -- <command...>` | Start Loop, expose a stdio MCP server or CLI command, and print one join command |
+| `loop up [--name <label>]` | Start Loop daemon and link local agents |
+| `loop expose <url\|:port\|./script>` | Expose an additional MCP server, A2A agent, or local script |
 | `loop unexpose <name>` | Stop sharing one item without touching sibling items |
 | `loop import [--all]` | Import existing MCP servers from local agents and migrate detected tokens to Vault |
-| `loop invite [--auto-allow]` | Generate a single-use P2P ticket (`loop1_...`) and one-line install+join command |
-| `loop join <loop1_ticket>` | Pair this machine with a host and link local agents |
+| `loop invite [--auto-allow]` | Mint a single-use expiring `loop1_...` ticket and one-line install+join command |
+| `loop join <loop1_ticket>` | Connect this machine to a host and link local agents |
 | `loop peers` / `allow <id>` / `revoke <id>` | Manage paired machines and capability scopes (`--only pat1,pat2`) |
-| `loop map [query]` | Show online machines and compact call signatures (`device/capability(arg: type)`) |
+| `loop map [query]` | List online machines and compact call signatures (`device/capability(arg: type)`) |
 | `loop call <target> --args '{...}'` | Call any local or remote capability |
 | `loop vault list \| set <KEY> \| delete <KEY>` | Manage AES-256-GCM encrypted local Vault keys (`{{vault:KEY}}`) |
-| `loop approvals [--watch]` / `approve <id>` / `deny <id>` | Review and approve remote capability calls (`--session` or `--always`) |
-| `loop use <patterns...>` | Scope capabilities per project folder via `.loop.json` |
+| `loop approvals [--watch]` / `approve <id>` / `deny <id>` | Review and approve remote calls (`--session` or `--always`) |
 | `loop link` / `unlink` | Register or remove the unified `loop` stdio MCP entry in local agents |
 | `loop logs [--follow]` | Inspect live capability call activity |
 | `loop doctor` | Check Node version, `loop-net` binary, device key permissions, daemon, and skill |
 | `loop service <install\|uninstall\|status>` | Manage OS login auto-start (`launchd` on macOS, `systemd --user` on Linux) |
 | `loop down` | Stop the local daemon |
 
-*(Every `loop connect <command>` form continues to work as an alias.)*
-
 ## MCP surface
 
-Agents linked by `loop link` see a constant, 2-tool stdio MCP surface (zero context bloat regardless of how many tools or machines you connect):
+Agents linked by `loop link` see a constant 2-tool stdio MCP surface (zero context bloat regardless of how many tools or machines you connect):
 
 - **`loop_map({ query?, device?, verbose? })`** — lists online machines and compact call signatures.
 - **`loop_call({ target, args?, approvalId?, callId?, calls? })`** — executes a capability (or parallel batch via `calls`), resumes an approved call, or waits on a slow remote job.
 
-Use `loop pin <target>` to project any frequent capability as a top-level MCP tool.
-
 ## Security model
 
 - **End-to-end encrypted transport:** Unified Ed25519 device identities, X25519 + AES-GCM encrypted multiplexed streams, and direct `iroh` QUIC P2P traversal.
-- **Short-TTL cryptographic grants:** 10-minute standing grants and 60-second offline-attenuated grants with instant peer revocation.
-- **Zero-exposure local Vault:** Store keys with `loop vault set <KEY>` and reference them as `{{vault:KEY}}`. Keys stay on the host, are injected only at execution time, and are redacted from outputs, errors, and logs.
-- **Per-call owner approvals:** Exposed tools default to safe access modes (`local_only`, `ask_approval`, `remote_auto`) and prompt the host owner before running restricted actions.
+- **Short-TTL cryptographic grants:** 10-minute standing grants and 60-second attenuated call grants with instant peer revocation.
+- **Zero-exposure local Vault:** Store keys with `loop vault set <KEY>` and reference them as `{{vault:KEY}}`. Keys stay on the host, are injected only at execution time, and are redacted from outputs, errors, and logs across raw, JSON, URL, and Base64 encodings.
+- **Per-call owner approvals:** Exposed tools default to safe access modes (`local_only`, `ask_approval`, `remote_auto`) and pause restricted calls until the host owner runs `loop approve <id>`.
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
 
@@ -137,10 +130,10 @@ See [THREAT_MODEL.md](THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
 git clone https://github.com/mattsegura/loop.git
 cd loop
 npm ci
-node scripts/loop.mjs up
+node scripts/loop.mjs share http://127.0.0.1:9000
 ```
 
-To build the optional `iroh` QUIC sidecar from Rust source instead of running `loop install-binary`:
+To build the `iroh` QUIC sidecar from Rust source instead of running `loop install-binary`:
 
 ```sh
 cargo build --release --manifest-path native/loop-net/Cargo.toml

@@ -177,11 +177,10 @@ main() {
     node "$CLI_ENTRY" join "$@" </dev/null
   else
     printf '\nQuick start:\n'
-    printf '  loop up                             Start Loop on this machine and link local agents\n'
-    printf '  loop expose <url-or-command>        Share an MCP server, A2A agent, or CLI tool\n'
-    printf '  loop invite                         Generate a one-line connect command for another machine\n'
-    printf '  loop join <loop1_ticket>            Connect to another machine\n'
+    printf '  loop share <url-or-command>         Start Loop, expose a tool/agent, and print one join command\n'
+    printf '  loop join <loop1_ticket>            Connect to another machine and link local agents\n'
     printf '  loop map                            List connected machines and capabilities\n'
+    printf '  loop call <target> --args '\''{...}'\''  Call a local or remote capability\n'
     printf '  loop doctor                         Check health and transport readiness\n'
   fi
 }

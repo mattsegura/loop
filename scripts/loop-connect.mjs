@@ -22,38 +22,23 @@ import {
 import { discoverLocalImports, extractSecretsForVault, resolveExposeSpec } from '../lib/connect/expose.mjs';
 import { decodeInviteTicket, findIrohSidecarBinary, isInviteTicket } from '../lib/connect/loop-net.mjs';
 import { corePaths, coreSocketRequest, defaultCoreDir, runCoreMcpStdio } from '../lib/connect/runtime.mjs';
-import {
-  resolveFolderScope,
-  updateProjectScopeFile,
-  writeOperatorScope,
-} from '../lib/connect/scopes.mjs';
 import { connectServiceStatus, installConnectService, uninstallConnectService } from '../lib/connect/service.mjs';
 
 const DAEMON_RUNNER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../lib/connect/daemon-runner.mjs');
 
 export const CONNECT_SUBCOMMANDS = Object.freeze(new Set([
+  'share',
   'up',
   'join',
   'invite',
   'peers',
   'allow',
   'revoke',
-  'rotate-key',
-  'metrics',
   'service',
   'expose',
   'unexpose',
   'import',
-  'use',
-  'install',
-  'addons',
-  'reload',
-  'remove',
-  'pin',
-  'unpin',
-  'pins',
   'map',
-  'discover',
   'call',
   'logs',
   'activity',
@@ -73,10 +58,12 @@ export const CONNECT_SUBCOMMANDS = Object.freeze(new Set([
 
 function helpText(builtins = []) {
   return [
-    'Loop — Tailscale connects machines. Loop connects capabilities.',
-    'Peer-to-peer E2E encrypted agent pipe (iroh) + unified MCP + Vault + approvals.',
+    'Loop — Open-source, peer-to-peer capability pipe for AI agents.',
+    'Encrypted iroh QUIC P2P + unified MCP + local Vault + per-call approvals.',
     '',
     'Usage:',
+    '  loop share <url|:port|./script> [--as mcp|a2a|cmd] [--name <label>] [--remote <mode>] [--auto-allow] [--ttl-hours 24] [--no-link] [--dir <dir>] [--json]',
+    '  loop share [--cmd] [--name <label>] [--cwd <dir>] [--remote <mode>] [--auto-allow] -- <command> [args...]',
     '  loop up [--port 8899] [--host 127.0.0.1] [--name <label>] [--auto-allow] [--no-link] [--service] [--transport auto|relay|iroh] [--dir <dir>] [--json]',
     '  loop expose <url|:port|./script> [--as mcp|a2a|cmd] [--name <label>] [--remote <mode>] [--dir <dir>] [--json]',
     '  loop expose [--cmd] [--name <label>] [--cwd <dir>] [--remote <mode>] -- <command> [args...]',
@@ -86,14 +73,9 @@ function helpText(builtins = []) {
     '  loop peers [--dir <dir>] [--json]',
     '  loop allow <deviceId> [--only pat1,pat2] [--peers id1,id2] [--dir <dir>] [--json]',
     '  loop revoke <deviceId> [--dir <dir>] [--json]',
-    '  loop map [query] [--device <peer>] [--verbose] [--no-scope] [--dir <dir>] [--json]',
-    '  loop discover [query] [--dir <dir>] [--json]',
-    '  loop call <target> [--device <peer>] [--args \'{...}\'] [--approval <id>] [--wait <ms>] [--call-id <id>] [--no-scope] [--dir <dir>] [--json]',
+    '  loop map [query] [--device <peer>] [--verbose] [--dir <dir>] [--json]',
+    '  loop call <target> [--device <peer>] [--args \'{...}\'] [--approval <id>] [--wait <ms>] [--call-id <id>] [--dir <dir>] [--json]',
     '  loop import [name...] [--all] [--dir <dir>] [--json]',
-    '  loop use [pattern...] [--deny <pat>] [--pin <target>] [--replace] [--lock] [--clear] [--dir <dir>] [--json]',
-    '  loop pin <target> [--name <toolName>] [--dir <dir>] [--json]',
-    '  loop unpin <target> [--dir <dir>] [--json]',
-    '  loop pins [--dir <dir>] [--json]',
     '  loop vault list | set <KEY> [--description <text>] | delete <KEY> [--dir <dir>] [--json]',
     '  loop approvals [--watch] | rules | approve <id> [--session|--always] | deny <id> [--dir <dir>] [--json]',
     '  loop logs [--limit 50] [--follow] [--dir <dir>] [--json]',
@@ -104,15 +86,11 @@ function helpText(builtins = []) {
     '  loop doctor [--dir <dir>] [--json]',
     '  loop install-binary [--release <tag>] [--base-url <url>] [--json]',
     '  loop service <install|uninstall|status> [--dir <dir>] [--json]',
-    '  loop rotate-key [--dir <dir>] [--json]',
-    '  loop metrics [--dir <dir>] [--json]',
-    '  loop addons | reload <adapterId> | remove <adapterId> [--dir <dir>] [--json]',
     '  loop down [--dir <dir>] [--json]',
     '  loop version',
     '',
-    'Agent linking (automatic on up and join; --no-link skips it):',
-    `  Registers one unified '${CONNECT_SERVER_NAME}' stdio MCP server (loop_map + loop_call) and prunes stale legacy duplicates (loop-connect, agentmesh, loop-mesh).`,
-    '  Note: `loop connect <command>` is kept as an alias for all commands.',
+    'Agent linking (automatic on share, up, and join; --no-link skips it):',
+    `  Registers one unified '${CONNECT_SERVER_NAME}' stdio MCP server (loop_map + loop_call).`,
     '',
     ...(builtins.length
       ? ['Built-in adapters:', ...builtins.map((b) => `  ${b.id.padEnd(10)} ${b.description}`)]
@@ -530,23 +508,6 @@ export async function runLoopConnectCli(argv = process.argv.slice(2)) {
     );
   }
 
-  if (sub === 'rotate-key') {
-    const res = await coreSocketRequest(paths.socketPath, 'POST', '/rotate-key', {});
-    return emit(
-      res,
-      [
-        `Rotated Control Plane Ed25519 signing key (new fingerprint: ${res.issuerFingerprint}).`,
-        `Trusted keys in overlap window: ${res.activeKeys}. Fresh standing grants pushed to online peers.`,
-      ],
-      flags,
-    );
-  }
-
-  if (sub === 'metrics') {
-    const res = await coreSocketRequest(paths.socketPath, 'GET', '/metrics');
-    return emit(res, [JSON.stringify(res, null, 2)], flags);
-  }
-
   if (sub === 'service') {
     const action = rest[0] || 'status';
     if (action === 'install') {
@@ -607,31 +568,22 @@ export async function runLoopConnectCli(argv = process.argv.slice(2)) {
   if (sub === 'doctor') {
     const res = await diagnoseLoopConnect({ connectDir });
     const extraChecks = [];
-    // Add live add-on health check + active folder scope when daemon is running.
+    // Add live adapter health check when daemon is running.
     try {
       const hc = await coreSocketRequest(paths.socketPath, 'POST', '/health-check', {}, { timeoutMs: 5000 });
       const bad = (hc.services || []).filter((s) => s.status !== 'ready');
       extraChecks.push(
         bad.length === 0
-          ? { status: 'pass', label: 'Add-on health', detail: `${(hc.services || []).length} service(s) healthy` }
+          ? { status: 'pass', label: 'Adapter health', detail: `${(hc.services || []).length} service(s) healthy` }
           : {
             status: 'warn',
-            label: 'Add-on health',
+            label: 'Adapter health',
             detail: bad.map((s) => `${s.id} (${s.status}${s.lastHealthError ? `: ${s.lastHealthError}` : ''})`).join('; '),
-            fix: 'Check upstream URLs or run: loop reload <adapterId>',
+            fix: 'Check upstream URLs or re-run: loop expose <target>',
           },
       );
     } catch {
       // Daemon already reported by diagnoseLoopConnect
-    }
-    const folderScope = await resolveFolderScope({ cwd: process.cwd(), connectDir });
-    if (folderScope) {
-      extraChecks.push({
-        status: folderScope.parseError ? 'fail' : 'pass',
-        label: 'Folder scope',
-        detail: folderScope.parseError || `${folderScope.source} (${folderScope.file}) allow=[${(folderScope.allow || []).join(', ') || '*'}]`,
-        ...(folderScope.parseError ? { fix: 'Fix JSON syntax or run: loop use --clear' } : {}),
-      });
     }
     const allChecks = [...res.checks, ...extraChecks];
     const summary = {
@@ -712,6 +664,81 @@ export async function runLoopConnectCli(argv = process.argv.slice(2)) {
     );
   }
 
+  if (sub === 'share') {
+    const spec = await resolveExposeSpec({
+      target: rest[0] || '',
+      command: flags.passthrough,
+      as: flags.cmd ? 'cmd' : flags.as,
+      name: flags.name,
+      description: flags.description,
+      remoteAccess: flags.remote,
+      cwd: flags.cwd,
+    });
+    const ttlHours = Number.isFinite(flags.ttlHours) ? flags.ttlHours : 24;
+    const maxUses = flags.maxUses || 1;
+    let alive = await coreSocketRequest(paths.socketPath, 'GET', '/status', null, { timeoutMs: 800 }).catch(() => null);
+    let linked = null;
+    if (!alive) {
+      await spawnConnectDaemon(connectDir, [
+        '--port', String(flags.port || 8899),
+        '--host', flags.host || '127.0.0.1',
+        '--name', os.hostname(),
+        '--transport', flags.transport,
+        ...(flags.autoAllow ? ['--auto-allow'] : []),
+      ]);
+      alive = await coreSocketRequest(paths.socketPath, 'GET', '/status');
+      linked = await linkOnboardingClients(connectDir, flags);
+    }
+    const exposed = await coreSocketRequest(paths.socketPath, 'POST', '/addons/install', {
+      source: spec.source,
+      config: spec.config,
+      ...(spec.remoteAccess ? { remoteAccess: spec.remoteAccess } : {}),
+    });
+    const invite = await coreSocketRequest(paths.socketPath, 'POST', '/invite', {
+      autoAllow: flags.autoAllow,
+      ttlMs: Math.round(ttlHours * 3600 * 1000),
+      maxUses,
+      remoteInvite: true,
+      publicUrl: flags.publicUrl,
+      insecure: flags.insecure,
+    });
+    const ticketJoinCmd = invite.ticket ? `loop join ${invite.ticket}` : null;
+    const address = invite.httpJoinUrl ? new URL(invite.httpJoinUrl) : null;
+    const httpJoinCmd = address
+      ? `loop join ${address.origin} --code ${invite.code}${address.protocol === 'http:' ? ' --insecure' : ''}`
+      : null;
+    const joinCommand = ticketJoinCmd || httpJoinCmd;
+    const installAndJoinCommand = invite.ticket
+      ? `curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh -s -- join ${invite.ticket}`
+      : null;
+    const out = {
+      ok: true,
+      detectedAs: spec.detectedAs,
+      summary: spec.summary,
+      capabilities: exposed.capabilities,
+      invite: { ...invite, joinCommand, httpJoinCommand: httpJoinCmd, ...(installAndJoinCommand ? { installAndJoinCommand } : {}) },
+      ...(linked ? { link: linked } : {}),
+    };
+    return emit(
+      out,
+      [
+        `Shared via "${exposed.addon.id}" (${spec.detectedAs}):`,
+        `  ${spec.summary}`,
+        `  Capabilities: ${exposed.capabilities.join(', ') || '(none)'}`,
+        ...onboardingLinkLines(linked),
+        '',
+        ...(installAndJoinCommand
+          ? ['Run this one command on the second machine:', `  ${installAndJoinCommand}`, `If Loop is already installed: ${joinCommand}`]
+          : ['Run this on the second machine:', `  ${joinCommand}`]),
+        `Ticket: ${maxUses === 1 ? 'single-use' : `${maxUses} uses`}, expires in ${ttlHours}h.`,
+        ...(invite.autoAllow
+          ? ['Auto-allow enabled for this invite.']
+          : ['Owner approval is ON: after the guest joins, run `loop allow <deviceId>` on this machine.']),
+      ],
+      flags,
+    );
+  }
+
   if (sub === 'expose') {
     const spec = await resolveExposeSpec({
       target: rest[0] || '',
@@ -760,73 +787,6 @@ export async function runLoopConnectCli(argv = process.argv.slice(2)) {
         res.addonRemoved
           ? `Unexposed "${targetName}" and removed empty add-on "${res.addonId}".`
           : `Unexposed "${targetName}" from "${res.addonId}" (${res.remaining} remaining; capabilities: ${res.capabilities.join(', ') || '(none)'}).`,
-      ],
-      flags,
-    );
-  }
-
-  if (sub === 'use') {
-    const cwd = flags.cwd ? path.resolve(flags.cwd) : process.cwd();
-    const hasEdits = rest.length > 0 || flags.denyPatterns.length > 0 || flags.pinTargets.length > 0 || flags.clear;
-
-    if (!hasEdits) {
-      const scope = await resolveFolderScope({ cwd, connectDir });
-      if (!scope) {
-        return emit(
-          { ok: true, cwd, scope: null },
-          [
-            `No folder scope active for ${cwd} (full global access).`,
-            'Scope this folder with: loop use <pattern...> [--pin <target>] [--lock]',
-          ],
-          flags,
-        );
-      }
-      return emit(
-        { ok: true, cwd, scope },
-        [
-          `Active folder scope for ${cwd} (${scope.source}):`,
-          `  File:  ${scope.files.join(', ')}`,
-          `  Allow: ${(scope.allow || []).join(', ') || '*'}`,
-          ...(scope.deny?.length ? [`  Deny:  ${scope.deny.join(', ')}`] : []),
-          ...(scope.pin?.length ? [`  Pin:   ${scope.pin.join(', ')}`] : []),
-        ],
-        flags,
-      );
-    }
-
-    if (flags.lock) {
-      const nextObj = flags.clear
-        ? null
-        : {
-          ...(rest.length > 0 ? { allow: rest } : {}),
-          ...(flags.denyPatterns.length > 0 ? { deny: flags.denyPatterns } : {}),
-          ...(flags.pinTargets.length > 0 ? { pin: flags.pinTargets } : {}),
-        };
-      const saved = await writeOperatorScope(connectDir, cwd, nextObj);
-      return emit(
-        { ok: true, locked: true, ...saved },
-        [
-          flags.clear
-            ? `Cleared operator-locked scope for ${saved.dir} (${saved.file}).`
-            : `Locked operator scope for ${saved.dir} in ${saved.file} (cannot be widened by repo .loop.json).`,
-        ],
-        flags,
-      );
-    }
-
-    const updated = await updateProjectScopeFile(cwd, {
-      allow: rest.length > 0 ? rest : null,
-      deny: flags.denyPatterns.length > 0 ? flags.denyPatterns : null,
-      pin: flags.pinTargets.length > 0 ? flags.pinTargets : null,
-      replace: flags.replace,
-      clear: flags.clear,
-    });
-    return emit(
-      { ok: true, locked: false, ...updated },
-      [
-        updated.cleared
-          ? `Removed ${updated.file} (folder now has full global access unless locked in scopes.json).`
-          : `Updated ${updated.file}:\n${JSON.stringify(updated.scope, null, 2)}`,
       ],
       flags,
     );
@@ -912,48 +872,6 @@ export async function runLoopConnectCli(argv = process.argv.slice(2)) {
     );
   }
 
-  if (sub === 'pin') {
-    const target = rest[0];
-    if (!target) throw new Error('Usage: loop pin <target> [--name <toolName>]');
-    const res = await coreSocketRequest(paths.socketPath, 'POST', '/pins', {
-      target,
-      ...(flags.name ? { toolName: flags.name } : {}),
-    });
-    return emit(
-      res,
-      [
-        `Pinned "${res.pin.target}"${res.pin.toolName ? ` as MCP tool "${res.pin.toolName}"` : ''}.`,
-        'New MCP sessions will expose it directly alongside loop_map and loop_call (prompt-cache stable).',
-      ],
-      flags,
-    );
-  }
-
-  if (sub === 'unpin') {
-    const target = rest[0];
-    if (!target) throw new Error('Usage: loop unpin <target>');
-    const res = await coreSocketRequest(paths.socketPath, 'DELETE', `/pins/${encodeURIComponent(target)}`);
-    return emit(
-      res,
-      [res.removed ? `Unpinned "${target}".` : `Pin "${target}" was not found.`],
-      flags,
-    );
-  }
-
-  if (sub === 'pins') {
-    const qs = new URLSearchParams();
-    if (!flags.noScope) qs.set('cwd', flags.cwd ? path.resolve(flags.cwd) : process.cwd());
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    const res = await coreSocketRequest(paths.socketPath, 'GET', `/pins${suffix}`);
-    return emit(
-      res,
-      res.pins.length
-        ? res.pins.map((p) => `  ${p.target.padEnd(36)} ${p.toolName ? `tool=${p.toolName}` : ''}`)
-        : ['No capabilities pinned (MCP exposes only loop_map + loop_call). Pin one with: loop pin <target>'],
-      flags,
-    );
-  }
-
   if (sub === 'peers') {
     const res = await coreSocketRequest(paths.socketPath, 'GET', '/peers');
     return emit(
@@ -991,90 +909,15 @@ export async function runLoopConnectCli(argv = process.argv.slice(2)) {
     );
   }
 
-  if (sub === 'addons') {
-    const res = await coreSocketRequest(paths.socketPath, 'GET', '/addons');
-    return emit(
-      res,
-      [
-        'Installed add-ons:',
-        ...(res.addons.length
-          ? res.addons.map((a) => `  ${a.id.padEnd(12)} ${a.remoteAccess.padEnd(13)} ${a.isolated ? 'isolated  ' : 'built-in  '} capabilities=${a.capabilities.length}`)
-          : ['  (none)']),
-        '',
-        'Available built-in add-ons:',
-        ...res.availableBuiltins.map(
-          (b) => `  ${b.id.padEnd(12)} ${b.installed ? '[installed] ' : '            '}${b.description}`,
-        ),
-      ],
-      flags,
-    );
-  }
-
-  if (sub === 'install') {
-    const source = rest[0];
-    if (!source) {
-      throw new Error('Usage: loop install <mcp|a2a|cmd> [--config \'{...}\']');
-    }
-    const config = parseJsonFlag(flags.config, '--config');
-    const res = await coreSocketRequest(paths.socketPath, 'POST', '/addons/install', {
-      source,
-      ...(config ? { config } : {}),
-      ...(flags.remote ? { remoteAccess: flags.remote } : {}),
-    });
-    return emit(
-      res,
-      [
-        `Enabled adapter "${res.addon.id}" (${res.addon.remoteAccess}).`,
-        `  Services:     ${res.services.join(', ') || '(none)'}`,
-        `  Capabilities: ${res.capabilities.join(', ') || '(none)'}`,
-        'Live immediately across all paired machines — no agent restart needed.',
-      ],
-      flags,
-    );
-  }
-
-  if (sub === 'reload') {
-    const addonId = rest[0];
-    if (!addonId) throw new Error('Usage: loop reload <adapterId> [--config \'{...}\']');
-    const config = parseJsonFlag(flags.config, '--config');
-    const res = await coreSocketRequest(paths.socketPath, 'POST', `/addons/${encodeURIComponent(addonId)}/reload`, {
-      ...(config ? { config } : {}),
-      ...(flags.remote ? { remoteAccess: flags.remote } : {}),
-    });
-    return emit(res, [`Hot-reloaded adapter "${res.addon.id}".`], flags);
-  }
-
-  if (sub === 'remove') {
-    const addonId = rest[0];
-    if (!addonId) throw new Error('Usage: loop remove <adapterId>');
-    const res = await coreSocketRequest(paths.socketPath, 'DELETE', `/addons/${encodeURIComponent(addonId)}`);
-    return emit(res, [`Removed adapter "${addonId}" and withdrew its services from all peers.`], flags);
-  }
-
   if (sub === 'map') {
     const qs = new URLSearchParams();
     const q = rest.join(' ').trim();
     if (q) qs.set('q', q);
     if (flags.device) qs.set('device', flags.device);
     if (flags.verbose) qs.set('verbose', '1');
-    if (!flags.noScope) qs.set('cwd', flags.cwd ? path.resolve(flags.cwd) : process.cwd());
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     const res = await coreSocketRequest(paths.socketPath, 'GET', `/map${suffix}`);
     return emit(res, [res.text], flags);
-  }
-
-  if (sub === 'discover') {
-    const q = encodeURIComponent(rest.join(' '));
-    const res = await coreSocketRequest(paths.socketPath, 'GET', `/discover?q=${q}`);
-    return emit(
-      res,
-      res.items.length
-        ? res.items.map(
-          (i) => `  ${i.capabilityId.padEnd(28)} [${i.location}:${i.deviceName}] (${i.remoteAccess}) ${i.summary}`,
-        )
-        : ['No capabilities matched. Share a tool or agent with: loop expose <url-or-command>'],
-      flags,
-    );
   }
 
   if (sub === 'call') {

@@ -2,6 +2,21 @@
 
 Every release of Loop Core.
 
+## v3.0.0 · One-command `loop share` and first-principles slimdown
+
+_2026-12-11_
+
+Added one-command `loop share`, removed ~10,000 lines of leftover gateway, SQLite, and Hermes code, and trimmed duplicate CLI verbs down to the core loop.
+
+### New
+
+- One-command `loop share`. Run `loop share <url-or-command>` on the host to start Loop if needed, expose the capability, and print one single-use expiring join command with owner approval on by default.
+
+### Improved
+
+- Cut ~10,000 lines and removed SQLite and `yaml` dependencies. Replaced leftover gateway policy, vault, installer, and Hermes code with focused local modules while keeping full AES-256-GCM `vault.json` compatibility and multi-encoding secret redaction. Loop now ships with only two npm dependencies.
+- Simpler CLI surface. Removed duplicate and extra verbs (`discover`, `install`, `addons`, `reload`, `remove`, `pin`, `unpin`, `pins`, `use`, `metrics`, `rotate-key`) in favor of `share`, `expose`, `unexpose`, `map`, and `call`.
+
 ## v2.0.1 · Prebuilt loop-net binaries, Homebrew tap, and loopsh npm package
 
 _2026-12-11_

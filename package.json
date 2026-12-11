@@ -1,6 +1,6 @@
 {
   "name": "loopsh",
-  "version": "2.0.1",
+  "version": "3.0.0",
   "description": "Open-source, peer-to-peer CLI and MCP capability pipe for AI agents — no VPN, no account, no vendor lock-in.",
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/mattsegura/loop",
@@ -50,7 +50,6 @@
   },
   "dependencies": {
     "@a2a-js/sdk": "1.3.0",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "yaml": "^2.9.1"
+    "@modelcontextprotocol/sdk": "^1.32.2"
   }
 }
