@@ -1,6 +1,6 @@
 [package]
 name = "loop-pipe"
-version = "4.1.0"
+version = "4.1.1"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Standalone pure-Rust encrypted P2P capability pipe, default-deny command/port/stdio whitelist, and generic process hooks powered by iroh QUIC."

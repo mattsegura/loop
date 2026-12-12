@@ -2,6 +2,16 @@
 
 Every release of Loop Core.
 
+## v4.1.1 · Account sign-in (`loop login`) and unified installer
+
+_2026-12-12_
+
+Sign in with one command to connect this computer, its personal Loop tools and your agents to your Loop account.
+
+- Run `loop login` to sign in and make personal device tools available to your signed-in agents on any computer.
+- `loop --json map` now includes `loopSide` and `shareMode` so your signed-in personal agents can discover and call exposed commands, pipes and tunnels while keeping `shell` private.
+- The installer now sets up the `loop-cloud` sign-in companion alongside `loop` when Node.js 22.13+ is available, without replacing the standalone `loop` binary.
+
 ## v4.1.0 · Terminal dashboard, built-in MCP and device networks
 
 _2026-12-12_

@@ -1,14 +1,17 @@
 #!/bin/sh
-# Loop Core installer for macOS and Linux (zero Node.js dependency).
+# Loop installer for macOS and Linux.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/mattsegura/loop/main/install.sh | sh -s -- join <loop1_ticket>
+#   curl -fsSL https://useloop.sh/install | sh
+#   curl -fsSL https://useloop.sh/install | sh -s -- login
+#   curl -fsSL https://useloop.sh/install | sh -s -- join <loop1_ticket>
 #
 # Environment variables:
-#   LOOP_REPO       GitHub repository (default: mattsegura/loop)
-#   LOOP_RELEASE    Release tag or "latest" (default: latest)
-#   LOOP_BIN_DIR    Install directory (default: $HOME/.local/bin)
+#   LOOP_REPO          GitHub repository (default: mattsegura/loop)
+#   LOOP_RELEASE       Release tag or "latest" (default: latest)
+#   LOOP_ORIGIN        Account server origin for loop login companion (default: https://useloop.sh)
+#   LOOP_BIN_DIR       Install directory (default: $HOME/.local/bin)
+#   LOOP_NO_COMPANION  Set to 1 to skip installing the loop-cloud sign-in companion
 set -eu
 
 TMP=""
@@ -69,6 +72,10 @@ detect_artifact() {
 main() {
   LOOP_REPO="${LOOP_REPO:-mattsegura/loop}"
   LOOP_RELEASE="${LOOP_RELEASE:-latest}"
+  LOOP_ORIGIN="${LOOP_ORIGIN:-https://useloop.sh}"
+  while [ "${LOOP_ORIGIN%/}" != "$LOOP_ORIGIN" ]; do
+    LOOP_ORIGIN="${LOOP_ORIGIN%/}"
+  done
   LOOP_BIN_DIR="${LOOP_BIN_DIR:-$HOME/.local/bin}"
 
   need_cmd curl
@@ -124,6 +131,27 @@ main() {
     fi
   done
 
+  # Install the Loop sign-in companion (loop-cloud) alongside loop when Node.js >= 22.13 is available.
+  # Never fails the standalone Loop install if Node.js is absent or offline.
+  COMPANION_READY=0
+  if [ "${LOOP_NO_COMPANION:-0}" != "1" ]; then
+    if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+      if node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=13)?0:1);' </dev/null 2>/dev/null; then
+        printf 'Installing Loop sign-in companion...\n'
+        if curl --proto '=https' --tlsv1.2 -fsSL "${LOOP_ORIGIN}/install.sh" -o "${TMP}/install-companion.sh" </dev/null 2>/dev/null \
+          && LOOP_ORIGIN="$LOOP_ORIGIN" LOOP_BIN_DIR="$LOOP_BIN_DIR" LOOP_COMPANION_ONLY=1 sh "${TMP}/install-companion.sh" </dev/null; then
+          COMPANION_READY=1
+        else
+          printf 'Note: could not install the Loop sign-in companion right now. Local Loop works now; retry with:\n  curl -fsSL %s/install.sh | LOOP_COMPANION_ONLY=1 sh\n' "$LOOP_ORIGIN" >&2
+        fi
+      else
+        printf 'Note: Node.js 22.13+ is needed for "loop login" account sign-in (found %s). Local Loop works now.\n' "$(node -v 2>/dev/null || printf 'older')" >&2
+      fi
+    else
+      printf 'Note: install Node.js 22.13+ to enable "loop login" account sign-in. Local Loop works now.\n' >&2
+    fi
+  fi
+
   case ":${PATH}:" in
     *":${LOOP_BIN_DIR}:"*) ;;
     *)
@@ -133,6 +161,10 @@ main() {
 
   if [ "$#" -gt 0 ]; then
     exec "${LOOP_BIN_DIR}/loop" "$@"
+  fi
+
+  if [ "$COMPANION_READY" = "1" ]; then
+    printf '\nNext: run "loop login" to sign in and connect this computer and your agents.\n'
   fi
 }
 

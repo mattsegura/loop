@@ -493,6 +493,8 @@ pub struct MapMachine {
     pub name: String,
     pub device_id: String,
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_side: Option<String>,
     pub online: bool,
     #[serde(default)]
     pub availability: String,
@@ -503,6 +505,8 @@ pub struct MapMachine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapTargetEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_mode: Option<String>,
     #[serde(default)]
     pub capability: crate::capability::Capability,
     pub target: String,

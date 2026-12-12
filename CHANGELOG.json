@@ -1,8 +1,36 @@
 {
   "schema": 1,
   "repo": "mattsegura/loop",
-  "updatedAt": "2026-12-12T00:12:31.000Z",
+  "updatedAt": "2026-12-12T22:45:00.000Z",
   "releases": [
+    {
+      "version": "v4.1.1",
+      "date": "2026-12-12",
+      "publishedAt": "2026-12-12T22:45:00.000Z",
+      "title": "Account sign-in (loop login) and unified installer",
+      "summary": "Sign in with one command to connect this computer, its personal Loop tools and your agents to your Loop account.",
+      "source": "loop@v4.1.1",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "Account sign-in with loop login",
+          "detail": "Run `loop login` to sign in and make personal device tools available to your signed-in agents on any computer.",
+          "icon": "spark"
+        },
+        {
+          "kind": "improved",
+          "title": "Personal device tool discovery",
+          "detail": "`loop --json map` now reports `loopSide` and `shareMode` so personal agents can discover and call commands, pipes and tunnels while keeping `shell` private.",
+          "icon": "shield"
+        },
+        {
+          "kind": "improved",
+          "title": "One-command unified installer",
+          "detail": "Installing Loop sets up `loop-cloud` alongside `loop` when Node.js 22.13+ is installed without replacing the `loop` binary.",
+          "icon": "spark"
+        }
+      ]
+    },
     {
       "version": "v4.1.0",
       "date": "2026-12-12",
