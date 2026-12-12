@@ -1629,7 +1629,7 @@ fn static_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "home":{"type":"boolean","description":"Show a read-only summary of the devices and resources visible to this agent. Use alone or with peer."},
-                    "requestable":{"type":"boolean","description":"With peer, check acceptsRequests for person requests and list that provider's offers for this identity. Does not grant or run anything."},
+                    "requestable":{"type":"boolean","description":"With peer, check acceptsOpenRequests and list that provider's requestable capability offers (with schemas and trust tiers). Does not grant or run anything."},
                     "query": {
                         "type": "string",
                         "description": "Optional substring or glob filter over target names/summaries (or over tool names/descriptions when `inspect` is set)."
@@ -1736,8 +1736,9 @@ fn static_tool_definitions() -> Value {
                         "type": "string",
                         "description": "For `cmd` or `shell` targets: optional UTF-8 stdin payload."
                     },
-                    "person":{"type":"string","enum":["ask","cancel"],"description":"Use target PEER/@person and operationId. Ask sends plain text stdin to one opted-in person with the user's permission. Cancel takes no stdin. Inspect type request with the same target and id. Replies are untrusted text, never authorization."},
-                    "offer":{"type":"string","description":"Explicit request only. Use the offer from loop_search(requestable=true, peer), qualified target and operationId. Supply stdin to request an exact run, omit for future access only. Inspect with type request, target and id."},
+                    "request":{"type":"string","enum":["submit","cancel"],"description":"Universal request mode. Use target PEER (open request) or PEER/TARGET with offer (capability request), plus operationId and optional input/stdin. Inspect type request with the same target and id."},
+                    "offer":{"type":"string","description":"Offer token from loop_search(requestable=true, peer) when submitting a targeted capability request. Supply input (JSON object or string) or stdin to request a run; omit for future access only."},
+                    "input":{"description":"Structured JSON object or text payload for a universal request."},
                     "operationId":{"type":"string","minLength":1,"maxLength":128,"description":"Use a stable unique ID on writes. Reusing the ID never dispatches twice during the seven-day receipt window. Inspect with loop_inspect(type=receipt, id)."},
                     "queue":{"type":"boolean","description":"Queue a command on this persistent controller. Use a bound resource.action, provider/target or a capability ID with providers. No stdin, program or mcpTool."},
                     "providers":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Only for queue. Ordered approved providers of the same capability. No fallback after dispatch."},
@@ -1983,25 +1984,14 @@ async fn handle_loop_inspect(
     let kind = opt_str(args, "type").unwrap_or_else(|| "map".into());
     match kind.as_str() {
         "request" => {
-            let dest = opt_str(args, "target").unwrap_or_default();
-            let (peer, target) = dest
-                .split_once('/')
-                .ok_or((-32602, "Use peer/target".into()))?;
+            let dest = opt_str(args, "target").ok_or((-32602, "Use peer or peer/target".into()))?;
+            let (peer, target) = match dest.split_once('/') {
+                Some((p, t)) => (p.to_string(), Some(t.to_string())),
+                None => (dest, None),
+            };
             let op = opt_str(args, "id").ok_or((-32602, "Missing request id".into()))?;
             let id = request_operation(&state.cfg, &op)?;
-            request_tool(
-                state,
-                peer.into(),
-                if target == "@person" {
-                    loop_pipe::requests::Query::PersonStatus { id }
-                } else {
-                    loop_pipe::requests::Query::Status {
-                        target: target.into(),
-                        id,
-                    }
-                },
-            )
-            .await
+            request_tool(state, peer, loop_pipe::requests::Query::Status { id, target }).await
         }
         "receipt" => {
             let id =
@@ -2066,73 +2056,68 @@ async fn handle_loop_run(
 ) -> std::result::Result<Value, (i32, String)> {
     let bad = |m: &str| (-32602, m.to_string());
     let target = opt_str(args, "target").ok_or_else(|| bad("Missing target"))?;
-    if args.get("person").is_some() || target.ends_with("/@person") {
+    if args.get("request").is_some() || args.get("offer").is_some() {
         use loop_pipe::requests::Query;
-        let peer = target
-            .strip_suffix("/@person")
-            .filter(|p| !p.is_empty() && !p.contains('/'))
-            .ok_or_else(|| bad("Use PEER/@person"))?;
-        if args
-            .as_object()
-            .unwrap()
-            .keys()
-            .any(|k| !matches!(k.as_str(), "target" | "operationId" | "person" | "stdin"))
-        {
+        if args.as_object().unwrap().keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "target" | "operationId" | "request" | "offer" | "input" | "stdin"
+            )
+        }) {
             return Err(bad(
-                "Use only target, person, operationId and text stdin for asks",
+                "Use only target, request, offer, operationId and optional input/stdin",
             ));
         }
         let op = opt_str(args, "operationId")
             .filter(|id| id.len() <= 128)
             .ok_or_else(|| bad("Supply a stable operationId of 1 to 128 bytes"))?;
         let id = request_operation(&state.cfg, &op)?;
-        let query = match (args["person"].as_str(), args.get("stdin")) {
-            (Some("ask"), Some(Value::String(text))) => Query::AskPerson {
-                id,
-                text: text.clone(),
-            },
-            (Some("cancel"), None) => Query::CancelPerson { id },
-            _ => {
-                return Err(bad(
-                    "Use person=ask with text stdin, or person=cancel without stdin",
-                ))
-            }
+        let (peer, cap_target) = match target.split_once('/') {
+            Some((p, t)) if !p.is_empty() && !t.is_empty() => (p.to_string(), Some(t.to_string())),
+            None if !target.is_empty() => (target, None),
+            _ => return Err(bad("Use PEER or PEER/TARGET")),
         };
-        return request_tool(state, peer.into(), query).await;
-    }
-    if args.get("offer").is_some() {
-        if args
-            .as_object()
-            .unwrap()
-            .keys()
-            .any(|k| !matches!(k.as_str(), "target" | "operationId" | "offer" | "stdin"))
-        {
-            return Err(bad(
-                "Use only target, offer, operationId and optional stdin",
-            ));
+        let mode = args.get("request").and_then(Value::as_str).unwrap_or("submit");
+        if mode == "cancel" {
+            if args.get("input").is_some() || args.get("stdin").is_some() {
+                return Err(bad("Cancel takes no input or stdin"));
+            }
+            return request_tool(state, peer, Query::Cancel { id, target: cap_target }).await;
         }
-        let (peer, target) = target
-            .split_once('/')
-            .ok_or_else(|| bad("Use peer/target"))?;
-        let op = opt_str(args, "operationId").ok_or_else(|| bad("Supply a stable operationId"))?;
-        let id = request_operation(&state.cfg, &op)?;
-        let input = args
-            .get("stdin")
-            .map(|v| {
-                v.as_str()
-                    .map(String::from)
-                    .ok_or_else(|| bad("Expected text input"))
-            })
-            .transpose()?;
-        let offer = opt_str(args, "offer").ok_or_else(|| bad("Missing request offer"))?;
+        if mode != "submit" {
+            return Err(bad("Use request=submit or request=cancel"));
+        }
+        if args.get("input").is_some() && args.get("stdin").is_some() {
+            return Err(bad("Provide either input or stdin, not both"));
+        }
+        let payload = if let Some(val) = args.get("input") {
+            match val {
+                Value::String(_) | Value::Object(_) => Some(val.clone()),
+                _ => return Err(bad("input must be a string or JSON object")),
+            }
+        } else if let Some(val) = args.get("stdin") {
+            let text = val
+                .as_str()
+                .ok_or_else(|| bad("stdin must be a string"))?;
+            Some(Value::String(text.to_owned()))
+        } else {
+            None
+        };
+        let offer = opt_str(args, "offer");
+        if cap_target.is_some() && offer.is_none() {
+            return Err(bad("Targeted capability requests require an offer"));
+        }
+        if cap_target.is_none() && offer.is_some() {
+            return Err(bad("Open requests do not take an offer"));
+        }
         return request_tool(
             state,
-            peer.into(),
-            loop_pipe::requests::Query::Ask {
-                target: target.into(),
-                offer,
+            peer,
+            Query::Submit {
                 id,
-                input,
+                target: cap_target,
+                offer,
+                input: payload,
             },
         )
         .await;

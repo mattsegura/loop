@@ -345,10 +345,12 @@ where
             if !matches_query(&query_lower, &my_name, &t) {
                 continue;
             }
+            let trust_tier = crate::capability::trust_tier_for(&t.kind, t.allow_args);
             entries.push(MapTargetEntry {
                 resource: bindings
                     .get_key_value(crate::binding::namespace(&t.name))
                     .map(|(n, _)| n.clone()),
+                trust_tier,
                 target: format!("{}/{}", my_name, t.name),
                 machine: my_name.clone(),
                 location: "local".into(),
@@ -440,10 +442,12 @@ where
                         if !matches_query(&query_lower, &pinned_name, &t) {
                             continue;
                         }
+                        let trust_tier = crate::capability::trust_tier_for(&t.kind, t.allow_args);
                         entries.push(MapTargetEntry {
                             resource: bindings
                                 .get_key_value(crate::binding::namespace(&t.name))
                                 .map(|(n, _)| n.clone()),
+                            trust_tier,
                             target: format!("{}/{}", pinned_name, t.name),
                             machine: pinned_name.clone(),
                             location: "remote".into(),

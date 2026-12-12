@@ -25,8 +25,8 @@ enum RestrictedRole: String {
     func request(_ action: Action, id: String, text: String = "", offer: String? = nil) -> (String, Payload)? {
         guard self == .questions || self == .companion, !id.isEmpty else { return nil }
         switch action {
-        case .check: return (self == .questions ? "person-status" : "status", ["id": id])
-        case .cancel: return (self == .questions ? "cancel-person" : "cancel", ["id": id])
+        case .check: return ("status", ["id": id])
+        case .cancel: return ("cancel", ["id": id])
         case .submit:
             guard text.utf8.count <= inputLimit else { return nil }
             if self == .questions {
@@ -34,10 +34,10 @@ enum RestrictedRole: String {
                       !text.unicodeScalars.contains(where: {
                           $0.properties.generalCategory == .control && ![9, 10, 13].contains($0.value)
                       }) else { return nil }
-                return ("ask-person", ["id": id, "text": text])
+                return ("submit", ["id": id, "input": text])
             }
             guard let offer, !offer.isEmpty else { return nil }
-            return ("ask", ["id": id, "input": text, "offer": offer])
+            return ("submit", ["id": id, "input": text, "offer": offer])
         }
     }
 }
@@ -113,7 +113,7 @@ final class Link {
         }
         guard let reply = try JSONSerialization.jsonObject(with: data) as? Payload else { throw LinkError.unavailable }
         if http.statusCode == 400 {
-            if op == "ask-person", reply["code"] as? String == "question_not_sent" {
+            if op == "submit", reply["code"] as? String == "request_not_sent" {
                 throw LinkError.questionNotSent
             }
             throw LinkError.unavailable

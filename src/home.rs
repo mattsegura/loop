@@ -231,6 +231,7 @@ fn project(view: &MapReplyData, owner: Option<Owner>) -> Value {
         visible.insert((&t.machine, &t.location));
         let row = json!({
             "target":t.target, "name":t.name, "machine":t.machine, "kind":t.kind,
+            "trustTier":t.trust_tier, "summary":t.summary,
             "resource":t.resource, "capabilityId":t.capability.id,
             "effect":t.capability.effect,
         });

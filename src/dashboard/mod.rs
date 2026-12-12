@@ -404,11 +404,11 @@ enum Overlay {
 
 fn request_overlay(item: &serde_json::Value) -> Option<Overlay> {
     let ticket = item["ticket"].as_str()?;
-    if item["person"] == true {
+    if item["open"] == true {
         return Some(Overlay::Review {
-            id: format!("person/{ticket}"),
+            id: format!("open/{ticket}"),
             text: review_ascii(&format!(
-                "From {}. Text only. Question {}",
+                "From {}. Open request. Input {}",
                 item["peer"], item["input"]
             )),
             agent: None,
@@ -1195,9 +1195,12 @@ impl App {
                             K::Left | K::Up => *page = page.saturating_sub(1),
                             K::Char('e') => *review_page = None,
                             K::Char('y') if *page == last => {
-                                self.launch(Action::Request(loop_pipe::requests::Action::Reply {
+                                self.launch(Action::Request(loop_pipe::requests::Action::Fulfill {
                                     ticket: ticket.clone(),
-                                    text: text.clone(),
+                                    fulfillment: loop_pipe::requests::Fulfillment::Text {
+                                        text: text.clone(),
+                                        source: None,
+                                    },
                                 }));
                                 return false;
                             }
@@ -1231,12 +1234,12 @@ impl App {
                         K::Right | K::Down => *page = (*page + 1).min(last),
                         K::Left | K::Up => *page = page.saturating_sub(1),
                         K::Char(k @ ('y' | 's' | 'n' | 'r')) if id.contains('/') => {
-                            use loop_pipe::requests::{Action as R, Limit};
+                            use loop_pipe::requests::{Action as R, Fulfillment, Limit};
                             let (kind, ticket) = id.split_once('/').unwrap();
                             let ticket = ticket.to_string();
                             let action = match k {
                                 'n' => R::Decline { ticket },
-                                'r' if *page == last && kind == "person" => {
+                                'r' if *page == last && kind == "open" => {
                                     self.overlay = Some(Overlay::Reply {
                                         ticket,
                                         text: String::new(),
@@ -1244,17 +1247,19 @@ impl App {
                                     });
                                     return false;
                                 }
-                                'y' if *page == last && kind == "run" => R::Decide {
+                                'y' if *page == last && kind == "run" => R::Fulfill {
                                     ticket,
-                                    limit: None,
+                                    fulfillment: Fulfillment::ApproveTarget { limit: None },
                                 },
                                 's' if *page == last && matches!(kind, "run" | "access") => {
-                                    R::Decide {
+                                    R::Fulfill {
                                         ticket,
-                                        limit: Some(Limit {
-                                            uses: 10,
-                                            seconds: 3600,
-                                        }),
+                                        fulfillment: Fulfillment::ApproveTarget {
+                                            limit: Some(Limit {
+                                                uses: 10,
+                                                seconds: 3600,
+                                            }),
+                                        },
                                     }
                                 }
                                 _ => {
@@ -1564,11 +1569,11 @@ mod tests {
     }
 
     #[test]
-    fn person_request_only_offers_a_reviewed_text_reply() {
+    fn open_request_offers_reviewed_reply_without_automatic_share() {
         let mut app = preview();
         app.demo = false;
         app.data.pending = vec![
-            serde_json::json!({"ticket":"op_mock","peer":"fixture","person":true,"execute":false,"input":"What's next?"}),
+            serde_json::json!({"ticket":"op_mock","peer":"fixture","open":true,"execute":false,"input":"What's next?"}),
         ];
         press(&mut app, K::Char('P'));
         let question = screen(&app, 48, 14);

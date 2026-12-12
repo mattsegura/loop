@@ -2,6 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Local, TimeZone};
 use loop_pipe::{
+    capability::{boundary, trust_tier_for, TrustTier},
     client::rpc_call,
     identity::atomic_write_private,
     operations::{control, map, Action},
@@ -205,7 +206,7 @@ pub async fn run(dir: &Path, command: &str, argv: &[String]) -> Result<Value> {
     }
     let Request {
         name,
-        mut target,
+        target,
         uses,
         ttl,
         apply,
@@ -226,46 +227,17 @@ pub async fn run(dir: &Path, command: &str, argv: &[String]) -> Result<Value> {
         .as_u64()
         .context("Missing state revision")?;
     let before = access(&report, &peer.device_id)?;
-    let Data::Report { report: installed } = rpc_call(
-        dir,
-        &Req::Extension {
-            action: loop_pipe::extensions::Action::List,
-        },
-    )
-    .await?
-    else {
-        bail!("Cannot verify installed extensions")
-    };
-    let model = installed["extensions"]["model"]["targets"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if matches!(target.as_str(), "model" | "ai model") {
-        ensure!(
-            model.len() == 1
-                && matches!(
-                    model[0].as_str(),
-                    Some("complete" | "model.complete" | "model.generate")
-                ),
-            "No dedicated model extension here. Check --dir."
-        );
-        target = model[0].as_str().unwrap().into();
-    }
-    if model.iter().any(|t| t == &target) {
-        ensure!(
-            uses <= 100 && ttl <= 86400,
-            "Model limits are 100 uses and 24 hours"
-        )
-    }
     let visible = map(dir, super::current_cwd_string(), Some("local".into())).await?;
     let t = visible
         .targets
         .iter()
         .find(|t| t.location == "local" && t.name == target)
         .context("No such local target visible in this workspace")?;
+    let tier = trust_tier_for(&t.kind, t.allow_args);
     ensure!(
-        t.kind == "cmd" && !t.allow_args,
-        "Sharing requires a fixed command"
+        tier == TrustTier::ScopedAction && !t.capability.require_task,
+        "Bounded sharing supports scoped actions only ({}). Use loop allow after reviewing broader access.",
+        boundary(&t.kind, t.allow_args)
     );
     let existing = before["grants"].get(&target).is_some();
     let targets = before["targets"]
@@ -275,7 +247,10 @@ pub async fn run(dir: &Path, command: &str, argv: &[String]) -> Result<Value> {
     let expires = Local::now() + chrono::Duration::seconds(ttl as i64);
     let mut plan = json!({
         "contact": name, "endpointId": peer.endpoint_id, "device": peer.name,
-        "target": target, "kind": "cmd", "uses": uses, "ttlSecs": ttl,
+        "target": target, "kind": t.kind, "trustTier": tier,
+        "boundary": boundary(&t.kind, t.allow_args),
+        "class": t.capability.class,
+        "uses": uses, "ttlSecs": ttl,
         "expires": expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "otherAccess": other, "replacesGrant": existing,
         "currentlyUsable": targets.iter().any(|t| *t == target),

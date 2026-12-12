@@ -792,6 +792,8 @@ pub struct MapTargetEntry {
     pub resource: Option<String>,
     #[serde(default)]
     pub capability: crate::capability::Metadata,
+    #[serde(default)]
+    pub trust_tier: crate::capability::TrustTier,
     pub target: String,
     pub machine: String,
     pub location: String,

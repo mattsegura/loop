@@ -72,19 +72,14 @@ class Remote:
     def snapshot(self):
         return self._call("snapshot")
 
-    def ask_person(self, operation_id, text):
-        """Use a fresh UUID hex string. Check the result through this same link."""
-        return self._call("ask-person", id=operation_id, text=text)
-
-    def person_status(self, operation_id):
-        return self._call("person-status", id=operation_id)
-
-    def cancel_person(self, operation_id):
-        return self._call("cancel-person", id=operation_id)
-
-    def ask(self, offer, operation_id, text):
-        """Use a unique UUID hex string and save it before calling."""
-        return self._call("ask", offer=offer, id=operation_id, input=text)
+    def submit(self, operation_id, value=None, *, offer=None):
+        """Submit a request on this pinned link. Use a fresh UUID hex string."""
+        params = dict(id=operation_id)
+        if offer is not None:
+            params["offer"] = offer
+        if value is not None:
+            params["input"] = value
+        return self._call("submit", **params)
 
     def status(self, operation_id):
         return self._call("status", id=operation_id)

@@ -186,13 +186,13 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             if !matches!(
                 query,
                 Query::List
-                    | Query::AskPerson { .. }
-                    | Query::PersonStatus { .. }
-                    | Query::CancelPerson { .. }
+                    | Query::Submit { .. }
+                    | Query::Status { .. }
+                    | Query::Cancel { .. }
             ) || !parse_endpoint_id(peer).is_ok_and(|id| id.to_string() == *peer)
             {
                 return DaemonReply::err(
-                    "Use a full recipient endpoint and a person request".to_string(),
+                    "Use a full recipient endpoint and a valid request query".to_string(),
                 );
             }
             match crate::requests::local(&shared, action).await {

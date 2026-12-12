@@ -45,8 +45,8 @@ Usage: loop [--dir DIR] [--json] COMMAND
   loop map              Discover available tools
   loop run              Call a tool
   loop share            Preview or apply a limited grant
-  loop requests         Ask, review and manage individual shares
-  loop outbox           Queue or repeat a question for one contact
+  loop requests         Submit, fulfill, and manage capability or open requests
+  loop outbox           Queue one offline request for delivery when a peer wakes up
   loop access           Review permissions and limits
   loop revoke           Withdraw a device's access
   loop doctor           Diagnose a connection
@@ -73,7 +73,7 @@ Run loop COMMAND --help for usage or loop help advanced for all commands."
             println!("Usage:\n{}", lines.join("\n"));
             let note=match name {
                 "share"=>"Preview first. Add --apply to grant access. --replace resets an existing budget.",
-                "requests"=>"ask-person sends text to one opted-in peer. A reply grants no access. For an offered action, ask without stdin for access only. With --stdin the owner reviews and runs the exact input. Approve grants future calls with arbitrary stdin within provider limits. The first dispatch counts.",
+                "requests"=>"Submit either an open request to an opted-in peer or a targeted request for an offered capability. Owners can fulfill with text, run a local capability once, or share/offer a capability directly without a text reply first.",
                 "contacts"=>"Use the full verified endpoint ID from loop --json peers. Removing a name leaves access unchanged.",
                 "run"=>"Example: loop run studio/ready. Use the same operation ID to check an uncertain outcome with loop receipt.",
                 "join"=>"Use loop join - to read a private ticket from stdin. The provider still controls access.",
@@ -107,7 +107,8 @@ Usage:
   loop down
   loop status
   loop home [--name NAME | --export | --import PATH]
-  loop outbox queue ENDPOINT ID [--every SECONDS COUNT] --stdin
+  loop outbox queue ENDPOINT ID --stdin
+  loop outbox queue ENDPOINT/TARGET OFFER ID [--stdin | --json-stdin]
   loop outbox list
   loop outbox stop ID
   loop doctor [--fix] [resource.action|peer[/target]]
@@ -124,18 +125,17 @@ Usage:
   loop access
   loop requests [inbox | review TICKET | decline TICKET | once TICKET]
   loop requests approve TICKET USES SECONDS
-  loop requests receive PEER on|off
-  loop requests ask-person PEER OPERATION_ID --stdin
-  loop requests person-status PEER OPERATION_ID
-  loop requests cancel-person PEER OPERATION_ID
+  loop requests open PEER on|off
+  loop requests submit PEER OPERATION_ID --stdin
+  loop requests submit PEER/TARGET OFFER OPERATION_ID [--stdin | --json-stdin]
+  loop requests status PEER[/TARGET] OPERATION_ID
+  loop requests cancel PEER[/TARGET] OPERATION_ID
   loop requests reply TICKET --stdin
-  loop requests follow-up TICKET TARGET
+  loop requests fulfill TICKET TARGET [--offer] (--stdin | --json-stdin)
+  loop requests share TICKET TARGET [USES SECONDS]
   loop requests publish PEER TARGET
   loop requests hide PEER TARGET
   loop requests list PEER
-  loop requests ask PEER/TARGET OFFER OPERATION_ID [--stdin]
-  loop requests status PEER/TARGET OPERATION_ID
-  loop requests cancel PEER/TARGET OPERATION_ID
   loop requests pause|resume|revoke PEER TARGET
   loop requests reduce PEER TARGET REMAINING
   loop web [--cloud] [--minutes N]
@@ -634,12 +634,14 @@ async fn run_cli(json_errors: &mut bool) -> Result<i32> {
     }
     if sub == "requests" {
         use std::io::Read;
-        let limit = match (args.first().map(String::as_str), args.len()) {
-            (Some("ask"), 5) | (Some("ask-person"), 4) => 4096,
-            (Some("reply"), 3) => 16384,
+        let last = args.last().map(String::as_str);
+        let limit = match (args.first().map(String::as_str), last) {
+            (Some("reply"), Some("--stdin")) => 16_384,
+            (Some("submit" | "fulfill"), Some("--json-stdin")) => loop_pipe::contract::MAX_INPUT,
+            (Some("submit" | "fulfill"), Some("--stdin")) => 4_096,
             _ => 0,
         };
-        let input = if limit > 0 && args.last().is_some_and(|w| w == "--stdin") {
+        let input = if limit > 0 {
             let mut text = String::new();
             std::io::stdin()
                 .take(limit as u64 + 1)

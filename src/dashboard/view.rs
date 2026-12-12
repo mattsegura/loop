@@ -971,7 +971,7 @@ fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay, app: &App) {
                     String::from_utf8_lossy(chunk).into_owned().fg(p.text),
                 ));
             }
-            let keys = if page + 1 == pages && id.starts_with("person/") {
+            let keys = if page + 1 == pages && id.starts_with("open/") {
                 "r Reply   n Decline   Esc Close"
             } else if page + 1 == pages && id.starts_with("run/") {
                 "y Run once  s Run + share  n Deny"
@@ -985,10 +985,10 @@ fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay, app: &App) {
                 "← → Read more    n Deny   Esc Close"
             };
             lines.push(Line::from(keys.fg(p.warn).bold()));
-            if id.starts_with("person/") {
-                "Question"
+            if id.starts_with("open/") {
+                "Open request"
             } else {
-                "Approval request"
+                "Request"
             }
         }
         Overlay::Confirm(prompt, _) => {

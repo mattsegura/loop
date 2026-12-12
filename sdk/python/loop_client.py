@@ -128,27 +128,28 @@ class Loop:
     def offers(self, peer):
         return self.remote(peer, "list")
 
-    def ask_person(self, peer, operation_id, text):
-        """Send one question to an opted-in peer. A question never runs a tool."""
-        return self.remote(peer, "ask_person", id=operation_id, text=text)
+    def submit(self, peer, operation_id, *, target=None, offer=None, value=None):
+        """Submit an open request (target=None) or a capability request (target + offer)."""
+        fields = dict(id=operation_id)
+        if target is not None:
+            fields["target"] = target
+        if offer is not None:
+            fields["offer"] = offer
+        if value is not None:
+            fields["input"] = value
+        return self.remote(peer, "submit", **fields)
 
-    def person_status(self, peer, operation_id):
-        return self.remote(peer, "person_status", id=operation_id)
+    def status(self, peer, operation_id, *, target=None):
+        fields = dict(id=operation_id)
+        if target is not None:
+            fields["target"] = target
+        return self.remote(peer, "status", **fields)
 
-    def cancel_person(self, peer, operation_id):
-        return self.remote(peer, "cancel_person", id=operation_id)
-
-    def ask(self, peer, target, offer, operation_id, *, text=None):
-        """Omit text for future access. Even an empty string requests execution."""
-        return self.remote(
-            peer, "ask", target=target, offer=offer, id=operation_id, input=text
-        )
-
-    def status(self, peer, target, operation_id):
-        return self.remote(peer, "status", target=target, id=operation_id)
-
-    def cancel(self, peer, target, operation_id):
-        return self.remote(peer, "cancel", target=target, id=operation_id)
+    def cancel(self, peer, operation_id, *, target=None):
+        fields = dict(id=operation_id)
+        if target is not None:
+            fields["target"] = target
+        return self.remote(peer, "cancel", **fields)
 
 
 class Owner(Loop):
@@ -202,22 +203,48 @@ class Owner(Loop):
     def inbox(self):
         return self.rpc("requests", action=dict(kind="inbox"))
 
-    def receive(self, peer, enabled):
-        """Choose whether this specific paired peer may send questions."""
+    def allow_open(self, peer, enabled):
+        """Choose whether this specific paired peer may send open requests."""
         if type(enabled) is not bool:
-            raise ValueError("Choose whether to receive questions")
+            raise ValueError("Choose whether to allow open requests")
         return self.rpc(
-            "requests", action=dict(kind="receive", peer=peer, enabled=enabled)
+            "requests", action=dict(kind="allow_open", peer=peer, enabled=enabled)
         )
 
-    def reply(self, ticket, text):
-        """Send a manual response to a pending question without granting access."""
-        return self.rpc("requests", action=dict(kind="reply", ticket=ticket, text=text))
-
-    def follow_up(self, ticket, target):
-        """Offer a reviewed action to the original sender without executing it."""
+    def fulfill_text(self, ticket, text, *, source=None):
+        """Fulfill a waiting open request with text or an owner-run integration output."""
+        fulfillment = dict(mode="text", text=text)
+        if source is not None:
+            fulfillment["source"] = source
         return self.rpc(
-            "requests", action=dict(kind="follow_up", ticket=ticket, target=target)
+            "requests", action=dict(kind="fulfill", ticket=ticket, fulfillment=fulfillment)
+        )
+
+    def fulfill_capability(
+        self, ticket, target, value, *, also_offer=False, uses=None, seconds=None
+    ):
+        """Run a local scoped capability to fulfill a waiting open request."""
+        fulfillment = dict(
+            mode="run_capability",
+            target=target,
+            input=value,
+            also_offer=bool(also_offer),
+        )
+        if uses is not None or seconds is not None:
+            fulfillment["limit"] = dict(uses=uses, seconds=seconds)
+        return self.rpc(
+            "requests", action=dict(kind="fulfill", ticket=ticket, fulfillment=fulfillment)
+        )
+
+    def fulfill_share(self, ticket, target, *, uses=None, seconds=None, note=None):
+        """Directly offer or grant a local capability to fulfill a waiting open request."""
+        fulfillment = dict(mode="share_capability", target=target)
+        if uses is not None or seconds is not None:
+            fulfillment["limit"] = dict(uses=uses, seconds=seconds)
+        if note is not None:
+            fulfillment["note"] = note
+        return self.rpc(
+            "requests", action=dict(kind="fulfill", ticket=ticket, fulfillment=fulfillment)
         )
 
     def review(self, ticket):
@@ -228,14 +255,21 @@ class Owner(Loop):
 
     def run_once(self, ticket):
         return self.rpc(
-            "requests", action=dict(kind="decide", ticket=ticket, limit=None)
+            "requests",
+            action=dict(
+                kind="fulfill", ticket=ticket, fulfillment=dict(mode="approve_target")
+            ),
         )
 
     def approve(self, ticket, *, uses, seconds):
         return self.rpc(
             "requests",
             action=dict(
-                kind="decide", ticket=ticket, limit=dict(uses=uses, seconds=seconds)
+                kind="fulfill",
+                ticket=ticket,
+                fulfillment=dict(
+                    mode="approve_target", limit=dict(uses=uses, seconds=seconds)
+                ),
             ),
         )
 

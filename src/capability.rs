@@ -33,6 +33,47 @@ impl ShareMode {
     }
 }
 
+/// Explicit trust boundary tier for a capability.
+/// Core uses this tier to decide which sharing and request flows are safe
+/// without hardcoding knowledge of any specific integration or extension.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustTier {
+    /// Fixed command or structured contract capability with bounded inputs.
+    ScopedAction,
+    /// Bidirectional stream or tunnel exposing an underlying protocol (pipe/tcp/unix).
+    ProtocolStream,
+    /// Open-argument command or shell granting broad host execution.
+    #[default]
+    MachineAccess,
+}
+
+impl TrustTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ScopedAction => "scoped_action",
+            Self::ProtocolStream => "protocol_stream",
+            Self::MachineAccess => "machine_access",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ScopedAction => "Scoped action",
+            Self::ProtocolStream => "Protocol stream",
+            Self::MachineAccess => "Machine access",
+        }
+    }
+}
+
+pub fn trust_tier_for(kind: &str, allow_args: bool) -> TrustTier {
+    match kind {
+        "cmd" if !allow_args => TrustTier::ScopedAction,
+        "pipe" | "tcp" | "unix" => TrustTier::ProtocolStream,
+        _ => TrustTier::MachineAccess,
+    }
+}
+
 /// All exposed commands and streams use one definition. Only execution
 /// settings and the endpoint's grant authorize a call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +87,28 @@ pub struct Capability {
 }
 
 impl Capability {
+    pub fn trust_tier(&self) -> TrustTier {
+        match &self.execution {
+            Execution::Cmd {
+                allow_args: false, ..
+            } => TrustTier::ScopedAction,
+            Execution::Pipe { .. } | Execution::Tcp { .. } | Execution::Unix { .. } => {
+                TrustTier::ProtocolStream
+            }
+            Execution::Cmd {
+                allow_args: true, ..
+            }
+            | Execution::Shell { .. } => TrustTier::MachineAccess,
+        }
+    }
+
+    /// Eligible for the unified request, direct fulfillment, and bounded share flows.
+    /// Includes both plain fixed actions and structured contract capabilities (`class`),
+    /// while excluding open commands, shells, raw protocol tunnels, and task-lease-only actions.
+    pub fn supports_bounded_requests(&self) -> bool {
+        self.trust_tier() == TrustTier::ScopedAction && !self.metadata.require_task
+    }
+
     /// Shells and versioned contract actions always stay manual.
     pub fn can_share_personally(&self) -> bool {
         self.metadata.class.is_none() && !self.execution.requires_full_access()
