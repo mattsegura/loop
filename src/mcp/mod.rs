@@ -1991,7 +1991,12 @@ async fn handle_loop_inspect(
             };
             let op = opt_str(args, "id").ok_or((-32602, "Missing request id".into()))?;
             let id = request_operation(&state.cfg, &op)?;
-            request_tool(state, peer, loop_pipe::requests::Query::Status { id, target }).await
+            request_tool(
+                state,
+                peer,
+                loop_pipe::requests::Query::Status { id, target },
+            )
+            .await
         }
         "receipt" => {
             let id =
@@ -2077,12 +2082,23 @@ async fn handle_loop_run(
             None if !target.is_empty() => (target, None),
             _ => return Err(bad("Use PEER or PEER/TARGET")),
         };
-        let mode = args.get("request").and_then(Value::as_str).unwrap_or("submit");
+        let mode = args
+            .get("request")
+            .and_then(Value::as_str)
+            .unwrap_or("submit");
         if mode == "cancel" {
             if args.get("input").is_some() || args.get("stdin").is_some() {
                 return Err(bad("Cancel takes no input or stdin"));
             }
-            return request_tool(state, peer, Query::Cancel { id, target: cap_target }).await;
+            return request_tool(
+                state,
+                peer,
+                Query::Cancel {
+                    id,
+                    target: cap_target,
+                },
+            )
+            .await;
         }
         if mode != "submit" {
             return Err(bad("Use request=submit or request=cancel"));
@@ -2096,9 +2112,7 @@ async fn handle_loop_run(
                 _ => return Err(bad("input must be a string or JSON object")),
             }
         } else if let Some(val) = args.get("stdin") {
-            let text = val
-                .as_str()
-                .ok_or_else(|| bad("stdin must be a string"))?;
+            let text = val.as_str().ok_or_else(|| bad("stdin must be a string"))?;
             Some(Value::String(text.to_owned()))
         } else {
             None

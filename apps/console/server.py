@@ -1,4 +1,4 @@
-"""Small browser adapter for the local Loop client. Never forward arbitrary RPC."""
+"""Browser adapter for the local Loop client. Never forward arbitrary RPC."""
 
 import argparse
 import hashlib
@@ -8,21 +8,25 @@ import ipaddress
 import json
 import os
 import re
-import shutil
-from pathlib import Path
 import secrets
+import shutil
 import ssl
 import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 # The binary embeds the reviewed client source rather than importing from cwd.
 from loop_client import Owner
 from loop_cloud import Cloud
 
+MAX_TEXT = 4096
+MAX_STRUCTURED = 32768
+MAX_RESULT = 16384
 
-class QuestionNotSent(ValueError):
+
+class RequestNotSent(ValueError):
     """Raised before dispatch only, so the UI can keep an editable draft."""
 
 
@@ -36,16 +40,64 @@ def number(value, upper):
     return value
 
 
-def message(value, limit):
+def text_value(value, limit):
     require(
         isinstance(value, str) and value.strip() and len(value.encode()) <= limit,
-        f"Enter a message of up to {limit} UTF-8 bytes.",
+        f"Enter nonempty text up to {limit} UTF-8 bytes.",
     )
     return value
 
 
+def payload_value(value, structured=False):
+    if isinstance(value, str):
+        limit = MAX_STRUCTURED if structured else MAX_TEXT
+        require(len(value.encode()) <= limit, f"Input exceeds {limit} UTF-8 bytes.")
+        return value
+    if isinstance(value, dict):
+        raw = json.dumps(value, allow_nan=False)
+        limit = MAX_STRUCTURED if structured else MAX_TEXT
+        require(len(raw.encode()) <= limit, f"JSON input exceeds {limit} bytes.")
+        return value
+    raise ValueError("Provide text or a JSON object.")
+
+
 def select(row, *keys):
     return {key: row[key] for key in keys if key in row}
+
+
+def trust_tier(kind, allow_args):
+    if kind == "cmd" and not allow_args:
+        return "scoped_action"
+    if kind in ("pipe", "tcp", "unix"):
+        return "protocol_stream"
+    return "machine_access"
+
+
+def resource_row(entry, source, peer_by_name=None):
+    cap = entry.get("capability") or {}
+    tier = entry.get("trustTier") or trust_tier(entry.get("kind"), entry.get("allowArgs", False))
+    require_task = bool(cap.get("requireTask"))
+    row = {
+        "source": source,
+        "target": entry.get("target", entry["name"]),
+        "name": entry["name"],
+        "machine": entry.get("machine", ""),
+        "summary": entry.get("summary", ""),
+        "kind": entry.get("kind", ""),
+        "allowArgs": bool(entry.get("allowArgs")),
+        "trustTier": tier,
+        "shareable": source == "local" and tier == "scoped_action" and not require_task,
+        "runnable": tier == "scoped_action" and not require_task,
+        "class": cap.get("class"),
+        "inputs": cap.get("inputs") if isinstance(cap.get("inputs"), dict) else None,
+        "effect": cap.get("effect"),
+        "requireTask": require_task,
+    }
+    if source == "peer" and peer_by_name is not None:
+        matches = peer_by_name.get(row["machine"], [])
+        if len(matches) == 1:
+            row["peer"] = matches[0]
+    return row
 
 
 class Console:
@@ -59,18 +111,21 @@ class Console:
             if selection:
                 self.mode = mode
                 if mode == "questions":
-                    require(re.fullmatch("[0-9a-f]{64}", selection), "Use the full verified endpoint")
+                    require(
+                        re.fullmatch("[0-9a-f]{64}", selection),
+                        "Use the full verified endpoint",
+                    )
                     self.peer = selection
                     require(
-                        client.offers(self.peer).get("acceptsRequests") is True,
-                        "The recipient must enable questions from this device first.",
+                        client.offers(self.peer).get("acceptsOpenRequests") is True,
+                        "The recipient must allow open requests from this device first.",
                     )
                 elif mode != "display":
                     self.peer, self.target = selection.split("/", 1)
                     require(
                         re.fullmatch("[0-9a-f]{64}", self.peer)
                         and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", self.target),
-                        "Use full verified endpoint/action",
+                        "Use full verified endpoint/capability",
                     )
         self.cloud = Cloud() if options.cloud and self.mode == "owner" else None
         self.session = secrets.token_hex(16)
@@ -89,7 +144,9 @@ class Console:
                 ),
                 None,
             )
-            require(self.offer, "Publish an offer for this exact key and action first")
+            require(
+                self.offer, "Publish an offer for this exact key and capability first"
+            )
         self.seen = set()
         self.preview = None
         self.lock = threading.Lock()
@@ -105,7 +162,7 @@ class Console:
         result = subprocess.run(
             cmd, input=data, capture_output=True, text=True, timeout=75
         )
-        if result.returncode and args[0] != "inventory":
+        if result.returncode:
             raise ValueError(
                 "Operation did not complete. Inspect the original operation before retrying."
             )
@@ -118,15 +175,59 @@ class Console:
                 "requests": [
                     r
                     for r in inbox["requests"]
-                    if not r.get("person")
+                    if not r.get("open")
                     and r["peer"] == self.peer
-                    and r["target"] == self.target
-                    and r["offer"] == self.offer
-                    and r["execute"]
+                    and r.get("target") == self.target
+                    and r.get("offer") == self.offer
+                    and r.get("execute")
                 ],
                 "offers": [],
             }
         return inbox
+
+    def _local_resources(self):
+        mapping = self.loop.rpc("map", cwd=self.loop.cwd, peer="local")["targets"]
+        return [
+            resource_row(t, "local")
+            for t in mapping
+            if t.get("location") == "local"
+        ]
+
+    def _unified_resources(self, devices):
+        peer_by_name = {}
+        for d in devices:
+            peer_by_name.setdefault(d["name"], []).append(d["endpointId"])
+        mapping = self.loop.rpc("map", cwd=self.loop.cwd)["targets"]
+        resources = []
+        for t in mapping:
+            loc = t.get("location")
+            if loc == "local":
+                resources.append(resource_row(t, "local"))
+            elif loc == "remote":
+                resources.append(resource_row(t, "peer", peer_by_name))
+        cloud_status = "off"
+        if self.cloud and self.cloud.configured:
+            try:
+                catalog = self.cloud.connections()
+                cloud_status = "ready"
+                for conn in catalog.get("connections", []):
+                    resources.append(
+                        {
+                            "source": "cloud",
+                            "id": conn["id"],
+                            "name": conn.get("name") or conn["id"],
+                            "summary": conn.get("statusLabel") or "Connected via Loop Cloud",
+                            "toolCount": conn.get("toolCount"),
+                            "trustTier": "cloud_connection",
+                            "shareable": False,
+                            "runnable": False,
+                        }
+                    )
+            except (ValueError, OSError, KeyError, TypeError, http.client.HTTPException):
+                cloud_status = "unavailable"
+        elif self.options.cloud:
+            cloud_status = "unconfigured"
+        return resources, cloud_status
 
     def snapshot(self):
         if self.mode == "questions":
@@ -138,7 +239,7 @@ class Console:
                 peer=self.peer,
                 target=self.target,
                 offers=[
-                    select(o, "offer", "target")
+                    select(o, "offer", "target", "summary", "class", "inputs", "effect")
                     for o in offers
                     if o["target"] == self.target and o["offer"] == self.offer
                 ],
@@ -156,15 +257,8 @@ class Console:
                 activity=len(data["requests"]),
             )
         access = self.loop.access()
-        local = self.loop.rpc("map", cwd=self.loop.cwd, peer="local")["targets"]
-        tools = [
-            select(t, "name", "summary", "kind", "allowArgs")
-            for t in local
-            if t["location"] == "local"
-            and t["kind"] == "cmd"
-            and not t["allowArgs"]
-            and not t.get("capability", {}).get("class")
-        ]
+        resources, cloud_status = self._unified_resources(devices)
+        outbox = self.loop.rpc("outbox", action={"kind": "list"}).get("items", [])
         return dict(
             mode=self.mode,
             name=self.loop.identity()["name"],
@@ -173,8 +267,24 @@ class Console:
             devices=devices,
             access=access["access"],
             revision=access["stateRevision"],
-            tools=tools,
-            cloud=self.options.cloud,
+            resources=resources,
+            outbox=outbox,
+            cloud=bool(self.cloud and self.cloud.configured),
+            cloudStatus=cloud_status,
+        )
+
+    def _run_capability(self, target_spec, cap, value, operation):
+        if cap.get("class"):
+            require(isinstance(value, dict), "Structured capability requires a JSON object")
+            return self.loop.invoke(target_spec, cap["class"], value, operation)
+        raw = json.dumps(value, allow_nan=False) if isinstance(value, dict) else str(value)
+        return self.cli(
+            "run",
+            "--operation-id",
+            operation,
+            "--stdin",
+            target_spec,
+            data=raw,
         )
 
     def handle(self, body):
@@ -188,110 +298,87 @@ class Console:
         if op == "snapshot":
             return self.snapshot()
         require(self.mode != "display")
-        if op in ("receive", "ask-person", "person-status", "cancel-person"):
-            guest = self.mode == "questions"
-            require(self.mode == "owner" or guest and op != "receive")
-            if guest:
+
+        # Unified universal request submission, status, and cancellation
+        if op in ("submit", "status", "cancel"):
+            require(self.mode in ("owner", "companion", "questions"))
+            guest_open = self.mode == "questions"
+            guest_cap = self.mode == "companion"
+            if guest_open:
+                peer = self.peer
+                target = None
                 require(body.get("peer", self.peer) == self.peer)
-            peer = self.peer if guest else body["peer"]
-            require(re.fullmatch("[0-9a-f]{64}", peer))
-            if op == "receive":
-                require(type(body["enabled"]) is bool)
-                return self.loop.receive(peer, body["enabled"])
-            operation = body["id"]
-            require(re.fullmatch("[a-f0-9-]{16,64}" if guest else "[a-zA-Z0-9.:_-]{1,128}", operation))
-            if guest:
-                operation = hashlib.sha256(
-                    (self.session + operation).encode()
-                ).hexdigest()
-            if op == "ask-person":
-                prefix = "[Guest using a private link]\n" if guest else ""
-                try:
-                    question = prefix + message(body["text"], 4096 - len(prefix))
-                except ValueError as exc:
-                    raise QuestionNotSent(str(exc)) from exc
-                try:
-                    accepts = self.loop.offers(peer).get("acceptsRequests") is True
-                except (ValueError, OSError) as exc:
-                    raise QuestionNotSent(
-                        "Unable to reach the recipient. Your question has not been sent."
-                    ) from exc
-                if not accepts:
-                    raise QuestionNotSent(
-                        "This device is not accepting questions from you. Ask its owner to enable them in People."
-                    )
-                report = self.loop.ask_person(peer, operation, question)
-            elif op == "cancel-person":
-                report = self.loop.cancel_person(peer, operation)
+                require(body.get("target") is None)
+            elif guest_cap:
+                peer = self.peer
+                target = self.target
+                require(body.get("peer", self.peer) == self.peer)
+                require(body.get("target", self.target) == self.target)
             else:
-                report = self.loop.person_status(peer, operation)
-            if guest:
-                return select(report, "status", "created", "decisionDeadline", "result")
-            return report
-        if op in ("ask", "status", "cancel", "run"):
-            require(self.mode in ("companion", "owner"))
-            peer, target = (
-                (self.peer, self.target)
-                if self.mode == "companion"
-                else (body["peer"], body["target"])
-            )
-            require(
-                re.fullmatch("[0-9a-f]{64}", peer)
-                and re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", target)
-            )
+                peer = body["peer"]
+                target = body.get("target")
+            require(re.fullmatch("[0-9a-f]{64}", peer))
+            if target is not None:
+                require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", target))
             operation = body["id"]
-            require(re.fullmatch("[a-f0-9-]{16,64}", operation))
-            if self.mode == "companion":
-                operation = hashlib.sha256(
-                    (self.session + operation).encode()
-                ).hexdigest()
-            if op == "ask":
-                text = body.get("input")
-                require(
-                    text is None or isinstance(text, str) and len(text.encode()) <= 4096
-                )
-                if self.mode == "companion":
-                    require(
-                        body["offer"] == self.offer,
-                        "This link is for a different offer",
+            id_pat = "[a-f0-9-]{16,64}" if (guest_open or guest_cap) else "[a-zA-Z0-9.:_-]{1,128}"
+            require(re.fullmatch(id_pat, operation))
+            if guest_open or guest_cap:
+                operation = hashlib.sha256((self.session + operation).encode()).hexdigest()
+            if op == "submit":
+                if target is None:
+                    prefix = "[Guest using a private link]\n" if guest_open else ""
+                    try:
+                        prompt = prefix + text_value(body.get("input"), MAX_TEXT - len(prefix))
+                    except ValueError as exc:
+                        raise RequestNotSent(str(exc)) from exc
+                    try:
+                        accepts = self.loop.offers(peer).get("acceptsOpenRequests") is True
+                    except (ValueError, OSError) as exc:
+                        raise RequestNotSent(
+                            "Unable to reach the recipient. Your request has not been sent."
+                        ) from exc
+                    if not accepts:
+                        raise RequestNotSent(
+                            "This peer is not accepting open requests from you yet."
+                        )
+                    report = self.loop.submit(peer, operation, value=prompt)
+                else:
+                    offer = body.get("offer")
+                    require(isinstance(offer, str) and offer, "Missing capability offer")
+                    if guest_cap:
+                        require(offer == self.offer, "This link is for a different offer")
+                        require("input" in body and body["input"] is not None, "Input required")
+                    val = body.get("input")
+                    if val is not None:
+                        val = payload_value(val, structured=isinstance(val, dict))
+                    report = self.loop.submit(
+                        peer, operation, target=target, offer=offer, value=val
                     )
-                    require(
-                        text is not None,
-                        "Companion requests must be for one exact input",
-                    )
-                return self.loop.ask(peer, target, body["offer"], operation, text=text)
-            if op == "run":
-                require(self.mode == "owner")
-                text = body["input"]
-                require(isinstance(text, str) and len(text.encode()) <= 4096)
-                mapping = self.loop.rpc("map", cwd=self.loop.cwd, peer=peer)
-                require(
-                    any(
-                        t["location"] == "remote"
-                        and t["name"] == target
-                        and t["kind"] == "cmd"
-                        and not t["allowArgs"]
-                        and not t.get("capability", {}).get("class")
-                        for t in mapping["targets"]
-                    )
+            elif op == "cancel":
+                report = self.loop.cancel(peer, operation, target=target)
+            else:
+                report = self.loop.status(peer, operation, target=target)
+            if guest_open:
+                return select(
+                    report, "status", "created", "decisionDeadline", "result", "fulfillmentMode"
                 )
-                return self.cli(
-                    "run",
-                    "--operation-id",
-                    operation,
-                    "--stdin",
-                    f"{peer}/{target}",
-                    data=text,
-                )
-            return getattr(self.loop, op)(peer, target, operation)
-        if op in ("review", "decline", "once", "approve", "reply"):
+            return report
+
+        # Owner & restricted review decisions
+        if op in ("review", "decline", "fulfill"):
             ticket = body["ticket"]
             require(self.mode in ("review", "owner"))
             if self.mode == "review":
                 require(
-                    op not in ("approve", "reply")
-                    and any(r["ticket"] == ticket for r in self.requests()["requests"])
+                    any(r["ticket"] == ticket for r in self.requests()["requests"])
                 )
+                if op == "fulfill":
+                    f = body.get("fulfillment") or {}
+                    require(
+                        f.get("mode") == "approve_target" and f.get("limit") is None,
+                        "Review links can run once or decline only",
+                    )
             review = self.loop.review(ticket)
             if op == "review":
                 if self.mode == "review":
@@ -314,76 +401,162 @@ class Console:
                 with self.lock:
                     self.seen.discard(ticket)
                 raise ValueError(
-                    f"Request status changed to {review['status']}. Close this window and refresh the Inbox."
+                    f"Request status changed to {review['status']}. Refresh Requests."
                 )
-            if op == "reply":
-                require(review.get("person") is True)
-                answer = message(body["text"], 16384)
-            elif op != "decline":
-                require(not review.get("person"))
             with self.lock:
                 require(ticket in self.seen, "Review this request first")
                 self.seen.remove(ticket)
-            if op == "reply":
-                return self.loop.reply(ticket, answer)
             if op == "decline":
                 return self.loop.decline(ticket)
-            if op == "once":
-                return self.loop.run_once(ticket)
-            return self.loop.approve(
-                ticket,
-                uses=number(body["uses"], 100),
-                seconds=number(body["seconds"], 86400),
-            )
+            f = body.get("fulfillment")
+            require(isinstance(f, dict) and isinstance(f.get("mode"), str))
+            mode = f["mode"]
+            if mode == "text":
+                require(review.get("open") is True)
+                answer = text_value(f.get("text"), MAX_RESULT)
+                source = f.get("source")
+                if source is not None:
+                    require(isinstance(source, str) and 0 < len(source) <= 128)
+                return self.loop.fulfill_text(ticket, answer, source=source)
+            if mode == "run_capability":
+                require(review.get("open") is True)
+                target = f["target"]
+                require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", target))
+                cap = next(
+                    (r for r in self._local_resources() if r["name"] == target and r["shareable"]),
+                    None,
+                )
+                require(cap is not None, "Select a local scoped capability")
+                val = payload_value(f.get("input"), structured=bool(cap.get("class")))
+                uses = seconds = None
+                if f.get("limit") is not None:
+                    lim = f["limit"]
+                    uses = number(lim["uses"], 100)
+                    seconds = number(lim["seconds"], 86400)
+                return self.loop.fulfill_capability(
+                    ticket,
+                    target,
+                    val,
+                    also_offer=bool(f.get("alsoOffer")),
+                    uses=uses,
+                    seconds=seconds,
+                )
+            if mode == "share_capability":
+                require(review.get("open") is True)
+                target = f["target"]
+                require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", target))
+                require(
+                    body.get("revision") == self.loop.access()["stateRevision"],
+                    "Access changed. Refresh and review again.",
+                )
+                cap = next(
+                    (r for r in self._local_resources() if r["name"] == target and r["shareable"]),
+                    None,
+                )
+                require(cap is not None, "Select a local scoped capability")
+                uses = seconds = None
+                if f.get("limit") is not None:
+                    lim = f["limit"]
+                    uses = number(lim["uses"], 100)
+                    seconds = number(lim["seconds"], 86400)
+                note = f.get("note")
+                if note is not None and str(note).strip():
+                    note = text_value(note, MAX_TEXT)
+                else:
+                    note = None
+                return self.loop.fulfill_share(
+                    ticket, target, uses=uses, seconds=seconds, note=note
+                )
+            if mode == "approve_target":
+                require(not review.get("open"))
+                lim = f.get("limit")
+                if lim is None:
+                    return self.loop.run_once(ticket)
+                return self.loop.approve(
+                    ticket,
+                    uses=number(lim["uses"], 100),
+                    seconds=number(lim["seconds"], 86400),
+                )
+            raise ValueError("Unknown fulfillment mode")
+
+        # Owner-only operations below
         require(self.mode == "owner")
-        if op == "home":
-            return self.cli("home")
-        if op == "outbox":
-            return self.loop.rpc("outbox", action={"kind": "list"})
+        if op == "allow-open":
+            peer = body["peer"]
+            require(re.fullmatch("[0-9a-f]{64}", peer))
+            require(type(body["enabled"]) is bool)
+            return self.loop.allow_open(peer, body["enabled"])
+
+        if op == "queue":
+            peer = body["peer"]
+            require(re.fullmatch("[0-9a-f]{64}", peer))
+            req_id = body["id"]
+            require(re.fullmatch("[a-f0-9]{32}", req_id))
+            target = body.get("target")
+            offer = body.get("offer")
+            action = dict(kind="queue", cwd=self.loop.cwd, peer=peer, id=req_id)
+            if target is None:
+                action["input"] = text_value(body.get("input"), MAX_TEXT)
+            else:
+                require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", target))
+                require(isinstance(offer, str) and offer)
+                action["target"] = target
+                action["offer"] = offer
+                if body.get("input") is not None:
+                    action["input"] = payload_value(
+                        body["input"], structured=isinstance(body["input"], dict)
+                    )
+            return self.loop.rpc("outbox", action=action)
+
         if op == "stop-queue":
             require(re.fullmatch("[a-zA-Z0-9.:_-]{1,128}", body["id"]))
             return self.loop.rpc("outbox", action={"kind": "stop", "id": body["id"]})
-        if op == "queue":
-            require(re.fullmatch("[a-f0-9]{64}", body["peer"]))
-            require(re.fullmatch("[a-f0-9]{32}", body["id"]))
-            count = number(body["count"], 30)
-            every = body["every"]
-            require(
-                type(every) is int
-                and (every == 0 if count == 1 else 3600 <= every <= 604800),
-                "Repeat 2–30 times, at intervals of one hour to seven days.",
-            )
-            return self.loop.rpc(
-                "outbox",
-                action=dict(
-                    kind="queue",
-                    cwd=self.loop.cwd,
-                    peer=body["peer"],
-                    id=body["id"],
-                    text=message(body["text"], 4096),
-                    count=count,
-                    every=every,
-                ),
-            )
-        if op == "follow-up":
+
+        if op == "run":
             target = body["target"]
             require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", target))
-            require(
-                body.get("revision") == self.loop.access()["stateRevision"],
-                "Access changed. Refresh and review again.",
+            operation = body["id"]
+            require(re.fullmatch("[a-f0-9-]{16,64}", operation))
+            peer = body.get("peer")
+            if peer is None:
+                cap = next(
+                    (r for r in self._local_resources() if r["name"] == target and r["runnable"]),
+                    None,
+                )
+                require(cap is not None, "Capability is not runnable here")
+                val = payload_value(body.get("input", ""), structured=bool(cap.get("class")))
+                return self._run_capability(f"local/{target}", cap, val, operation)
+            require(re.fullmatch("[0-9a-f]{64}", peer))
+            mapping = self.loop.rpc("map", cwd=self.loop.cwd, peer=peer)["targets"]
+            cap = next(
+                (
+                    resource_row(t, "peer")
+                    for t in mapping
+                    if t.get("location") == "remote" and t["name"] == target
+                ),
+                None,
             )
-            return self.loop.follow_up(body["ticket"], target)
+            require(cap is not None and cap["runnable"], "Capability is not runnable here")
+            val = payload_value(body.get("input", ""), structured=bool(cap.get("class")))
+            return self._run_capability(f"{peer}/{target}", cap, val, operation)
+
         if op.startswith("cloud-"):
-            require(self.cloud is not None and self.cloud.configured, "Configure LOOP_HUB_URL and a Hub token, then start the owner console with --cloud.")
+            require(
+                self.cloud is not None and self.cloud.configured,
+                "Configure LOOP_HUB_URL and a Hub token, then start with --cloud.",
+            )
             if op == "cloud-tools":
                 return self.cloud.tools(body["connection"])
             if op == "cloud-inspect":
                 return self.cloud.inspect(body["connection"], body["tool"])
             if op == "cloud-preview":
-                return self.cloud.preview(body["connection"], body["tool"], body["arguments"])
+                return self.cloud.preview(
+                    body["connection"], body["tool"], body["arguments"]
+                )
             if op == "cloud-run":
                 return self.cloud.run(body["token"])
-            raise ValueError("Unknown Cloud action")
+            raise ValueError("Unknown Cloud operation")
+
         if op == "preview":
             name, description, program, args = (
                 body["target"],
@@ -413,11 +586,12 @@ class Console:
             with self.lock:
                 self.preview = (token, manifest, path.stat())
             return {"token": token, "action": manifest, "review": check}
+
         if op == "connect":
             with self.lock:
                 require(
                     self.preview and self.preview[0] == body["token"],
-                    "Review this action first",
+                    "Review this capability first",
                 )
                 _, manifest, stat = self.preview
                 self.preview = None
@@ -426,24 +600,16 @@ class Console:
                 "Executable changed. Review again.",
             )
             return self.loop.add_private(manifest, check=False)
-        if op == "inventory":
-            if self.cloud and self.cloud.configured:
-                try:
-                    catalog = self.cloud.connections()
-                except (ValueError, OSError, KeyError, TypeError, http.client.HTTPException):
-                    report = self.cli("inventory")
-                    report["loop-cloud"] = {"status": "unavailable"}
-                    return report
-                return self.cli("inventory", "--cloud-stdin", data=json.dumps(catalog))
-            return self.cli("inventory", *(["--cloud"] if self.options.cloud else []))
+
         if op == "invite":
             return self.loop.invitation()
+
         if op == "join":
             ticket = body["invitation"].strip()
             require(
                 ticket.startswith(("loop1_", "loopconnect://join/"))
                 and len(ticket) < 8192,
-                "Use a personal contact invitation",
+                "Use a private pairing invitation",
             )
             return select(
                 self.cli("join", "-", data=ticket),
@@ -451,19 +617,19 @@ class Console:
                 "hostEndpointId",
                 "hostApprovalStatus",
             )
+
         peer = body["peer"]
         require(re.fullmatch("[0-9a-f]{64}", peer))
         if op == "discover":
             result = self.loop.offers(peer)
+            mapping = self.loop.rpc("map", cwd=self.loop.cwd, peer=peer)["targets"]
             result["granted"] = [
-                select(t, "name", "summary")
-                for t in self.loop.rpc("map", cwd=self.loop.cwd, peer=peer)["targets"]
-                if t["location"] == "remote"
-                and t["kind"] == "cmd"
-                and not t["allowArgs"]
-                and not t.get("capability", {}).get("class")
+                resource_row(t, "peer")
+                for t in mapping
+                if t.get("location") == "remote"
             ]
             return result
+
         target = body["target"]
         require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", target))
         access = self.loop.access()
@@ -472,19 +638,25 @@ class Console:
             "Access changed. Refresh and review again.",
         )
         if op == "grant":
-            require(any(t["name"] == target for t in self.snapshot()["tools"]))
+            require(
+                any(
+                    r["name"] == target and r["shareable"]
+                    for r in self._local_resources()
+                ),
+                "Bounded sharing supports scoped actions only",
+            )
+            device_id = next(
+                d["deviceId"]
+                for d in self.loop.devices()
+                if d["endpointId"] == peer
+            )
             require(
                 not any(
                     target in p["grants"]
                     for p in access["access"]
-                    if p["deviceId"]
-                    == next(
-                        d["deviceId"]
-                        for d in self.loop.devices()
-                        if d["endpointId"] == peer
-                    )
+                    if p["deviceId"] == device_id
                 ),
-                "An existing share must be reviewed separately",
+                "An existing share must be managed in Shares",
             )
             return self.loop.grant(
                 peer,
@@ -554,12 +726,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, "{}")
         try:
             length = int(self.headers.get("Content-Length", 0))
-            require(0 < length <= 32768 and not self.headers.get("Transfer-Encoding"))
+            require(0 < length <= 65536 and not self.headers.get("Transfer-Encoding"))
             data = json.loads(self.rfile.read(length))
             result = server.console.handle(data)
             self.reply(200, json.dumps(result))
-        except QuestionNotSent as exc:
-            self.reply(400, json.dumps(dict(code="question_not_sent", error=str(exc))))
+        except RequestNotSent as exc:
+            self.reply(400, json.dumps(dict(code="request_not_sent", error=str(exc))))
         except (
             ValueError,
             TypeError,

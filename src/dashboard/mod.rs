@@ -1195,13 +1195,15 @@ impl App {
                             K::Left | K::Up => *page = page.saturating_sub(1),
                             K::Char('e') => *review_page = None,
                             K::Char('y') if *page == last => {
-                                self.launch(Action::Request(loop_pipe::requests::Action::Fulfill {
-                                    ticket: ticket.clone(),
-                                    fulfillment: loop_pipe::requests::Fulfillment::Text {
-                                        text: text.clone(),
-                                        source: None,
+                                self.launch(Action::Request(
+                                    loop_pipe::requests::Action::Fulfill {
+                                        ticket: ticket.clone(),
+                                        fulfillment: loop_pipe::requests::Fulfillment::Text {
+                                            text: text.clone(),
+                                            source: None,
+                                        },
                                     },
-                                }));
+                                ));
                                 return false;
                             }
                             _ => {}

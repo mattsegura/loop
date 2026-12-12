@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>Loop · Control center</title>
+<title>Loop · Network console</title>
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
 </head><body>
@@ -12,7 +12,10 @@
 <div class="device"><span class="dot"></span><span id="identity">Connecting…</span></div>
 </aside>
 <main>
-<header><div><span class="eyebrow" id="context">MY WORKSPACE</span><h1>Home</h1></div><button id="refresh">Refresh</button></header>
+<header>
+  <div><span class="eyebrow" id="context">MY LOOP</span><h1>My Loop</h1></div>
+  <div class="header-actions" id="toolbar"></div>
+</header>
 <div id="message" role="status"></div>
 <div id="content" aria-live="polite"></div>
 </main>

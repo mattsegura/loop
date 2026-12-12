@@ -185,10 +185,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             };
             if !matches!(
                 query,
-                Query::List
-                    | Query::Submit { .. }
-                    | Query::Status { .. }
-                    | Query::Cancel { .. }
+                Query::List | Query::Submit { .. } | Query::Status { .. } | Query::Cancel { .. }
             ) || !parse_endpoint_id(peer).is_ok_and(|id| id.to_string() == *peer)
             {
                 return DaemonReply::err(

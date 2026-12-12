@@ -76,7 +76,10 @@ pub fn parse(args: &[String], cwd: String) -> Result<Action> {
             let input = if *flag == "--json-stdin" {
                 let parsed: Value =
                     serde_json::from_str(&raw).context("Expected valid JSON object")?;
-                ensure!(parsed.is_object(), "Expected a JSON object for --json-stdin");
+                ensure!(
+                    parsed.is_object(),
+                    "Expected a JSON object for --json-stdin"
+                );
                 parsed
             } else {
                 Value::String(raw)
@@ -348,9 +351,10 @@ async fn deliver(s: &SharedDaemon, id: &str, r: &Item) -> Result<State> {
     };
     let listed = requests::local(s, remote(Query::List)).await?;
     if let (Some(target), Some(offer)) = (&r.target, &r.offer) {
-        let valid_offer = listed["offers"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|o| o["offer"] == *offer && o["target"] == *target));
+        let valid_offer = listed["offers"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|o| o["offer"] == *offer && o["target"] == *target)
+        });
         if !valid_offer {
             return Ok(State::Blocked);
         }
@@ -363,7 +367,9 @@ async fn deliver(s: &SharedDaemon, id: &str, r: &Item) -> Result<State> {
             let Some(current) = st.outbox.get_mut(id) else {
                 return Ok((false, false));
             };
-            if !current.active() || current.nonce != r.nonce || now_unix_secs() >= current.created + DAY
+            if !current.active()
+                || current.nonce != r.nonce
+                || now_unix_secs() >= current.created + DAY
             {
                 return Ok((false, false));
             }

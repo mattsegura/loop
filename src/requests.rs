@@ -158,7 +158,11 @@ pub struct Limit {
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Inbox {
-    #[serde(default, alias = "receiving", skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(
+        default,
+        alias = "receiving",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
     accept_open: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sent: Vec<Sent>,
@@ -350,9 +354,7 @@ pub(crate) fn validate_text(text: &str, max: usize) -> Result<()> {
 
 fn validate_source_label(label: &str) -> Result<()> {
     ensure!(
-        !label.trim().is_empty()
-            && label.len() <= 128
-            && !label.chars().any(char::is_control),
+        !label.trim().is_empty() && label.len() <= 128 && !label.chars().any(char::is_control),
         "Invalid fulfillment source label"
     );
     Ok(())
@@ -675,10 +677,17 @@ pub(crate) async fn receive(s: &SharedDaemon, id: &str, q: Query) -> Result<Valu
                         .and_then(Value::as_str)
                         .context("Open requests require nonempty plain text")?;
                     validate_text(text, MAX_TEXT_INPUT)?;
-                    (true, String::new(), String::new(), Some(Value::String(text.to_owned())))
+                    (
+                        true,
+                        String::new(),
+                        String::new(),
+                        Some(Value::String(text.to_owned())),
+                    )
                 }
                 Some(t_name) => {
-                    let o_key = offer.as_deref().context("Capability request requires an offer")?;
+                    let o_key = offer
+                        .as_deref()
+                        .context("Capability request requires an offer")?;
                     let o = st
                         .inbox
                         .offers
@@ -800,7 +809,10 @@ async fn remote(s: &SharedDaemon, peer: &str, cwd: &str, q: Query) -> Result<Val
         } => {
             valid_id(id)?;
             if target.is_none() {
-                ensure!(open_allowed, "Open requests are outside the workspace scope");
+                ensure!(
+                    open_allowed,
+                    "Open requests are outside the workspace scope"
+                );
                 ensure!(offer.is_none(), "Open requests do not take an offer");
                 let text = input
                     .as_ref()
@@ -808,7 +820,9 @@ async fn remote(s: &SharedDaemon, peer: &str, cwd: &str, q: Query) -> Result<Val
                     .context("Open requests require nonempty plain text")?;
                 validate_text(text, MAX_TEXT_INPUT)?;
             } else {
-                let offer_key = offer.as_deref().context("Capability request requires an offer")?;
+                let offer_key = offer
+                    .as_deref()
+                    .context("Capability request requires an offer")?;
                 ensure!(
                     offer_key
                         .split_once('.')
@@ -830,7 +844,10 @@ async fn remote(s: &SharedDaemon, peer: &str, cwd: &str, q: Query) -> Result<Val
         Query::Status { id, target } | Query::Cancel { id, target } => {
             valid_id(id)?;
             if target.is_none() {
-                ensure!(open_allowed, "Open requests are outside the workspace scope");
+                ensure!(
+                    open_allowed,
+                    "Open requests are outside the workspace scope"
+                );
             }
         }
         Query::List => {}
@@ -895,10 +912,16 @@ async fn remote(s: &SharedDaemon, peer: &str, cwd: &str, q: Query) -> Result<Val
                 })
         })
     };
-    if result.get("sharedOffer").is_some_and(|v| !visible_target(v)) {
+    if result
+        .get("sharedOffer")
+        .is_some_and(|v| !visible_target(v))
+    {
         result.as_object_mut().unwrap().remove("sharedOffer");
     }
-    if result.get("sharedGrant").is_some_and(|v| !visible_target(v)) {
+    if result
+        .get("sharedGrant")
+        .is_some_and(|v| !visible_target(v))
+    {
         result.as_object_mut().unwrap().remove("sharedGrant");
     }
     if list {
@@ -1271,7 +1294,11 @@ async fn fulfill(s: &SharedDaemon, ticket: String, fulfillment: Fulfillment) -> 
                         cert.admit(&r.peer)?;
                     }
                     pin(st, &r.peer, &target)?;
-                    let cap = st.targets.get(&target).context("Unknown capability")?.clone();
+                    let cap = st
+                        .targets
+                        .get(&target)
+                        .context("Unknown capability")?
+                        .clone();
                     let stdin_bytes = encode_capability_stdin(&cap, &input)?;
                     let end = st
                         .check_capability(&me, &target)?
@@ -1355,8 +1382,7 @@ async fn fulfill(s: &SharedDaemon, ticket: String, fulfillment: Fulfillment) -> 
                         .map_or(u64::MAX, |b| b.expires_at);
                     let mut deadline = end;
                     if let Some(ref l) = limit {
-                        deadline =
-                            apply_bounded_grant(st, &me, &r.peer, &r.target, l, r.execute)?;
+                        deadline = apply_bounded_grant(st, &me, &r.peer, &r.target, l, r.execute)?;
                     } else {
                         ensure!(
                             !st.peers[&r.peer]
@@ -1416,12 +1442,7 @@ async fn fulfill(s: &SharedDaemon, ticket: String, fulfillment: Fulfillment) -> 
     }
 }
 
-fn spawn_execution(
-    s: SharedDaemon,
-    ticket: String,
-    work: Work,
-    cancelled: watch::Receiver<bool>,
-) {
+fn spawn_execution(s: SharedDaemon, ticket: String, work: Work, cancelled: watch::Receiver<bool>) {
     tokio::spawn(async move {
         let outcome = execute(s.store.data_dir(), work, cancelled).await;
         let saved = s
@@ -1534,7 +1555,10 @@ async fn execute(
 fn parse_stdin_value(raw: String, json_input: bool) -> Result<Value> {
     if json_input {
         let parsed: Value = serde_json::from_str(&raw).context("Expected valid JSON input")?;
-        ensure!(parsed.is_object(), "Expected a JSON object for --json-stdin");
+        ensure!(
+            parsed.is_object(),
+            "Expected a JSON object for --json-stdin"
+        );
         Ok(parsed)
     } else {
         Ok(Value::String(raw))
@@ -1545,10 +1569,7 @@ fn parse_stdin_value(raw: String, json_input: bool) -> Result<Value> {
 /// the peer wire or agent MCP tool surface.
 pub fn parse(args: &[String], cwd: String, input: Option<String>) -> Result<Action> {
     let words = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let address = |s: &str| {
-        s.split_once('/')
-            .map(|(p, t)| (p.to_owned(), t.to_owned()))
-    };
+    let address = |s: &str| s.split_once('/').map(|(p, t)| (p.to_owned(), t.to_owned()));
     let manage = |peer: &str, target: &str, change| Action::Manage {
         peer: peer.into(),
         target: target.into(),
@@ -1572,7 +1593,9 @@ pub fn parse(args: &[String], cwd: String, input: Option<String>) -> Result<Acti
                 id: id.to_string(),
                 target: None,
                 offer: None,
-                input: Some(Value::String(input.context("Expected request text on stdin")?)),
+                input: Some(Value::String(
+                    input.context("Expected request text on stdin")?,
+                )),
             },
         },
         ["submit", dest, offer, id] => {
