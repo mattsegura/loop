@@ -27,6 +27,7 @@ use crate::whitelist::validate_cmd_invocation;
 
 pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB total stdout+stderr cap
 const OUTPUT_CHUNK_BYTES: usize = 64 * 1024; // 64 KiB raw -> ~87 KiB base64 JSON frame (<< 1 MiB cap)
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const SAFE_BASE_ENV: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "TMP", "TEMP",
 ];
@@ -79,12 +80,12 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     if *cancel_rx.borrow() {
-        return send_exit_error(&client_writer, 130, "Command cancelled".into()).await;
+        return send_exit_error(&client_writer, 130, "Command cancelled".into(), true).await;
     }
 
     // 1. Validate raw caller arguments first (fail-closed before invoking hooks).
     if let Err(err) = validate_cmd_invocation(target, caller_args) {
-        return send_exit_error(&client_writer, 126, err.to_string()).await;
+        return send_exit_error(&client_writer, 126, err.to_string(), true).await;
     }
 
     // 2. Run matching before_call hooks (cancel-safe: revoking/disconnecting kills pending hooks).
@@ -98,13 +99,14 @@ where
         match hook_res {
             Some(Ok(outcome)) => (outcome.args, outcome.extra_env),
             Some(Err(err)) => {
-                return send_exit_error(&client_writer, 126, format!("{err:#}")).await;
+                return send_exit_error(&client_writer, 126, format!("{err:#}"), true).await;
             }
             None => {
                 return send_exit_error(
                     &client_writer,
                     130,
                     "Command cancelled during before_call hook".into(),
+                    true,
                 )
                 .await;
             }
@@ -113,13 +115,13 @@ where
 
     // Re-check cancellation right before spawning so a peer revoked during a slow hook can never exec.
     if *cancel_rx.borrow() {
-        return send_exit_error(&client_writer, 130, "Command cancelled".into()).await;
+        return send_exit_error(&client_writer, 130, "Command cancelled".into(), true).await;
     }
 
     // Re-validate args after before_call rewrites so a hook cannot bypass bounds or subcommand rules.
     if !before_hooks.is_empty() {
         if let Err(err) = validate_cmd_invocation(target, &effective_args) {
-            return send_exit_error(&client_writer, 126, err.to_string()).await;
+            return send_exit_error(&client_writer, 126, err.to_string(), true).await;
         }
     }
 
@@ -148,6 +150,7 @@ where
                     &client_writer,
                     126,
                     "Open target requires a program after `--`".into(),
+                    true,
                 )
                 .await;
             };
@@ -195,6 +198,7 @@ where
                 &client_writer,
                 126,
                 format!("Configured directory does not exist: {dir}"),
+                true,
             )
             .await;
         }
@@ -208,6 +212,7 @@ where
                 &client_writer,
                 127,
                 format!("Failed to spawn \"{program}\": {err}"),
+                true,
             )
             .await;
         }
@@ -252,8 +257,14 @@ where
                             data: b64_encode(&buf[..take]),
                         };
                         let mut w = out_writer.lock().await;
-                        if write_json_line(&mut *w, &frame).await.is_err() {
-                            break;
+                        match tokio::time::timeout(
+                            STREAM_WRITE_TIMEOUT,
+                            write_json_line(&mut *w, &frame),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
                         }
                     }
                 }
@@ -287,8 +298,14 @@ where
                             data: b64_encode(&buf[..take]),
                         };
                         let mut w = err_writer.lock().await;
-                        if write_json_line(&mut *w, &frame).await.is_err() {
-                            break;
+                        match tokio::time::timeout(
+                            STREAM_WRITE_TIMEOUT,
+                            write_json_line(&mut *w, &frame),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
                         }
                     }
                 }
@@ -342,14 +359,51 @@ where
                 match msg {
                     Ok(Some(RunClientMsg::Stdin { data })) => {
                         if let (Some(ref mut sin), Ok(raw)) = (&mut child_stdin, b64_decode(&data)) {
-                            if sin.write_all(&raw).await.is_err() {
+                            let write_err = tokio::select! {
+                                res = sin.write_all(&raw) => res.is_err(),
+                                status = child.wait() => {
+                                    match status {
+                                        Ok(st) => {
+                                            exit_code = st.code().unwrap_or(1);
+                                        }
+                                        Err(e) => {
+                                            exit_code = 1;
+                                            run_error = Some(format!("Process wait error: {e}"));
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ = &mut deadline => {
+                                    timed_out = true;
+                                    exit_code = 124;
+                                    run_error = Some(format!("Command timed out after {}s", timeout.as_secs()));
+                                    kill_process_group(child_pid);
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    break;
+                                }
+                                _ = wait_cancelled(&mut cancel_rx) => {
+                                    cancelled = true;
+                                    exit_code = 130;
+                                    run_error = Some("Command cancelled (peer disconnected or revoked)".into());
+                                    kill_process_group(child_pid);
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    break;
+                                }
+                            };
+                            if write_err {
                                 child_stdin = None;
                             }
                         }
                     }
                     Ok(Some(RunClientMsg::Eof)) => {
                         if let Some(mut sin) = child_stdin.take() {
-                            let _ = sin.shutdown().await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                sin.shutdown(),
+                            )
+                            .await;
                         }
                     }
                     Ok(Some(RunClientMsg::Cancel)) => {
@@ -364,7 +418,11 @@ where
                     Ok(None) => {
                         reader_open = false;
                         if let Some(mut sin) = child_stdin.take() {
-                            let _ = sin.shutdown().await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                sin.shutdown(),
+                            )
+                            .await;
                         }
                         if cancel_on_eof {
                             cancelled = true;
@@ -441,6 +499,7 @@ where
             &client_writer,
             exit_code,
             run_error.unwrap_or_else(|| "Command cancelled".into()),
+            false,
         )
         .await;
         return Ok(());
@@ -459,29 +518,34 @@ where
         };
         match hook_res {
             Some(Ok(processed)) => {
-                let mut w = client_writer.lock().await;
-                write_chunked_output(&mut *w, &processed.stdout, false).await?;
-                write_chunked_output(&mut *w, &processed.stderr, true).await?;
-                write_json_line(
-                    &mut *w,
-                    &RunServerMsg::Exit {
-                        code: processed.exit_code,
-                        timed_out,
-                        truncated: truncated.load(Ordering::Relaxed),
-                        error: run_error,
-                    },
-                )
-                .await?;
+                let exit_msg = RunServerMsg::Exit {
+                    code: processed.exit_code,
+                    timed_out,
+                    truncated: truncated.load(Ordering::Relaxed),
+                    pre_exec: false,
+                    error: run_error,
+                };
+                let write_fut = async {
+                    let mut w = client_writer.lock().await;
+                    write_chunked_output(&mut *w, &processed.stdout, false).await?;
+                    write_chunked_output(&mut *w, &processed.stderr, true).await?;
+                    write_server_msg(&mut *w, &exit_msg).await
+                };
+                tokio::select! {
+                    res = write_fut => res?,
+                    _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+                }
             }
             Some(Err(err)) => {
                 // Fail closed: never emit unredacted output if an after_call hook failed.
-                return send_exit_error(&client_writer, 126, format!("{err:#}")).await;
+                return send_exit_error(&client_writer, 126, format!("{err:#}"), false).await;
             }
             None => {
                 return send_exit_error(
                     &client_writer,
                     130,
                     "Command cancelled during after_call hook".into(),
+                    false,
                 )
                 .await;
             }
@@ -489,18 +553,31 @@ where
         return Ok(());
     }
 
-    let mut w = client_writer.lock().await;
-    write_json_line(
-        &mut *w,
-        &RunServerMsg::Exit {
-            code: exit_code,
-            timed_out,
-            truncated: truncated.load(Ordering::Relaxed),
-            error: run_error,
-        },
-    )
-    .await?;
+    let exit_msg = RunServerMsg::Exit {
+        code: exit_code,
+        timed_out,
+        truncated: truncated.load(Ordering::Relaxed),
+        pre_exec: false,
+        error: run_error,
+    };
+    let write_fut = async {
+        let mut w = client_writer.lock().await;
+        write_server_msg(&mut *w, &exit_msg).await
+    };
+    tokio::select! {
+        res = write_fut => res?,
+        _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+    }
     Ok(())
+}
+
+async fn write_server_msg<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &RunServerMsg,
+) -> Result<()> {
+    tokio::time::timeout(STREAM_WRITE_TIMEOUT, write_json_line(writer, msg))
+        .await
+        .map_err(|_| anyhow!("Timed out writing stream frame"))?
 }
 
 async fn write_chunked_output<W: AsyncWrite + Unpin>(
@@ -518,7 +595,7 @@ async fn write_chunked_output<W: AsyncWrite + Unpin>(
                 data: b64_encode(chunk),
             }
         };
-        write_json_line(writer, &msg).await?;
+        write_server_msg(writer, &msg).await?;
     }
     Ok(())
 }
@@ -527,14 +604,18 @@ async fn send_exit_error<W: AsyncWrite + Unpin>(
     writer: &Arc<Mutex<W>>,
     code: i32,
     error: String,
+    pre_exec: bool,
 ) -> Result<()> {
-    let mut w = writer.lock().await;
-    write_json_line(
+    let mut w = tokio::time::timeout(STREAM_WRITE_TIMEOUT, writer.lock())
+        .await
+        .map_err(|_| anyhow!("Timed out acquiring stream writer"))?;
+    write_server_msg(
         &mut *w,
         &RunServerMsg::Exit {
             code,
             timed_out: false,
             truncated: false,
+            pre_exec,
             error: Some(error),
         },
     )
@@ -665,6 +746,10 @@ pub async fn bridge_pipe_child<R, W>(
         _ = wait_cancelled(&mut cancel_rx) => {
             a2b.abort();
             b2a.abort();
+            kill_process_group(child.id());
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            pg_guard.disarm();
         }
     }
 }

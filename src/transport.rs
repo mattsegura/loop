@@ -16,11 +16,15 @@ use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use crate::protocol::LOOP_PIPE_ALPN;
 
 pub const MAX_INBOUND_CONNS: usize = 128;
+pub const MAX_UNKNOWN_INBOUND_CONNS: usize = 24;
+pub const MAX_PENDING_HANDSHAKES: usize = 32;
 pub const MAX_INBOUND_STREAMS: usize = 256;
 pub const MAX_CONCURRENT_RUNS: usize = 32;
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
 pub const UNKNOWN_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const TUNNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(125);
 
 pub struct PeerTransport {
     endpoint: Endpoint,
@@ -35,6 +39,9 @@ pub struct PeerTransport {
     /// a socket if `loop revoke` ran while `endpoint.connect` was awaiting.
     revoke_epochs: Mutex<HashMap<EndpointId, u64>>,
     inbound_conn_sem: Arc<Semaphore>,
+    unknown_conn_sem: Arc<Semaphore>,
+    handshake_sem: Arc<Semaphore>,
+    pub(crate) map_slots: Semaphore,
     inbound_stream_sem: Arc<Semaphore>,
     run_sem: Arc<Semaphore>,
 }
@@ -48,6 +55,9 @@ impl PeerTransport {
             peer_cancels: Mutex::new(HashMap::new()),
             revoke_epochs: Mutex::new(HashMap::new()),
             inbound_conn_sem: Arc::new(Semaphore::new(MAX_INBOUND_CONNS)),
+            unknown_conn_sem: Arc::new(Semaphore::new(MAX_UNKNOWN_INBOUND_CONNS)),
+            handshake_sem: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            map_slots: Semaphore::new(MAX_INBOUND_CONNS),
             inbound_stream_sem: Arc::new(Semaphore::new(MAX_INBOUND_STREAMS)),
             run_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
         }
@@ -65,12 +75,29 @@ impl PeerTransport {
         self.inbound_conn_sem.clone().try_acquire_owned().ok()
     }
 
+    pub fn try_acquire_unknown_conn(&self) -> Option<OwnedSemaphorePermit> {
+        self.unknown_conn_sem.clone().try_acquire_owned().ok()
+    }
+
+    pub fn try_acquire_handshake(&self) -> Option<OwnedSemaphorePermit> {
+        self.handshake_sem.clone().try_acquire_owned().ok()
+    }
+
     pub fn try_acquire_inbound_stream(&self) -> Option<OwnedSemaphorePermit> {
         self.inbound_stream_sem.clone().try_acquire_owned().ok()
     }
 
     pub fn try_acquire_run(&self) -> Option<OwnedSemaphorePermit> {
         self.run_sem.clone().try_acquire_owned().ok()
+    }
+
+    pub async fn peer_revoke_epoch(&self, remote_ep: EndpointId) -> u64 {
+        self.revoke_epochs
+            .lock()
+            .await
+            .get(&remote_ep)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn collect_self_addrs(&self) -> (Vec<String>, Option<String>) {
@@ -98,6 +125,40 @@ impl PeerTransport {
         }
         let relay_url = ep_addr.relay_urls().next().map(|u| u.to_string());
         (addrs, relay_url)
+    }
+
+    /// Snapshot known peers only. Never dial a peer just to refresh the dashboard.
+    pub(crate) async fn link_samples(
+        &self,
+        peers: &[crate::protocol::PeerSummary],
+    ) -> Vec<crate::protocol::LinkSample> {
+        let connections: Vec<_> = {
+            let map = self.conns.lock().await;
+            peers
+                .iter()
+                .filter_map(|p| p.endpoint_id.parse::<EndpointId>().ok())
+                .filter_map(|id| map.get(&id))
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        connections
+            .into_iter()
+            .filter(|c| c.close_reason().is_none())
+            .map(|c| {
+                let stats = c.stats();
+                let paths = c.paths();
+                let path = paths.iter().find(|p| p.is_selected());
+                crate::protocol::LinkSample {
+                    endpoint_id: c.remote_id().to_string(),
+                    connection: c.stable_id(),
+                    received: stats.udp_rx.bytes,
+                    sent: stats.udp_tx.bytes,
+                    rtt_us: path.as_ref().map(|p| p.rtt().as_micros() as u64),
+                    relay: path.map(|p| p.is_relay()),
+                }
+            })
+            .collect()
     }
 
     /// Registers a live connection (inbound or outbound) for reuse and revocation tracking.
@@ -148,30 +209,15 @@ impl PeerTransport {
             return Ok((existing, false));
         }
 
-        let epoch_before = self
-            .revoke_epochs
-            .lock()
-            .await
-            .get(&target_id)
-            .copied()
-            .unwrap_or(0);
+        let epoch_before = self.peer_revoke_epoch(target_id).await;
 
         let addr = build_peer_endpoint_addr(endpoint_id, addrs, relay_url)?;
-        let conn = tokio::time::timeout(
-            DIAL_TIMEOUT,
-            self.endpoint.connect(addr, LOOP_PIPE_ALPN),
-        )
-        .await
-        .context("Timed out connecting to peer over QUIC")?
-        .context("Failed to connect to peer over QUIC")?;
-
-        let epoch_after = self
-            .revoke_epochs
-            .lock()
+        let conn = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, LOOP_PIPE_ALPN))
             .await
-            .get(&target_id)
-            .copied()
-            .unwrap_or(0);
+            .context("Timed out connecting to peer over QUIC")?
+            .context("Failed to connect to peer over QUIC")?;
+
+        let epoch_after = self.peer_revoke_epoch(target_id).await;
         if epoch_after != epoch_before {
             conn.close(403u32.into(), b"peer revoked");
             return Err(anyhow!("Peer was revoked while dialing"));
@@ -206,13 +252,16 @@ impl PeerTransport {
         bool,
     )> {
         let target_id = EndpointId::from_str(endpoint_id).context("Invalid peer EndpointId")?;
-        let (conn, is_new) = self.get_or_connect_peer(endpoint_id, addrs, relay_url).await?;
+        let (conn, is_new) = self
+            .get_or_connect_peer(endpoint_id, addrs, relay_url)
+            .await?;
         match conn.open_bi().await {
             Ok((send, recv)) => Ok((conn, send, recv, is_new)),
             Err(_) => {
                 self.unregister_conn(target_id, conn.stable_id()).await;
-                let (fresh, fresh_is_new) =
-                    self.get_or_connect_peer(endpoint_id, addrs, relay_url).await?;
+                let (fresh, fresh_is_new) = self
+                    .get_or_connect_peer(endpoint_id, addrs, relay_url)
+                    .await?;
                 let (send, recv) = fresh
                     .open_bi()
                     .await
@@ -225,7 +274,9 @@ impl PeerTransport {
     /// Returns a watch receiver that fires `true` immediately if `remote_ep` is revoked.
     pub async fn subscribe_peer_cancel(&self, remote_ep: EndpointId) -> watch::Receiver<bool> {
         let mut map = self.peer_cancels.lock().await;
-        let tx = map.entry(remote_ep).or_insert_with(|| watch::channel(false).0);
+        let tx = map
+            .entry(remote_ep)
+            .or_insert_with(|| watch::channel(false).0);
         if *tx.borrow() {
             *tx = watch::channel(false).0;
         }

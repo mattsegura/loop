@@ -74,12 +74,30 @@ pub async fn rpc_call(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonData
     if !reply.ok {
         return Err(anyhow!(
             "{}",
-            reply.error.unwrap_or_else(|| "Daemon request failed".into())
+            reply
+                .error
+                .unwrap_or_else(|| "Daemon request failed".into())
         ));
     }
-    reply
+    let data = reply
         .data
-        .ok_or_else(|| anyhow!("Daemon returned empty success payload"))
+        .ok_or_else(|| anyhow!("Daemon returned empty success payload"))?;
+    // Shutdown is acknowledged before QUIC has drained. Synchronize a subsequent
+    // start with the daemon lock, including shutdown initiated by an MCP approval.
+    if matches!(&data, DaemonData::Shutdown(_))
+        || matches!(&data,DaemonData::Report{report} if report["replyType"]=="shutdown")
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while crate::sys::DaemonLock::acquire(data_dir).is_err() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "Shutdown accepted but the daemon lock is still held. Check loop status."
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    Ok(data)
 }
 
 /// Spawns `loop up --foreground` as a detached background process and waits until `loop.sock` answers.
@@ -96,8 +114,13 @@ pub async fn start_daemon_background(
     }
 
     ensure_private_dir(data_dir)?;
-    let exe = std::env::current_exe().context("Cannot locate current loop executable")?;
+    // macOS may return a loop-ui or loop-mcp symlink. Start the daemon under the Core
+    // executable's name so its "up" command is not interpreted as an adapter option.
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .context("Cannot locate current loop executable")?;
     let log_path = data_dir.join("daemon.log");
+    let _ = crate::sys::rotate_private_log_if_large(&log_path, 10 * 1024 * 1024);
     let log_file = open_private_append(&log_path)?;
     let err_file = log_file.try_clone()?;
 
@@ -132,12 +155,25 @@ pub async fn start_daemon_background(
         }
     }
 
-    let mut child = cmd.spawn().context("Failed to spawn background loop daemon")?;
+    let mut child = cmd
+        .spawn()
+        .context("Failed to spawn background loop daemon")?;
 
     // Wait up to 8s for loop.sock to answer Status; clean up child on timeout.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         if let Ok(Some(status)) = child.try_wait() {
+            // Other clients can start Core concurrently. Give the lock holder
+            // time to finish binding the control socket.
+            for _ in 0..20 {
+                if let Ok(DaemonData::Status(mut live)) =
+                    rpc_call(data_dir, &DaemonRequest::Status).await
+                {
+                    live.already_running = true;
+                    return Ok(live);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
             return Err(anyhow!(
                 "Loop daemon exited prematurely ({status}). Log ({}):\n{}",
@@ -252,6 +288,7 @@ pub async fn run_streaming(
                         timed_out,
                         truncated,
                         error,
+                        ..
                     }) => {
                         final_code = code;
                         final_timed_out = timed_out;
@@ -388,6 +425,7 @@ pub struct RunCapture {
     pub exit_code: i32,
     pub timed_out: bool,
     pub truncated: bool,
+    pub pre_exec: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub error: Option<String>,
@@ -404,56 +442,76 @@ pub async fn run_capture(
     let mut reader = BufReader::new(r);
     write_json_line(&mut w, req).await?;
 
-    if let Some(bytes) = stdin_bytes {
-        for chunk in bytes.chunks(8192) {
-            write_json_line(
-                &mut w,
-                &RunClientMsg::Stdin {
-                    data: b64_encode(chunk),
-                },
-            )
-            .await?;
+    let stdin_owned = stdin_bytes.map(|b| b.to_vec());
+    let stdin_task = tokio::spawn(async move {
+        if let Some(bytes) = stdin_owned {
+            for chunk in bytes.chunks(8192) {
+                if write_json_line(
+                    &mut w,
+                    &RunClientMsg::Stdin {
+                        data: b64_encode(chunk),
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
         }
-    }
-    write_json_line(&mut w, &RunClientMsg::Eof).await?;
+        let _ = write_json_line(&mut w, &RunClientMsg::Eof).await;
+        // Keep the Unix socket write half alive until Exit so early client exit
+        // is distinguishable from normal stdin EOF.
+        std::future::pending::<()>().await;
+    });
 
     let mut out = RunCapture {
         exit_code: 1,
         timed_out: false,
         truncated: false,
+        pre_exec: false,
         stdout: Vec::new(),
         stderr: Vec::new(),
         error: None,
     };
 
-    while let Some(msg) = read_json_line::<_, RunServerMsg>(&mut reader).await? {
-        match msg {
-            RunServerMsg::Stdout { data } => {
+    let res = loop {
+        match read_json_line::<_, RunServerMsg>(&mut reader).await {
+            Ok(Some(RunServerMsg::Stdout { data })) => {
                 if let Ok(bytes) = b64_decode(&data) {
                     out.stdout.extend_from_slice(&bytes);
                 }
             }
-            RunServerMsg::Stderr { data } => {
+            Ok(Some(RunServerMsg::Stderr { data })) => {
                 if let Ok(bytes) = b64_decode(&data) {
                     out.stderr.extend_from_slice(&bytes);
                 }
             }
-            RunServerMsg::Exit {
+            Ok(Some(RunServerMsg::Exit {
                 code,
                 timed_out,
                 truncated,
+                pre_exec,
                 error,
-            } => {
+            })) => {
                 out.exit_code = code;
                 out.timed_out = timed_out;
                 out.truncated = truncated;
+                out.pre_exec = pre_exec;
                 out.error = error;
-                break;
+                break Ok(out);
             }
+            Ok(None) => {
+                break Err(anyhow!(
+                    "Command stream closed before exit. Outcome unknown. Verify before retrying."
+                ));
+            }
+            Err(err) => break Err(err),
         }
-    }
+    };
 
-    Ok(out)
+    stdin_task.abort();
+    res
 }
 
 /// Live bidirectional raw tunnel stream opened through `loop.sock` (`pipe`, `tcp`, or `unix`).

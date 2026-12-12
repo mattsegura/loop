@@ -125,6 +125,10 @@ pub fn is_safe_hook_env_key(key: &str) -> bool {
     !(upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("BASH_FUNC_")
+        || upper.starts_with("GIT_CONFIG_KEY_")
+        || upper.starts_with("GIT_CONFIG_VALUE_")
+        || upper.starts_with("MALLOC_")
+        || (upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUNNER"))
         || matches!(
             upper.as_str(),
             "PATH"
@@ -147,12 +151,16 @@ pub fn is_safe_hook_env_key(key: &str) -> bool {
                 | "PYTHONPATH"
                 | "PYTHONSTARTUP"
                 | "PYTHONHOME"
+                | "PYTHONUSERBASE"
+                | "PYTHONINSPECT"
+                | "PYTHONBREAKPOINT"
                 | "NODE_OPTIONS"
                 | "NODE_PATH"
                 | "RUBYOPT"
                 | "RUBYLIB"
                 | "PERL5OPT"
                 | "PERL5LIB"
+                | "PERL5DB"
                 | "JAVA_TOOL_OPTIONS"
                 | "CLASSPATH"
                 | "GIT_SSH"
@@ -162,15 +170,44 @@ pub fn is_safe_hook_env_key(key: &str) -> bool {
                 | "GIT_CONFIG_PARAMETERS"
                 | "GIT_CONFIG_GLOBAL"
                 | "GIT_CONFIG_SYSTEM"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_PAGER"
+                | "GIT_EDITOR"
+                | "GIT_SEQUENCE_EDITOR"
+                | "GIT_ASKPASS"
+                | "GIT_TEMPLATE_DIR"
+                | "GIT_DIR"
+                | "GIT_WORK_TREE"
+                | "SSH_ASKPASS"
                 | "EDITOR"
                 | "VISUAL"
                 | "PAGER"
+                | "MANPAGER"
+                | "BROWSER"
+                | "LESSOPEN"
+                | "LESSCLOSE"
+                | "FCEDIT"
+                | "CDPATH"
                 | "SSL_CERT_FILE"
                 | "SSL_CERT_DIR"
+                | "OPENSSL_CONF"
+                | "OPENSSL_ENGINES"
+                | "SSLKEYLOGFILE"
                 | "HTTP_PROXY"
                 | "HTTPS_PROXY"
                 | "ALL_PROXY"
                 | "NO_PROXY"
+                | "XDG_CONFIG_HOME"
+                | "XDG_DATA_HOME"
+                | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+                | "CURL_HOME"
+                | "NETRC"
+                | "AWS_CONFIG_FILE"
+                | "KUBECONFIG"
+                | "GLIBC_TUNABLES"
+                | "LOCPATH"
+                | "NLSPATH"
         ))
 }
 

@@ -5,11 +5,12 @@
 
 #![cfg(unix)]
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn loop_bin() -> &'static str {
     env!("CARGO_BIN_EXE_loop")
@@ -266,7 +267,6 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
         .unwrap();
     std::thread::sleep(Duration::from_millis(250));
     if let Ok(mut s) = std::net::TcpStream::connect("127.0.0.1:19997") {
-        use std::io::Read;
         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = [0u8; 16];
         let n = s.read(&mut buf).unwrap_or(0);
@@ -319,4 +319,80 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
     assert_eq!(res["stdout"].as_str().unwrap().trim(), "client-secret");
     let (ok, res) = run_loop_json(client_dir.path(), None, &["run", "workstation/echo", "--", "nope"]);
     assert!(!ok, "revoked peer must stay blocked inbound even after host joins it: {res}");
+}
+
+#[test]
+fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
+    let laptop = TempDir::new("owner");
+    let tv = TempDir::new("tv");
+    let agent = TempDir::new("agent");
+    let call = |dir: &TempDir, args: &[&str]| {
+        let (ok, data) = run_loop_json(dir.path(), Some(dir.path()), args);
+        assert!(ok, "{} failed: {data}", args[0]);
+        data
+    };
+    let denied = |dir: &TempDir, args: &[&str]| {
+        let (ok, _) = run_loop_json(dir.path(), Some(dir.path()), args);
+        assert!(!ok, "unexpected success: {}", args[0]);
+    };
+    let wait_member_count = |dir: &TempDir, count: usize| {
+        let start = Instant::now();
+        loop {
+            let status = call(dir, &["network", "status"]);
+            if status["members"].as_object().unwrap().len() == count {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(6), "{status}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    for (dir, name) in [(&laptop, "laptop"), (&tv, "tv"), (&agent, "agent")] {
+        call(dir, &["up", "--name", name, "--no-relay"]);
+    }
+    call(&laptop, &["network", "create"]);
+    let first = call(&laptop, &["network", "invite", "tv"]);
+    let ticket = first["ticket"].as_str().unwrap();
+    denied(&tv, &["join", ticket]);
+    call(&tv, &["network", "join", ticket]);
+    denied(&agent, &["network", "join", ticket]);
+    denied(&tv, &["network", "invite", "other"]);
+    for name in ["mute", "private"] {
+        call(&tv, &["expose", "cmd", name, "--no-args", "--", "/bin/echo", name]);
+    }
+    denied(&laptop, &["run", "tv/mute"]);
+    call(&tv, &["expose", "shell"]);
+    denied(&tv, &["network", "share", "shell"]);
+    denied(&tv, &["network", "share", "*"]);
+    call(&tv, &["network", "share", "mute"]);
+    let second = call(&laptop, &["network", "invite", "agent"]);
+    call(&agent, &["network", "join", second["ticket"].as_str().unwrap()]);
+    call(&laptop, &["down"]);
+    wait_member_count(&tv, 3);
+    let map = call(&agent, &["map"]);
+    assert!(map["machines"].as_array().unwrap().iter()
+        .any(|m| m["name"] == "laptop" && m["online"] == false), "{map}");
+    let targets = map["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1, "{map}");
+    assert_eq!(targets[0]["target"], "tv/mute");
+    assert_eq!(call(&agent, &["run", "tv/mute"])["stdout"], "mute\n");
+    denied(&agent, &["run", "tv/private"]);
+    call(&tv, &["expose", "cmd", "mute", "--no-args", "--", "/bin/echo", "mute"]);
+    denied(&agent, &["run", "tv/mute"]);
+    call(&tv, &["network", "share", "mute"]);
+    call(&tv, &["network", "unshare"]);
+    denied(&agent, &["run", "tv/mute"]);
+    call(&tv, &["network", "share", "mute"]);
+    // Restart without the owner. The returning peer
+    // announces its address directly to the other member.
+    call(&tv, &["down"]);
+    call(&tv, &["up", "--no-relay"]);
+    assert_eq!(call(&tv, &["network", "status"])["shared"], json!(["mute"]));
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(call(&agent, &["run", "tv/mute"])["stdout"], "mute\n");
+    call(&laptop, &["up", "--no-relay"]);
+    call(&laptop, &["network", "remove", "agent"]);
+    wait_member_count(&tv, 2);
+    denied(&agent, &["run", "tv/mute"]);
+    call(&tv, &["network", "share", "mute"]);
+    denied(&agent, &["run", "tv/mute"]);
 }

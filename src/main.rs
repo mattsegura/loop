@@ -18,6 +18,10 @@ use loop_pipe::protocol::{DaemonData, DaemonRequest};
 use loop_pipe::state::DEFAULT_CMD_TIMEOUT_SECS;
 use loop_pipe::whitelist::{resolve_folder_scope, update_project_scope};
 
+mod dashboard;
+mod mcp;
+mod workflows;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn help_text() -> &'static str {
@@ -25,11 +29,30 @@ fn help_text() -> &'static str {
 loop — Encrypted peer-to-peer capability pipe and default-deny command/port/stdio whitelist (Rust + iroh QUIC)
 
 Usage:
+  loop [--dir <dir>]                  Open dashboard in a terminal
+  loop ui [--dir <dir>] [--no-relay]  Open dashboard explicitly
+  loop ui --help                      Show dashboard options
+  loop mcp [--no-auto-start] [--no-relay] [--cwd <dir>] [--peer <peer>]
+  loop approvals [list | approve <id> | deny <id>]
+  loop ui --demo                      Preview using sample devices
   loop [--dir <dir>] [--json] <command> [options]
 
   loop up [--name <label>] [--foreground] [--relay-url <url>] [--no-relay]
   loop down
   loop status
+  loop doctor [peer[/target]]
+  loop access
+  loop add --discover <program or capability>
+  loop describe <target> <capability.json>
+  loop verify <provider>/<target>
+  loop add [--check] <manifest.json>
+  loop add [--check] <name> --desc <text> -- <program> [fixed arguments...]
+  loop run --operation-id <id> <target> [-- args...]  (captured, no stdin)
+  loop submit [--operation-id <id>] [--providers peer1,peer2] <peer/target or capability> [-- args...]
+  loop jobs [--after <id>] | job <id> | receipt <id> | cancel <id>
+
+  loop network create | status | invite <name> | join <loopnet1_ticket> [--no-relay]
+  loop network share <target1,target2> | unshare | remove <peer> | transfer <peer> | leave | recover
 
   loop invite [--auto-allow] [--ttl-hours 24] [--max-uses 1]
   loop join <loop1_ticket> [--name <label>] [--relay-url <url>] [--no-relay]
@@ -58,7 +81,7 @@ Notes:
   - Directional trust: `loop join` enables outbound calls to the host without exposing your local targets back. Run `loop allow <peer>` to grant inbound access.
   - Default-deny: peers access ONLY exposed targets. Use `loop expose shell` + `loop allow <peer> --all` for trusted full access.
   - Long-lived stdio streams: `loop expose pipe` + `loop pipe` bridges raw stdin/stdout across NAT with no byte cap or timeout (ideal for stdio MCP, LSP, or stream tools).
-  - Zero built-in add-ons: attach Vault, approvals, redaction, or audit logs via `loop hook`; plug any MCP client into `loop.sock` with the standalone `loop-mcp` binary.
+  - Agents use loop mcp. Review pending changes with P in the dashboard or loop approvals.
   - Portable folder scopes: `.loop.json` filters which peers/targets callers in a folder see and call.
 "
 }
@@ -148,6 +171,7 @@ struct ParsedRunArgs {
     no_scope: bool,
     target: String,
     cmd_args: Vec<String>,
+    operation_id: Option<String>,
 }
 
 /// Parses `loop run` arguments accurately without stealing target command flags:
@@ -165,6 +189,7 @@ fn parse_run_args(
     let mut no_scope = false;
     let mut target: Option<String> = None;
     let mut cmd_args: Vec<String> = Vec::new();
+    let mut operation_id = None;
 
     if let Some(sep_idx) = raw.iter().position(|a| a == "--") {
         let loop_part = &raw[..sep_idx];
@@ -172,6 +197,12 @@ fn parse_run_args(
         let mut i = 0;
         while i < loop_part.len() {
             match loop_part[i].as_str() {
+                "--operation-id" if target.is_none() => {
+                    if operation_id.is_some() {
+                        return Err(anyhow!("Use only one operation ID"));
+                    }
+                    operation_id = Some(next_val(loop_part, &mut i, "--operation-id")?.to_string());
+                }
                 "--dir" => {
                     data_dir = PathBuf::from(next_val(loop_part, &mut i, "--dir")?);
                 }
@@ -213,6 +244,12 @@ fn parse_run_args(
                 continue;
             }
             match a.as_str() {
+                "--operation-id" if target.is_none() => {
+                    if operation_id.is_some() {
+                        return Err(anyhow!("Use only one operation ID"));
+                    }
+                    operation_id = Some(next_val(raw, &mut i, "--operation-id")?.to_string());
+                }
                 "--dir" => {
                     data_dir = PathBuf::from(next_val(raw, &mut i, "--dir")?);
                 }
@@ -251,6 +288,7 @@ fn parse_run_args(
         no_scope,
         target,
         cmd_args,
+        operation_id,
     })
 }
 
@@ -328,17 +366,19 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli() -> Result<i32> {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.is_empty() || matches!(raw[0].as_str(), "help" | "-h" | "--help") {
-        println!("{}", help_text());
-        return Ok(0);
+    let mut argv = std::env::args();
+    let program = argv.next().unwrap_or_default();
+    let mut raw: Vec<String> = argv.collect();
+    match Path::new(&program).file_name().and_then(|n| n.to_str()) {
+        Some("loop-ui") => raw.insert(0, "ui".into()),
+        Some("loop-mcp") => raw.insert(0, "mcp".into()),
+        _ => {}
     }
-    if matches!(raw[0].as_str(), "-v" | "--version" | "version") {
-        println!("loop {VERSION}");
-        return Ok(0);
-    }
-
     let (lead_dir, lead_json, after_lead) = split_leading_flags(&raw)?;
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if after_lead.is_empty() && interactive && !lead_json {
+        return dashboard::run(lead_dir, &[], interactive).await;
+    }
     if after_lead.is_empty() || matches!(after_lead[0].as_str(), "help" | "-h" | "--help") {
         println!("{}", help_text());
         return Ok(0);
@@ -353,6 +393,20 @@ async fn run_cli() -> Result<i32> {
 
     if matches!(sub.as_str(), "run" | "call") {
         let parsed = parse_run_args(lead_dir, lead_json, sub_raw)?;
+        if let Some(id) = parsed.operation_id {
+            return workflows::tracked(
+                &parsed.data_dir,
+                DaemonRequest::Run {
+                    target: parsed.target,
+                    args: parsed.cmd_args,
+                    cwd: current_cwd_string(),
+                    no_scope: parsed.no_scope,
+                },
+                id,
+                parsed.json,
+            )
+            .await;
+        }
         let pipe_stdin = !std::io::stdin().is_terminal();
         let (code, maybe_json) = run_streaming(
             &parsed.data_dir,
@@ -376,6 +430,55 @@ async fn run_cli() -> Result<i32> {
     let (data_dir, json, args) = split_subcommand_global_flags(lead_dir, lead_json, sub_raw)?;
 
     match sub.as_str() {
+        "add" | "describe" | "verify" | "doctor" | "access" | "submit" | "receipt" | "job"
+        | "jobs" | "cancel" => workflows::run(&data_dir, &sub, &args, json).await,
+        "mcp" if json => Err(anyhow!("MCP uses JSON-RPC over stdio. Omit --json.")),
+        "mcp" => mcp::run(data_dir, &args).await,
+        "approvals" => {
+            use loop_pipe::management::{preview, Action};
+            let action = match args.as_slice() {
+                [] => Action::Pending,
+                [v] if v == "list" => Action::Pending,
+                [v, id] if v == "approve" || v == "deny" => Action::Decide {
+                    id: id.clone(),
+                    allow: v == "approve",
+                },
+                _ => {
+                    return Err(anyhow!(
+                        "Use loop approvals [list | approve <id> | deny <id>]"
+                    ))
+                }
+            };
+            let DaemonData::Report { report } =
+                rpc_call(&data_dir, &DaemonRequest::Management { action }).await?
+            else {
+                return Err(anyhow!("Incompatible daemon. Restart Loop."));
+            };
+            if json {
+                print_json(&report);
+            } else if let Some(items) = report["pending"].as_array() {
+                if items.is_empty() {
+                    println!("No pending MCP requests.");
+                }
+                for item in items {
+                    println!(
+                        "{}  {}",
+                        item["approvalId"].as_str().unwrap_or("?"),
+                        preview(item)
+                    );
+                }
+            } else {
+                println!(
+                    "{}",
+                    report["status"].as_str().unwrap_or("Decision recorded")
+                );
+            }
+            Ok(0)
+        }
+        "ui" if json => Err(anyhow!(
+            "Use loop --json status for machine-readable output."
+        )),
+        "ui" => dashboard::run(data_dir, &args, interactive).await,
         "up" => {
             let mut name: Option<String> = None;
             let mut foreground = false;
@@ -412,13 +515,9 @@ async fn run_cli() -> Result<i32> {
                 return Ok(0);
             }
 
-            let status = start_daemon_background(
-                &data_dir,
-                name.as_deref(),
-                relay_url.as_deref(),
-                no_relay,
-            )
-            .await?;
+            let status =
+                start_daemon_background(&data_dir, name.as_deref(), relay_url.as_deref(), no_relay)
+                    .await?;
 
             if json {
                 print_json(&status);
@@ -462,6 +561,75 @@ async fn run_cli() -> Result<i32> {
                 println!("Exposed targets: {}", status.target_count);
                 println!("Hooks: {}", status.hook_count);
                 println!("Socket: {}", status.socket);
+            }
+            Ok(0)
+        }
+
+        "network" => {
+            use loop_pipe::network::Action;
+            let words: Vec<_> = args.iter().map(String::as_str).collect();
+            let action = match words.as_slice() {
+                ["create"] => Action::Create,
+                ["status"] | [] => Action::Status,
+                ["invite", name] => Action::Invite { name: name.to_string() },
+                ["join", ticket] | ["join", ticket, "--no-relay"] => {
+                    start_daemon_background(&data_dir, None, env_relay_url().as_deref(), words.len() == 3).await?;
+                    Action::Join { ticket: ticket.to_string() }
+                }
+                ["share", targets] => Action::Share {
+                    targets: targets.split(',').map(|t| t.trim().to_owned()).collect(),
+                },
+                ["unshare"] => Action::Share { targets: vec![] },
+                ["transfer",peer]=>Action::Transfer{peer:peer.to_string()},
+                ["leave"]=>Action::Leave,
+                ["recover"]=>Action::Recover,
+                ["remove", peer] => Action::Remove { peer: peer.to_string() },
+                _ => return Err(anyhow!("Usage: loop network create | status | invite <name> | join <ticket> [--no-relay] | share <targets> | unshare | remove <peer> | transfer <peer> | leave | recover")),
+            };
+            match rpc_call(&data_dir, &DaemonRequest::Network { action }).await? {
+                DaemonData::Report { report } if json => print_json(&report),
+                DaemonData::Report { report } => {
+                    println!("{}", report["message"].as_str().unwrap_or_default())
+                }
+                DaemonData::Network(n) if json => print_json(&n),
+                DaemonData::Network(n) => {
+                    println!(
+                        "Network revision {}. Network-wide targets: {}",
+                        n.revision,
+                        if n.shared.is_empty() {
+                            "nothing".to_string()
+                        } else {
+                            n.shared.join(", ")
+                        }
+                    );
+                    if !n.individual.is_empty() {
+                        println!("Separate individual grants for {}. Run loop access for effective targets.",n.individual.join(", "));
+                    }
+                    if !n.pending.is_empty() {
+                        println!(
+                            "Awaiting confirmation of this revision from {}",
+                            n.pending.join(", ")
+                        );
+                    }
+                    if !n.pending_removals.is_empty() {
+                        println!(
+                            "Removal notification pending for {}",
+                            n.pending_removals.join(", ")
+                        );
+                    }
+                    for (id, name) in n.members {
+                        println!(
+                            "  {name} ({id}){}",
+                            if id == n.owner { " [owner]" } else { "" }
+                        );
+                    }
+                }
+                DaemonData::Invite(i) if json => print_json(&i),
+                DaemonData::Invite(i) => println!(
+                    "Private one-use invite, valid for 1 hour. Run on the joining device:\n  {}",
+                    i.join_command
+                ),
+                _ => return Err(anyhow!("Unexpected network response")),
             }
             Ok(0)
         }
@@ -548,13 +716,9 @@ async fn run_cli() -> Result<i32> {
             let ticket = ticket.ok_or_else(|| anyhow!("Usage: loop join <loop1_ticket>"))?;
 
             // Auto-start daemon if not running yet, honoring relay configuration.
-            let _ = start_daemon_background(
-                &data_dir,
-                name.as_deref(),
-                relay_url.as_deref(),
-                no_relay,
-            )
-            .await?;
+            let _ =
+                start_daemon_background(&data_dir, name.as_deref(), relay_url.as_deref(), no_relay)
+                    .await?;
 
             let DaemonData::Join(joined) =
                 rpc_call(&data_dir, &DaemonRequest::Join { ticket, name }).await?
@@ -569,7 +733,10 @@ async fn run_cli() -> Result<i32> {
                     joined.host_name, joined.host_device_id, joined.host_approval_status
                 );
                 if joined.host_approval_status == "pending" {
-                    println!("Ask the host owner to run: loop allow {}", joined.my_device_id);
+                    println!(
+                        "Ask the host owner to run: loop allow {}",
+                        joined.my_device_id
+                    );
                 }
             }
             Ok(0)
@@ -577,7 +744,8 @@ async fn run_cli() -> Result<i32> {
 
         "peers" => {
             reject_extra_args(&args, "loop peers")?;
-            let DaemonData::Peers(reply) = rpc_call(&data_dir, &DaemonRequest::Peers).await?
+            let DaemonData::Peers(reply) =
+                rpc_call(&data_dir, &DaemonRequest::Peers { metrics: false }).await?
             else {
                 return Err(anyhow!("Unexpected daemon reply for peers"));
             };
@@ -630,7 +798,9 @@ async fn run_cli() -> Result<i32> {
                         if peer.is_none() {
                             peer = Some(pos.to_string());
                         } else {
-                            return Err(anyhow!("Unexpected extra argument for `loop allow`: {pos}"));
+                            return Err(anyhow!(
+                                "Unexpected extra argument for `loop allow`: {pos}"
+                            ));
                         }
                         i += 1;
                     }
@@ -639,8 +809,8 @@ async fn run_cli() -> Result<i32> {
             if all && only.is_some() {
                 return Err(anyhow!("Cannot combine --all and --only on `loop allow`"));
             }
-            let peer = peer
-                .ok_or_else(|| anyhow!("Usage: loop allow <peer> [--only pat1,pat2 | --all]"))?;
+            let peer =
+                peer.ok_or_else(|| anyhow!("Usage: loop allow <peer> [--only pat1,pat2 | --all]"))?;
             let DaemonData::Allow(reply) =
                 rpc_call(&data_dir, &DaemonRequest::Allow { peer, only, all }).await?
             else {
@@ -831,13 +1001,24 @@ async fn run_cli() -> Result<i32> {
             } else {
                 println!("Machines ({}):", map.machines.len());
                 for m in &map.machines {
-                    let state = if m.online { "online" } else { "offline" };
+                    let state = if m.availability.is_empty() {
+                        if m.online {
+                            "online"
+                        } else {
+                            "unreachable"
+                        }
+                    } else {
+                        &m.availability
+                    };
                     println!("  {} [{}] ({})", m.name, state, m.device_id);
+                    if m.availability == "pending" {
+                        println!("    Waiting for host approval. Review loop peers and loop allow <device> --only <target> there.");
+                    } else if let Some(error) = &m.error {
+                        println!("    {}", error.escape_default());
+                    }
                 }
                 if map.targets.is_empty() {
-                    println!(
-                        "\nNo whitelisted targets visible. Expose one with `loop expose cmd ...`."
-                    );
+                    println!("\nNo visible targets. Run `loop doctor` for next steps.");
                 } else {
                     println!("\nTargets ({}):", map.targets.len());
                     for t in &map.targets {
@@ -873,9 +1054,8 @@ async fn run_cli() -> Result<i32> {
                     }
                 }
             }
-            let target = target.ok_or_else(|| {
-                anyhow!("Usage: loop pipe <peer>/<target> [--no-scope]")
-            })?;
+            let target =
+                target.ok_or_else(|| anyhow!("Usage: loop pipe <peer>/<target> [--no-scope]"))?;
             run_stdio_pipe(&data_dir, &target, current_cwd_string(), no_scope).await?;
             Ok(0)
         }
@@ -1512,7 +1692,14 @@ mod tests {
         let p = parse_run_args(
             PathBuf::from("/default"),
             false,
-            &vec_s(&["workstation/git", "--no-scope", "--json", "--", "status", "--short"]),
+            &vec_s(&[
+                "workstation/git",
+                "--no-scope",
+                "--json",
+                "--",
+                "status",
+                "--short",
+            ]),
         )
         .unwrap();
         assert_eq!(p.target, "workstation/git");
@@ -1537,7 +1724,14 @@ mod tests {
         let p3 = parse_run_args(
             PathBuf::from("/default"),
             false,
-            &vec_s(&["workstation/tool", "--", "--no-scope", "--json", "--dir", "/foo"]),
+            &vec_s(&[
+                "workstation/tool",
+                "--",
+                "--no-scope",
+                "--json",
+                "--dir",
+                "/foo",
+            ]),
         )
         .unwrap();
         assert!(!p3.no_scope);

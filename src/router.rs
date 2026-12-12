@@ -38,6 +38,10 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allowed_subcommands,
             ..
         } => TargetSummary {
+            capability: crate::capability::Capability {
+                id: name.clone(),
+                ..Default::default()
+            },
             name: name.clone(),
             kind: "cmd".into(),
             summary: t.summary(),
@@ -45,6 +49,10 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allow_args: *allow_args,
         },
         ExposedTarget::Tcp { name, .. } => TargetSummary {
+            capability: crate::capability::Capability {
+                id: name.clone(),
+                ..Default::default()
+            },
             name: name.clone(),
             kind: "tcp".into(),
             summary: t.summary(),
@@ -52,6 +60,10 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allow_args: false,
         },
         ExposedTarget::Unix { name, .. } => TargetSummary {
+            capability: crate::capability::Capability {
+                id: name.clone(),
+                ..Default::default()
+            },
             name: name.clone(),
             kind: "unix".into(),
             summary: t.summary(),
@@ -59,6 +71,10 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allow_args: false,
         },
         ExposedTarget::Pipe { name, .. } => TargetSummary {
+            capability: crate::capability::Capability {
+                id: name.clone(),
+                ..Default::default()
+            },
             name: name.clone(),
             kind: "pipe".into(),
             summary: t.summary(),
@@ -66,6 +82,10 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allow_args: false,
         },
         ExposedTarget::Shell { name, .. } => TargetSummary {
+            capability: crate::capability::Capability {
+                id: name.clone(),
+                ..Default::default()
+            },
             name: name.clone(),
             kind: "shell".into(),
             summary: t.summary(),
@@ -75,8 +95,15 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
     }
 }
 
-pub fn peer_to_summary(p: &PeerRecord) -> PeerSummary {
+pub fn peer_to_summary(p: &PeerRecord, managed: bool) -> PeerSummary {
     PeerSummary {
+        grant_source: p.allows_inbound().then(|| {
+            if managed {
+                "network".into()
+            } else {
+                "individual".into()
+            }
+        }),
         name: p.name.clone(),
         device_id: short_device_id(&p.endpoint_id),
         endpoint_id: p.endpoint_id.clone(),
@@ -219,9 +246,12 @@ where
     let (my_name, my_ep, local_targets, peers) = store
         .read(|st| {
             let my_ep = transport.endpoint_id();
-            let local_targets: Vec<TargetSummary> =
-                st.targets.values().map(target_to_summary).collect();
-            let peers: Vec<PeerRecord> = st
+            let local_targets: Vec<TargetSummary> = st
+                .targets
+                .values()
+                .map(|t| crate::capability::summary(st, t))
+                .collect();
+            let peers: Vec<_> = st
                 .peers
                 .values()
                 .filter(|p| {
@@ -231,7 +261,13 @@ where
                         p.outbound && p.can_dial_outbound()
                     }
                 })
-                .cloned()
+                .map(|p| {
+                    let discovered = st
+                        .network
+                        .as_ref()
+                        .is_some_and(|n| n.managed.contains(&p.endpoint_id));
+                    (p.clone(), discovered)
+                })
                 .collect();
             (st.name.clone(), my_ep, local_targets, peers)
         })
@@ -250,7 +286,10 @@ where
             || pf == "self"
             || pf == my_name.to_lowercase()
             || pf == short_device_id(&my_ep).to_lowercase()
-            || (pf.len() >= 4 && my_ep.to_lowercase().starts_with(pf.strip_prefix("dev_").unwrap_or(pf)))
+            || (pf.len() >= 4
+                && my_ep
+                    .to_lowercase()
+                    .starts_with(pf.strip_prefix("dev_").unwrap_or(pf)))
     });
 
     if include_local {
@@ -259,6 +298,7 @@ where
             device_id: short_device_id(&my_ep),
             location: "local".into(),
             online: true,
+            availability: "online".into(),
             error: None,
         });
         for t in local_targets {
@@ -279,13 +319,14 @@ where
                 summary: t.summary,
                 allow_args: t.allow_args,
                 allowed_subcommands: t.allowed_subcommands,
+                capability: t.capability,
             });
         }
     }
 
     // Query outbound peers in parallel.
     let mut tasks = Vec::new();
-    for p in peers {
+    for (p, discovered) in peers {
         if let Some(ref pf) = peer_filter_lower {
             let stripped = pf.strip_prefix("dev_").unwrap_or(pf);
             let id_match = stripped.len() >= 4
@@ -298,7 +339,23 @@ where
         let tr = transport.clone();
         let cb = on_new_conn.clone();
         tasks.push(tokio::spawn(async move {
-            let res = fetch_remote_map(&tr, &p, cb).await;
+            // Share dial capacity across simultaneous searches. Only start the
+            // peer timeout once its turn arrives, including on large networks.
+            let _slot = tr
+                .map_slots
+                .acquire()
+                .await
+                .expect("transport owns its semaphore");
+            // A sleeping device should not stall discovery for the entire network.
+            // Explicit probes retain the full transport timeout.
+            let fetch = fetch_remote_map(&tr, &p, cb);
+            let res = if discovered && !has_explicit_peer_filter {
+                tokio::time::timeout(Duration::from_secs(2), fetch)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("Device did not respond within 2s")))
+            } else {
+                fetch.await
+            };
             (p, res)
         }));
     }
@@ -306,7 +363,7 @@ where
     for task in tasks {
         if let Ok((peer, res)) = task.await {
             match res {
-                Ok(remote_targets) => {
+                Ok((remote_targets, access, error)) => {
                     // Always pin display and scope checks to our locally stored `peer.name`
                     // (never trust an unverified remote-reported `machine` string from JSON).
                     let pinned_name = peer.name.clone();
@@ -315,7 +372,8 @@ where
                         device_id: short_device_id(&peer.endpoint_id),
                         location: "remote".into(),
                         online: true,
-                        error: None,
+                        availability: access,
+                        error,
                     });
                     for t in remote_targets {
                         if let Some(ref sc) = scope {
@@ -335,6 +393,7 @@ where
                             summary: t.summary,
                             allow_args: t.allow_args,
                             allowed_subcommands: t.allowed_subcommands,
+                            capability: t.capability,
                         });
                     }
                 }
@@ -344,6 +403,7 @@ where
                         device_id: short_device_id(&peer.endpoint_id),
                         location: "remote".into(),
                         online: false,
+                        availability: "unreachable".into(),
                         error: Some(err.to_string()),
                     });
                 }
@@ -363,16 +423,12 @@ async fn fetch_remote_map<F>(
     transport: &PeerTransport,
     peer: &PeerRecord,
     on_new_conn: F,
-) -> Result<Vec<TargetSummary>>
+) -> Result<(Vec<TargetSummary>, String, Option<String>)>
 where
     F: Fn(iroh::endpoint::Connection),
 {
     let (conn, mut send, recv, is_new) = transport
-        .open_peer_stream(
-            &peer.endpoint_id,
-            &peer.addrs,
-            peer.relay_url.as_deref(),
-        )
+        .open_peer_stream(&peer.endpoint_id, &peer.addrs, peer.relay_url.as_deref())
         .await?;
     if is_new {
         on_new_conn(conn);
@@ -390,17 +446,25 @@ where
     match reply {
         PeerResponse::MapReply {
             ok,
+            access,
             targets,
             error,
             ..
         } => {
             if !ok {
-                return Err(anyhow!(
-                    "{}",
-                    error.unwrap_or_else(|| "Peer refused map request".into())
-                ));
+                let state = access.map(|s| s.as_str()).unwrap_or_else(|| {
+                    if error
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("Peer inbound status is \"pending\""))
+                    {
+                        "pending"
+                    } else {
+                        "denied"
+                    }
+                });
+                return Ok((vec![], state.into(), error));
             }
-            Ok(targets)
+            Ok((targets, "online".into(), None))
         }
         _ => Err(anyhow!("Unexpected response to map request")),
     }
@@ -413,6 +477,7 @@ fn matches_query(query: &Option<String>, machine: &str, t: &TargetSummary) -> bo
     let full = format!("{machine}/{}", t.name).to_lowercase();
     full.contains(q)
         || t.name.to_lowercase().contains(q)
+        || t.capability.id.to_lowercase().contains(q)
         || t.summary.to_lowercase().contains(q)
         || glob_match(q, &full)
 }

@@ -32,6 +32,8 @@ where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
+    const MAX_CONSECUTIVE_BLANK_LINES: usize = 64;
+    let mut blank_lines = 0usize;
     loop {
         let mut buf = Vec::with_capacity(256);
         let mut saw_newline = false;
@@ -63,6 +65,10 @@ where
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if saw_newline {
+                blank_lines += 1;
+                if blank_lines > MAX_CONSECUTIVE_BLANK_LINES {
+                    return Err(anyhow!("Too many consecutive blank lines in frame stream"));
+                }
                 continue;
             }
             return Ok(None);
@@ -79,7 +85,9 @@ where
 {
     let mut bytes = serde_json::to_vec(value)?;
     if bytes.len() > MAX_FRAME_BYTES {
-        return Err(anyhow!("Outbound frame exceeds {MAX_FRAME_BYTES} byte limit"));
+        return Err(anyhow!(
+            "Outbound frame exceeds {MAX_FRAME_BYTES} byte limit"
+        ));
     }
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
@@ -92,6 +100,8 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetSummary {
+    #[serde(default)]
+    pub capability: crate::capability::Capability,
     pub name: String,
     pub kind: String,
     pub summary: String,
@@ -104,6 +114,23 @@ pub struct TargetSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PeerRequest {
+    NetworkDeparture {
+        generation: String,
+    },
+    NetworkRemoved {
+        generation: String,
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roster: Option<crate::network::SignedRoster>,
+    },
+    NetworkJoin {
+        code: String,
+        contact: crate::network::Contact,
+    },
+    NetworkSync {
+        roster: crate::network::SignedRoster,
+        contact: crate::network::Contact,
+    },
     Join {
         code: String,
         name: String,
@@ -127,6 +154,10 @@ pub enum PeerRequest {
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::enum_variant_names)]
 pub enum PeerResponse {
+    RemovalAck,
+    NetworkReply {
+        result: Result<crate::network::SignedRoster, String>,
+    },
     JoinReply {
         ok: bool,
         #[serde(default)]
@@ -138,6 +169,8 @@ pub enum PeerResponse {
     },
     MapReply {
         ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<PeerStatus>,
         #[serde(default)]
         machine: String,
         #[serde(default)]
@@ -163,14 +196,20 @@ pub enum RunClientMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunServerMsg {
-    Stdout { data: String },
-    Stderr { data: String },
+    Stdout {
+        data: String,
+    },
+    Stderr {
+        data: String,
+    },
     Exit {
         code: i32,
         #[serde(default)]
         timed_out: bool,
         #[serde(default)]
         truncated: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        pre_exec: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -181,6 +220,15 @@ pub enum RunServerMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    Management {
+        action: crate::management::Action,
+    },
+    Control {
+        action: crate::operations::Action,
+    },
+    Network {
+        action: crate::network::Action,
+    },
     Status,
     Shutdown,
     Invite {
@@ -193,7 +241,10 @@ pub enum DaemonRequest {
         #[serde(default)]
         name: Option<String>,
     },
-    Peers,
+    Peers {
+        #[serde(default, skip_serializing_if = "is_false")]
+        metrics: bool,
+    },
     Allow {
         peer: String,
         #[serde(default)]
@@ -352,6 +403,8 @@ pub struct JoinReplyData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_source: Option<String>,
     pub name: String,
     pub device_id: String,
     pub endpoint_id: String,
@@ -367,6 +420,20 @@ pub struct PeerSummary {
 pub struct PeersReply {
     pub ok: bool,
     pub peers: Vec<PeerSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<LinkSample>>,
+}
+
+/// Local-only transport counters. Each connection has its own counter lifetime.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkSample {
+    pub endpoint_id: String,
+    pub connection: usize,
+    pub received: u64,
+    pub sent: u64,
+    pub rtt_us: Option<u64>,
+    pub relay: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,6 +494,8 @@ pub struct MapMachine {
     pub device_id: String,
     pub location: String,
     pub online: bool,
+    #[serde(default)]
+    pub availability: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -434,6 +503,8 @@ pub struct MapMachine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapTargetEntry {
+    #[serde(default)]
+    pub capability: crate::capability::Capability,
     pub target: String,
     pub machine: String,
     pub location: String,
@@ -462,6 +533,8 @@ pub struct TunnelReadyReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "replyType", rename_all = "snake_case")]
 pub enum DaemonData {
+    Report { report: serde_json::Value },
+    Network(crate::network::Status),
     Status(StatusReply),
     Shutdown(ShutdownReply),
     Invite(InviteReply),

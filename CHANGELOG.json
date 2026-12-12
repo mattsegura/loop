@@ -1,8 +1,48 @@
 {
   "schema": 1,
   "repo": "mattsegura/loop",
-  "updatedAt": "2026-12-11T17:15:00.000Z",
+  "updatedAt": "2026-12-12T00:12:31.000Z",
   "releases": [
+    {
+      "version": "v4.1.0",
+      "date": "2026-12-12",
+      "publishedAt": "2026-12-12T00:12:31.000Z",
+      "title": "Terminal dashboard, built-in MCP and device networks",
+      "summary": "One local executable runs the dashboard, command line and MCP server on macOS and Linux. Pair and use devices without a Loop account.",
+      "source": "loop@v4.1.0",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "Terminal dashboard",
+          "detail": "Run `loop` to start or `loop ui --demo` to explore sample devices. Check compatible systems with `loop ui --supported-devices`.",
+          "icon": "spark"
+        },
+        {
+          "kind": "new",
+          "title": "Built-in MCP server",
+          "detail": "Use `loop mcp` for discovery, scoped calls and local management. Review requested changes in the dashboard or with `loop approvals`.",
+          "icon": "shield"
+        },
+        {
+          "kind": "new",
+          "title": "Personal device networks",
+          "detail": "Invite devices once, choose which tools they can use and revoke access. Upgrade all members before expanding past 32 devices. Membership is bounded by the 1 MiB sync message.",
+          "icon": "spark"
+        },
+        {
+          "kind": "new",
+          "title": "Queued work and receipts",
+          "detail": "Submit commands to approved providers, inspect results and page through job history. Tracked IDs prevent duplicate dispatch on the same controller for seven days.",
+          "icon": "spark"
+        },
+        {
+          "kind": "improved",
+          "title": "Reliability and permissions",
+          "detail": "Loop limits simultaneous work, keeps local permission checks and releases queue capacity when work finishes.",
+          "icon": "shield"
+        }
+      ]
+    },
     {
       "version": "v4.0.0",
       "date": "2026-12-11",

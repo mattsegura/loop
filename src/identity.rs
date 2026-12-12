@@ -95,15 +95,45 @@ pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
     ensure_private_dir(data_dir)?;
 
     let key_path = data_dir.join("device.key");
-    if key_path.exists() {
-        let bytes = std::fs::read(&key_path)
-            .with_context(|| format!("Failed to read {}", key_path.display()))?;
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("Invalid device.key length (expected 32 raw Ed25519 bytes)"))?;
-        set_private_file_mode(&key_path)?;
-        return Ok(SecretKey::from_bytes(&arr));
+    match std::fs::symlink_metadata(&key_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "Refusing to read symlinked device key: {}",
+                    key_path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(anyhow!(
+                    "Expected regular file at {}, found non-file",
+                    key_path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let my_uid = crate::sys::geteuid();
+                if meta.uid() != my_uid {
+                    return Err(anyhow!(
+                        "Refusing to read device key {} owned by uid {} (expected {})",
+                        key_path.display(),
+                        meta.uid(),
+                        my_uid
+                    ));
+                }
+            }
+            let bytes = std::fs::read(&key_path)
+                .with_context(|| format!("Failed to read {}", key_path.display()))?;
+            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                anyhow!("Invalid device.key length (expected 32 raw Ed25519 bytes)")
+            })?;
+            set_private_file_mode(&key_path)?;
+            return Ok(SecretKey::from_bytes(&arr));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to inspect {}", key_path.display()));
+        }
     }
 
     let mut seed = random_bytes::<32>()?;

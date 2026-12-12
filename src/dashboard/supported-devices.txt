@@ -1,0 +1,13 @@
+Native builds
+  Mac                Apple silicon or 64-bit Intel
+  Linux PC / VPS     x64 or arm64
+  Raspberry Pi       64-bit ARM Linux (arm64)
+
+Linux environments
+  Docker or NAS      Linux containers, x64 or arm64
+  Windows            WSL2 with Linux (untested)
+  Android            64-bit Termux (experimental)
+
+Remote access only
+  iPhone, iPad or TV with an SSH client
+  Loop runs on the computer you connect to.

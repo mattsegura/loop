@@ -2,6 +2,20 @@
 
 Every release of Loop Core.
 
+## v4.1.0 · Terminal dashboard, built-in MCP and device networks
+
+_2026-12-12_
+
+One local executable runs the dashboard, command line and MCP server on macOS and Linux. Pair and use devices without a Loop account.
+
+- Run `loop` to start or `loop ui --demo` to explore sample devices. Check compatible systems with `loop ui --supported-devices`.
+- Use `loop mcp` for discovery, scoped calls and local management. Review requested changes in the dashboard or with `loop approvals`.
+- Invite devices once, choose which tools they can use and revoke access. Upgrade all members before expanding past 32 devices. Membership is bounded by the 1 MiB sync message.
+- Submit commands to approved providers, inspect results and page through job history. Tracked IDs prevent duplicate dispatch on the same controller for seven days.
+- Loop limits simultaneous work, keeps local permission checks and releases queue capacity when work finishes.
+
+If upgrading from v4.0.0, restart the old daemon when it is safe to disconnect and reconnect existing MCP clients.
+
 ## v4.0.0 · Pure-Rust P2P agent pipe (zero Node.js, zero built-in add-ons)
 
 _2026-12-11_

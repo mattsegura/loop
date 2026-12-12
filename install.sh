@@ -12,10 +12,14 @@
 set -eu
 
 TMP=""
+STAGED=""
 
 cleanup() {
   if [ -n "${TMP:-}" ] && [ -d "$TMP" ]; then
     rm -rf "$TMP"
+  fi
+  if [ -n "${STAGED:-}" ] && [ -e "$STAGED" ]; then
+    rm -f "$STAGED"
   fi
 }
 
@@ -87,8 +91,8 @@ main() {
   trap cleanup EXIT INT TERM
 
   printf 'Downloading %s from %s...\n' "$artifact" "$LOOP_REPO"
-  curl -fsSL "${base_url}/${artifact}" -o "${TMP}/${artifact}"
-  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${TMP}/SHA256SUMS.txt"
+  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/${artifact}" -o "${TMP}/${artifact}"
+  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/SHA256SUMS.txt" -o "${TMP}/SHA256SUMS.txt"
 
   expected="$(awk -v name="$artifact" '$2 == name { print $1; exit }' "${TMP}/SHA256SUMS.txt")"
   if [ -z "$expected" ]; then
@@ -103,10 +107,22 @@ main() {
   fi
 
   mkdir -p "$LOOP_BIN_DIR"
-  chmod 0755 "${TMP}/${artifact}"
-  mv "${TMP}/${artifact}" "${LOOP_BIN_DIR}/loop"
+  STAGED="${LOOP_BIN_DIR}/.loop.tmp.$$"
+  rm -f "$STAGED"
+  cp "${TMP}/${artifact}" "$STAGED"
+  chmod 0755 "$STAGED"
+  mv -f "$STAGED" "${LOOP_BIN_DIR}/loop"
+  STAGED=""
 
   printf 'Installed %s (%s)\n' "${LOOP_BIN_DIR}/loop" "$("${LOOP_BIN_DIR}/loop" --version)"
+
+  # Only add shortcuts supported by this release. Keep existing user commands.
+  for shortcut in ui mcp; do
+    alias_path="$LOOP_BIN_DIR/loop-$shortcut"
+    if [ ! -e "$alias_path" ] && [ ! -L "$alias_path" ] && "$LOOP_BIN_DIR/loop" "$shortcut" --help >/dev/null 2>&1; then
+      ln -s loop "$alias_path"
+    fi
+  done
 
   case ":${PATH}:" in
     *":${LOOP_BIN_DIR}:"*) ;;

@@ -3,6 +3,7 @@
 // expose/unexpose, hooks, map, and tunnel preflight.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use tokio::io::BufReader;
@@ -32,6 +33,21 @@ use crate::whitelist::validate_tcp_addr;
 
 pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -> DaemonReply {
     match req {
+        DaemonRequest::Management { action } => {
+            match crate::management::handle(&shared, action).await {
+                Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
+                Err(e) => DaemonReply::err(format!("{e:#}")),
+            }
+        }
+        DaemonRequest::Control { action } => match crate::operations::handle(&shared, action).await
+        {
+            Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
+            Err(e) => DaemonReply::err(format!("{e:#}")),
+        },
+        DaemonRequest::Network { action } => match crate::network::handle(&shared, action).await {
+            Ok(data) => DaemonReply::ok(data),
+            Err(err) => DaemonReply::err(format!("{err:#}")),
+        },
         DaemonRequest::Status => {
             let ep_id = shared.transport.endpoint_id();
             let (addrs, relay_url) = shared.transport.collect_self_addrs();
@@ -60,7 +76,12 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
         }
 
         DaemonRequest::Shutdown => {
-            let _ = shared.shutdown_tx.send(true);
+            // Give `loop.sock` a moment to flush the reply when triggered via `management::dispatch`.
+            let tx = shared.shutdown_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = tx.send(true);
+            });
             DaemonReply::ok(DaemonData::Shutdown(ShutdownReply {
                 ok: true,
                 stopped: true,
@@ -189,7 +210,9 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             {
                 Ok(Ok(Some(r))) => r,
                 Ok(Ok(None)) => return DaemonReply::err("Host closed connection during join."),
-                Ok(Err(e)) => return DaemonReply::err(format!("Invalid join reply from host: {e}")),
+                Ok(Err(e)) => {
+                    return DaemonReply::err(format!("Invalid join reply from host: {e}"))
+                }
                 Err(_) => return DaemonReply::err("Timed out waiting for join reply from host."),
             };
 
@@ -253,7 +276,9 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                     let final_label = match saved_label {
                         Ok(l) => l,
                         Err(e) => {
-                            return DaemonReply::err(format!("Joined, but failed to save state: {e}"))
+                            return DaemonReply::err(format!(
+                                "Joined, but failed to save state: {e}"
+                            ))
                         }
                     };
                     if is_new {
@@ -272,13 +297,30 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             }
         }
 
-        DaemonRequest::Peers => {
+        DaemonRequest::Peers { metrics } => {
             let list = shared
                 .store
-                .read(|st| st.peers.values().map(peer_to_summary).collect())
+                .read(|st| {
+                    st.peers
+                        .values()
+                        .map(|p| {
+                            peer_to_summary(
+                                p,
+                                st.network
+                                    .as_ref()
+                                    .is_some_and(|n| n.managed.contains(&p.endpoint_id)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .await;
             DaemonReply::ok(DaemonData::Peers(PeersReply {
                 ok: true,
+                links: if metrics {
+                    Some(shared.transport.link_samples(&list).await)
+                } else {
+                    None
+                },
                 peers: list,
             }))
         }
@@ -308,6 +350,24 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 .update(|st| {
                     let ep_id = st.find_peer_id(&peer)?;
                     let rec = st.peers.get_mut(&ep_id).unwrap();
+                    if st
+                        .network
+                        .as_ref()
+                        .is_some_and(|n| n.managed.contains(&ep_id))
+                        && !all
+                        && cleaned_only.is_none()
+                    {
+                        return Err(anyhow!(
+                            "Peer \"{}\" is network-managed; specify --only <targets> or --all to set an individual override.",
+                            rec.name
+                        ));
+                    }
+                    // Explicit per-device grants override the shared network policy.
+                    if let Some(net) = &mut st.network {
+                        if net.managed.remove(&ep_id) {
+                            rec.allow_targets = None;
+                        }
+                    }
                     rec.status = PeerStatus::Allowed;
                     if all {
                         rec.allow_targets = None;
@@ -317,7 +377,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                         rec.full_access = false;
                     }
                     rec.updated_at = now_unix_secs();
-                    Ok(peer_to_summary(rec))
+                    Ok(peer_to_summary(rec, false))
                 })
                 .await;
 
@@ -391,7 +451,9 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             }
             if fixed_args.iter().any(|a| a.contains('\0'))
                 || allowed_subcommands.iter().any(|s| s.contains('\0'))
-                || env_allow.iter().any(|k| k.contains('\0') || k.contains('='))
+                || env_allow
+                    .iter()
+                    .any(|k| k.contains('\0') || k.contains('='))
                 || cwd.as_deref().is_some_and(|d| d.contains('\0'))
             {
                 return DaemonReply::err("Target configuration contains invalid characters.");
@@ -415,6 +477,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             match shared
                 .store
                 .update(|st| {
+                    crate::network::forget_target(st, &clean_name);
                     st.targets.insert(clean_name, target);
                     Ok(())
                 })
@@ -451,6 +514,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             match shared
                 .store
                 .update(|st| {
+                    crate::network::forget_target(st, &clean_name);
                     st.targets.insert(clean_name, target);
                     Ok(())
                 })
@@ -486,6 +550,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             match shared
                 .store
                 .update(|st| {
+                    crate::network::forget_target(st, &clean_name);
                     st.targets.insert(clean_name, target);
                     Ok(())
                 })
@@ -516,7 +581,9 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 return DaemonReply::err("Pipe program cannot be empty or contain NUL bytes.");
             }
             if fixed_args.iter().any(|a| a.contains('\0'))
-                || env_allow.iter().any(|k| k.contains('\0') || k.contains('='))
+                || env_allow
+                    .iter()
+                    .any(|k| k.contains('\0') || k.contains('='))
                 || cwd.as_deref().is_some_and(|d| d.contains('\0'))
             {
                 return DaemonReply::err("Target configuration contains invalid characters.");
@@ -533,6 +600,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             match shared
                 .store
                 .update(|st| {
+                    crate::network::forget_target(st, &clean_name);
                     st.targets.insert(clean_name, target);
                     Ok(())
                 })
@@ -573,6 +641,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             match shared
                 .store
                 .update(|st| {
+                    crate::network::forget_target(st, &clean_name);
                     st.targets.insert(clean_name, target);
                     Ok(())
                 })
@@ -591,6 +660,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             match shared
                 .store
                 .update(|st| {
+                    crate::network::forget_target(st, &key);
                     if st.targets.remove(&key).is_none() {
                         return Err(anyhow!("Target \"{key}\" is not exposed."));
                     }
@@ -609,7 +679,12 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
         DaemonRequest::Targets => {
             let list = shared
                 .store
-                .read(|st| st.targets.values().map(target_to_summary).collect())
+                .read(|st| {
+                    st.targets
+                        .values()
+                        .map(|t| crate::capability::summary(st, t))
+                        .collect()
+                })
                 .await;
             DaemonReply::ok(DaemonData::Targets(TargetsReply {
                 ok: true,

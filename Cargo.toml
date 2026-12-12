@@ -1,6 +1,6 @@
 [package]
 name = "loop-pipe"
-version = "4.0.0"
+version = "4.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Standalone pure-Rust encrypted P2P capability pipe, default-deny command/port/stdio whitelist, and generic process hooks powered by iroh QUIC."
@@ -15,15 +15,13 @@ path = "src/lib.rs"
 name = "loop"
 path = "src/main.rs"
 
-[[bin]]
-name = "loop-mcp"
-path = "src/bin/loop_mcp.rs"
-
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+crossterm = "0.28"
 getrandom = "0.4"
 iroh = "1.7"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

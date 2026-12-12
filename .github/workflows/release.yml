@@ -42,6 +42,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build stripped release binary
         run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Check dashboard and agent entry points
+        if: matrix.artifact != 'loop-darwin-x64'
+        run: |
+          bin="target/${{ matrix.target }}/release/loop"
+          "$bin" ui --demo --once >/dev/null
+          "$bin" mcp --help >/dev/null
       - name: Stage artifact & checksum
         shell: bash
         run: |
@@ -59,18 +65,36 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
       - name: Combine checksums
         run: |
+          cp install.sh artifacts/
           cd artifacts
-          cat loop-*.sha256 | sort > SHA256SUMS.txt
+          sha256sum install.sh > install.sh.sha256
+          test "$(find . -maxdepth 1 -name 'loop-*.sha256' | wc -l)" -eq 4
+          cat *.sha256 | sort > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
           rm -f loop-*.sha256
       - name: Attach binaries to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: Loop Core ${{ github.ref_name }}
+          fail_on_unmatched_files: true
+          body: |
+            **Install and open Loop** in Terminal on macOS or 64-bit Linux.
+
+            ```sh
+            curl -fsSL https://github.com/mattsegura/loop/releases/latest/download/install.sh | sh && "$HOME/.local/bin/loop"
+            ```
+
+            Press `s` to start Loop, `i` to invite a device or `J` to join one. Use `loop ui --demo` to explore offline and `loop mcp` to connect an agent.
+
+            [Setup and permissions](https://github.com/mattsegura/loop/blob/${{ github.ref_name }}/README.md) · [Changes](https://github.com/mattsegura/loop/blob/${{ github.ref_name }}/CHANGELOG.md)
           files: |
+            artifacts/install.sh
             artifacts/loop-*
             artifacts/SHA256SUMS.txt

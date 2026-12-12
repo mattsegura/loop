@@ -8,6 +8,8 @@ See [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock) for exact pinned versi
 
 - **iroh** — MIT / Apache-2.0 (n0, Inc.) — peer-to-peer QUIC transport and NAT traversal
 - **tokio** — MIT — async runtime
+- **ratatui** — MIT — native dashboard layout and widgets
+- **crossterm** — MIT — terminal events and input
 - **serde / serde_json** — MIT / Apache-2.0 — serialization
 - **sha2** — MIT / Apache-2.0 — SHA-256 hashing
 - **base64** — MIT / Apache-2.0 — base64 encoding

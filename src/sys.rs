@@ -131,7 +131,33 @@ pub fn set_private_file_mode(path: &Path) -> Result<()> {
 }
 
 /// Opens a file for append with `0600` creation mode on Unix (used for `daemon.log`).
+/// Ensures the parent directory is private, refuses symlinks/non-regular files, and verifies ownership.
 pub fn open_private_append(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_private_dir(parent)?;
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "Refusing to open symlink as private file: {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(anyhow!(
+                    "Expected regular file at {}, found non-file",
+                    path.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to inspect {}", path.display()));
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -142,8 +168,98 @@ pub fn open_private_append(path: &Path) -> Result<File> {
     let file = opts
         .open(path)
         .with_context(|| format!("Failed to open {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect opened file {}", path.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!(
+            "Refusing to use non-regular file {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = geteuid();
+        if meta.uid() != my_uid {
+            return Err(anyhow!(
+                "Refusing to use file {} owned by uid {} (expected {})",
+                path.display(),
+                meta.uid(),
+                my_uid
+            ));
+        }
+    }
     set_private_file_mode(path)?;
     Ok(file)
+}
+
+/// Rotates a private log file to `<filename>.1` in the same private directory when it exceeds
+/// `max_bytes`. Refuses symlinks and non-regular files, and enforces `0600` mode on the rotated file.
+pub fn rotate_private_log_if_large(path: &Path, max_bytes: u64) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to inspect {}", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "Refusing to rotate symlinked log file: {}",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(anyhow!(
+            "Refusing to rotate non-regular log file: {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = geteuid();
+        if meta.uid() != my_uid {
+            return Err(anyhow!(
+                "Refusing to rotate log file {} owned by uid {} (expected {})",
+                path.display(),
+                meta.uid(),
+                my_uid
+            ));
+        }
+    }
+    if meta.len() <= max_bytes {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_private_dir(parent)?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("Cannot rotate log path without filename: {}", path.display()))?;
+    let mut rotated_name = file_name.to_os_string();
+    rotated_name.push(".1");
+    let rotated = path.with_file_name(rotated_name);
+    if let Ok(rmeta) = std::fs::symlink_metadata(&rotated) {
+        if rmeta.file_type().is_symlink() {
+            return Err(anyhow!(
+                "Refusing to rotate log onto symlink: {}",
+                rotated.display()
+            ));
+        }
+    }
+    std::fs::rename(path, &rotated).with_context(|| {
+        format!(
+            "Failed to rotate log {} to {}",
+            path.display(),
+            rotated.display()
+        )
+    })?;
+    set_private_file_mode(&rotated)?;
+    Ok(())
 }
 
 /// Atomically writes `data` to `path`.
@@ -212,6 +328,16 @@ pub struct DaemonLock {
     _file: File,
 }
 
+// A concurrent fork can temporarily inherit a copy of the open file
+// description until exec. Release the lock explicitly during shutdown so
+// the next daemon need not wait for that unrelated descriptor to close.
+#[cfg(unix)]
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 impl DaemonLock {
     pub fn acquire(data_dir: &Path) -> Result<Self> {
         ensure_private_dir(data_dir)?;
@@ -263,8 +389,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let lock1 = DaemonLock::acquire(&dir).unwrap();
         assert!(DaemonLock::acquire(&dir).is_err());
+        // Simulate the descriptor lifetime of a concurrently starting child.
+        let inherited = lock1._file.try_clone().unwrap();
         drop(lock1);
         let _lock2 = DaemonLock::acquire(&dir).unwrap();
+        drop(inherited);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
