@@ -95,13 +95,97 @@ where
     Ok(())
 }
 
+// Pages carry the exact bytes of one visibility-filtered snapshot. An old
+// reader sees an incompatible frame, never a plausible partial directory.
+pub const MAP_PAGE_BYTES: usize = 512 * 1024;
+pub const MAX_MAP_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct MapPage {
+    map_revision: String,
+    index: usize,
+    last: bool,
+    bytes: String,
+}
+
+pub(crate) async fn write_map<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    reply: &T,
+) -> Result<()> {
+    let mut raw = serde_json::to_vec(reply)?;
+    if raw.len() <= MAX_FRAME_BYTES {
+        raw.push(b'\n');
+        writer.write_all(&raw).await?;
+        writer.flush().await?;
+        return Ok(());
+    }
+    anyhow::ensure!(raw.len() <= MAX_MAP_BYTES, "Map exceeds 64 MiB");
+    let revision = crate::identity::sha256_hex(&raw);
+    let chunks = raw.chunks(MAP_PAGE_BYTES);
+    let count = chunks.len();
+    for (index, chunk) in chunks.enumerate() {
+        write_json_line(
+            writer,
+            &MapPage {
+                map_revision: revision.clone(),
+                index,
+                last: index + 1 == count,
+                bytes: b64_encode(chunk),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn read_map<R: AsyncBufRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<Option<T>> {
+    let Some(first) = read_json_line::<_, serde_json::Value>(reader).await? else {
+        return Ok(None);
+    };
+    if first.get("mapRevision").is_none() {
+        return Ok(Some(serde_json::from_value(first)?));
+    }
+    let mut page: MapPage = serde_json::from_value(first)?;
+    let revision = page.map_revision.clone();
+    anyhow::ensure!(revision.len() == 64, "Invalid map revision");
+    let mut raw = Vec::new();
+    loop {
+        anyhow::ensure!(
+            page.index == raw.len() / MAP_PAGE_BYTES && page.map_revision == revision,
+            "Inconsistent map pages"
+        );
+        let bytes = b64_decode(&page.bytes)?;
+        anyhow::ensure!(
+            (1..=MAP_PAGE_BYTES).contains(&bytes.len())
+                && (page.last || bytes.len() == MAP_PAGE_BYTES)
+                && raw.len() + bytes.len() <= MAX_MAP_BYTES,
+            "Invalid map page size"
+        );
+        raw.extend_from_slice(&bytes);
+        if page.last {
+            anyhow::ensure!(
+                crate::identity::sha256_hex(&raw) == revision,
+                "Map digest mismatch"
+            );
+            return Ok(Some(serde_json::from_slice(&raw)?));
+        }
+        anyhow::ensure!(raw.len() < MAX_MAP_BYTES, "Map exceeds 64 MiB");
+        page = read_json_line(reader)
+            .await?
+            .context("Incomplete map snapshot")?;
+    }
+}
+
 /* ---------- Peer-to-Peer Wire Messages (over iroh QUIC) ---------- */
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetSummary {
     #[serde(default)]
-    pub capability: crate::capability::Capability,
+    pub capability: crate::capability::Metadata,
     pub name: String,
     pub kind: String,
     pub summary: String,
@@ -109,11 +193,60 @@ pub struct TargetSummary {
     pub allowed_subcommands: Vec<String>,
     #[serde(default)]
     pub allow_args: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_mode: Option<crate::capability::ShareMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PeerRequest {
+    Requests {
+        query: crate::requests::Query,
+    },
+    /// Read-only preflight on the same authenticated connection as dispatch.
+    Capabilities,
+    TaskQuote {
+        target: String,
+        class: String,
+        deadline: u64,
+        token: String,
+        input_commitment: String,
+    },
+    InvokeTask {
+        lease: crate::task::Lease,
+        class: String,
+        target: String,
+        revision: u64,
+        generation: String,
+        token: String,
+    },
+    // A distinct operation prevents older providers ignoring a class constraint.
+    Invoke {
+        class: String,
+        target: String,
+        revision: u64,
+        generation: String,
+        token: String,
+    },
+    CancelBound {
+        token: String,
+    },
+    Receipt {
+        token: String,
+    },
+    // A legacy host must reject a bound invocation, never silently ignore the revision.
+    RunBound {
+        target: String,
+        args: Vec<String>,
+        revision: u64,
+        token: String,
+    },
+    Delegate {
+        recipient: String,
+        target: String,
+        uses: u32,
+        ttl_secs: Option<u64>,
+    },
     NetworkDeparture {
         generation: String,
     },
@@ -141,6 +274,8 @@ pub enum PeerRequest {
     },
     Map,
     Run {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
         target: String,
         #[serde(default)]
         args: Vec<String>,
@@ -154,6 +289,21 @@ pub enum PeerRequest {
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::enum_variant_names)]
 pub enum PeerResponse {
+    Requests {
+        result: Result<serde_json::Value, String>,
+    },
+    Capabilities {
+        build: BuildInfo,
+    },
+    TaskQuote {
+        lease: Option<crate::task::Lease>,
+    },
+    Receipt {
+        record: Option<crate::provider::CallReceipt>,
+    },
+    Delegated {
+        result: Result<crate::state::Grant, String>,
+    },
     RemovalAck,
     NetworkReply {
         result: Result<crate::network::SignedRoster, String>,
@@ -168,6 +318,8 @@ pub enum PeerResponse {
         error: Option<String>,
     },
     MapReply {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<BuildInfo>,
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         access: Option<PeerStatus>,
@@ -220,6 +372,31 @@ pub enum RunServerMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    Outbox {
+        action: crate::outbox::Action,
+    },
+    // A distinct command keeps older daemons from silently ignoring the pin.
+    PinnedRequests {
+        expected_endpoint: String,
+        action: crate::requests::Action,
+    },
+    Requests {
+        action: crate::requests::Action,
+    },
+    Profile,
+    Invoke {
+        request: Box<crate::contract::Invocation>,
+    },
+    Extension {
+        action: crate::extensions::Action,
+    },
+    Delegate {
+        recipient: String,
+        from: String,
+        uses: u32,
+        ttl_secs: Option<u64>,
+        cwd: Option<String>,
+    },
     Management {
         action: crate::management::Action,
     },
@@ -245,7 +422,23 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "is_false")]
         metrics: bool,
     },
+    // An old daemon must reject the request instead of ignoring new limits.
+    #[serde(rename = "grant", alias = "allow")]
     Allow {
+        // Optional precondition from the local owner CLI. MCP sets this inside
+        // the daemon when it builds the owner's approval preview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_epoch: Option<u64>,
+        #[serde(default)]
+        delegatable: bool,
+        #[serde(default)]
+        keep: bool,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        max_uses: Option<u32>,
+        #[serde(default)]
+        approval_required: bool,
         peer: String,
         #[serde(default)]
         only: Option<Vec<String>>,
@@ -265,17 +458,23 @@ pub enum DaemonRequest {
         env_allow: Vec<String>,
         timeout_secs: u64,
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_mode: Option<crate::capability::ShareMode>,
     },
     ExposeTcp {
         name: String,
         addr: String,
         allow_non_loopback: bool,
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_mode: Option<crate::capability::ShareMode>,
     },
     ExposeUnix {
         name: String,
         path: String,
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_mode: Option<crate::capability::ShareMode>,
     },
     ExposePipe {
         name: String,
@@ -284,6 +483,8 @@ pub enum DaemonRequest {
         cwd: Option<String>,
         env_allow: Vec<String>,
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_mode: Option<crate::capability::ShareMode>,
     },
     ExposeShell {
         name: String,
@@ -322,6 +523,8 @@ pub enum DaemonRequest {
         no_scope: bool,
     },
     Run {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
         target: String,
         #[serde(default)]
         args: Vec<String>,
@@ -346,11 +549,80 @@ pub enum DaemonRequest {
     },
 }
 
+/// Optional on the wire so an old peer can still serve basic discovery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildInfo {
+    pub version: String,
+    pub protocol: u16,
+    pub features: Vec<String>,
+}
+impl BuildInfo {
+    pub fn supports(&self, feature: &str) -> bool {
+        self.protocol == 1 && self.features.iter().any(|f| f == feature)
+    }
+    pub fn current() -> Self {
+        Self {
+            version: crate::VERSION.into(),
+            protocol: 1,
+            features: [
+                "bounded-grants",
+                "requests-v1",
+                "receipts",
+                "bound-run",
+                "loop/1",
+                "task-lease",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantInfo {
+    pub remaining: Option<u32>,
+    pub expires_at: Option<u64>,
+    pub approval_required: bool,
+}
+impl GrantInfo {
+    pub fn label(&self) -> String {
+        let mut text = if self
+            .expires_at
+            .is_some_and(|t| t <= crate::identity::now_unix_secs())
+        {
+            "Expired".into()
+        } else {
+            match self.remaining {
+                Some(0) => "Exhausted".into(),
+                Some(1) => "1 use left".into(),
+                Some(n) => format!("{n} uses left"),
+                None => "Unlimited uses".into(),
+            }
+        };
+        if let Some(at) = self
+            .expires_at
+            .and_then(|t| i64::try_from(t).ok())
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        {
+            text.push_str(&format!(
+                " · until {}",
+                at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M %Z")
+            ));
+        }
+        if self.approval_required {
+            text.push_str(" · approval required");
+        }
+        text
+    }
+}
 /* ---------- Strongly Typed Local RPC Replies ---------- */
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusReply {
+    #[serde(default)]
+    pub build: Option<BuildInfo>,
     pub ok: bool,
     pub name: String,
     pub device_id: String,
@@ -386,6 +658,8 @@ pub struct InviteReply {
     pub expires_at: u64,
     pub max_uses: u32,
     pub auto_allow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_link: Option<String>,
     pub join_command: String,
 }
 
@@ -403,6 +677,10 @@ pub struct JoinReplyData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerSummary {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub grant_details: std::collections::BTreeMap<String, GrantInfo>,
+    #[serde(default)]
+    pub loop_side: crate::network::LoopSide,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_source: Option<String>,
     pub name: String,
@@ -462,6 +740,8 @@ pub struct TargetReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetsReply {
+    #[serde(default)]
+    pub state_revision: Option<u64>,
     pub ok: bool,
     pub targets: Vec<TargetSummary>,
 }
@@ -490,6 +770,10 @@ pub struct HooksReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapMachine {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildInfo>,
+    #[serde(default)]
+    pub loop_side: crate::network::LoopSide,
     pub name: String,
     pub device_id: String,
     pub location: String,
@@ -503,8 +787,16 @@ pub struct MapMachine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapTargetEntry {
+    /// Missing on legacy providers. Never infer personal sharing from the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_mode: Option<crate::capability::ShareMode>,
+    /// Provided by our verified directory, never by a remote target description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     #[serde(default)]
-    pub capability: crate::capability::Capability,
+    pub capability: crate::capability::Metadata,
+    #[serde(default)]
+    pub trust_tier: crate::capability::TrustTier,
     pub target: String,
     pub machine: String,
     pub location: String,
@@ -597,6 +889,40 @@ mod tests {
         let mut huge_reader = BufReader::new(&huge[..]);
         let err = read_json_line::<_, PeerRequest>(&mut huge_reader).await;
         assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn map_pages_preserve_snapshot_and_reject_corruption() {
+        let expected = serde_json::json!({"targets": ["🐙".repeat(MAX_FRAME_BYTES / 4)]});
+        let mut wire = Vec::new();
+        write_map(&mut wire, &expected).await.unwrap();
+        let pages: Vec<_> = wire.split_inclusive(|&b| b == b'\n').collect();
+        assert_eq!(pages.len(), 3);
+        assert!(pages.iter().all(|p| p.len() <= MAX_FRAME_BYTES + 1));
+        let got = read_map::<_, serde_json::Value>(&mut &wire[..])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, expected);
+        let mut corrupt: MapPage = serde_json::from_slice(pages[2]).unwrap();
+        corrupt.bytes = b64_encode(b"corrupt");
+        let mut wrong = [pages[0], pages[1]].concat();
+        write_json_line(&mut wrong, &corrupt).await.unwrap();
+        for incomplete in [
+            wrong,
+            pages[0].to_vec(),
+            [pages[0], pages[0]].concat(),
+            [pages[1], pages[0]].concat(),
+        ] {
+            assert!(read_map::<_, serde_json::Value>(&mut &incomplete[..])
+                .await
+                .is_err());
+        }
+        let mut small = Vec::new();
+        write_map(&mut small, &serde_json::json!({"ok":true}))
+            .await
+            .unwrap();
+        assert_eq!(small, b"{\"ok\":true}\n");
     }
 
     #[tokio::test]

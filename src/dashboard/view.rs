@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
-use super::{clean, matches, App, Overlay, TABS};
+use super::{clean, matches, App, Overlay, PeerStatus, Tab};
 use loop_pipe::protocol::PeerSummary;
 use ratatui::{
     layout::{Constraint::*, Layout, Margin, Rect},
@@ -11,7 +11,7 @@ use ratatui::{
 
 #[derive(Clone, Copy)]
 pub(super) struct Theme {
-    name: &'static str,
+    pub(super) name: &'static str,
     bg: Color,
     panel: Color,
     edge: Color,
@@ -79,8 +79,12 @@ fn panel(f: &mut Frame, a: Rect, p: Theme, title: &str) -> Rect {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(p.edge))
-        .bg(p.panel)
-        .title(format!(" {title} ").fg(p.text).bold());
+        .bg(p.panel);
+    let block = if title.is_empty() {
+        block
+    } else {
+        block.title(format!(" {title} ").fg(p.text).bold())
+    };
     f.render_widget(block, a);
     a.inner(Margin::new(2, 1))
 }
@@ -162,13 +166,13 @@ fn welcome(f: &mut Frame, a: Rect, p: Theme) {
     if inner.height >= 7 {
         lines.push(Line::raw(""));
         lines.push(Line::from(
-            "v  Supported devices    ?  Shortcuts".fg(p.muted),
+            "e  Explore demo    m  Connect an agent    ?  Help".fg(p.muted),
         ));
     }
     if inner.height >= 14 {
         lines.push(Line::raw(""));
         lines.push(Line::from(
-            "Review access before approving new devices.".fg(p.good),
+            "After starting, press i for your devices or g for a guest.".fg(p.good),
         ));
     }
     let height = lines.len() as u16;
@@ -209,6 +213,7 @@ fn details(f: &mut Frame, a: Rect, p: Theme, app: &App) {
         rows.push(Line::from(clean(&peer.name).fg(p.main).bold()));
         rows.push(Line::from(route.fg(c)));
         rows.push(Line::from(peer.device_id.clone().fg(p.muted)));
+        rows.push(kv("Group", peer.loop_side.label(), p));
         rows.push(kv("Inbound", peer.status.as_str(), p));
         rows.push(kv(
             "Outbound",
@@ -229,11 +234,8 @@ fn details(f: &mut Frame, a: Rect, p: Theme, app: &App) {
             };
             rows.push(kv("Only", targets, p));
         }
-        if a.height >= 10 {
-            rows.push(Line::raw(""));
-        }
-        if !app.demo {
-            rows.push(Line::from("a  Allow    x  Revoke".fg(p.muted)));
+        for (name, grant) in &peer.grant_details {
+            rows.push(kv("Access", format!("{name} · {}", grant.label()), p));
         }
         "Device details"
     } else {
@@ -257,191 +259,319 @@ fn details(f: &mut Frame, a: Rect, p: Theme, app: &App) {
     f.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), inner);
 }
 
-/// Show only the links observed by this daemon. Idle peers have a dotted branch.
-fn topology(f: &mut Frame, a: Rect, p: Theme, app: &App) {
-    let s = app.data.status.as_ref().unwrap();
-    let total = app.data.peers.len();
-    if total == 0 || a.width < 60 || a.height < 9 {
-        peers(f, a, p, app);
-        return;
-    }
-    let inner = panel(
-        f,
-        a,
-        p,
-        &format!("Connection map  ·  {} of {total}", app.selected + 1),
-    );
-    let capacity = (inner.height / 5).max(1) as usize;
-    let first = app.selected / capacity * capacity;
-    let visible = &app.data.peers[first..(first + capacity).min(total)];
-    let height = visible.len() as u16 * 5;
-    let canvas = center(inner, inner.width, height);
-    let [host, bus, devices] = Layout::horizontal([
-        Length((canvas.width / 3).min(32)),
-        Min(6),
-        Length((canvas.width / 2).min(46)),
-    ])
-    .areas(canvas);
-    let local = center(host, host.width, 5);
-    let me = panel(f, local, p, "This device");
-    line(f, me, 0, clean(&s.name).fg(p.main).bold());
-    line(f, me, 1, s.device_id.clone().fg(p.muted));
-    line(f, me, 2, format!("{} targets", s.target_count).fg(p.text));
-    let hub = bus.width / 2;
-    let mid = (local.y - bus.y) + 2;
-    let end = height - 3;
-    for y in 2..=end {
-        let junction = if y == 2 && y == end {
-            "─"
-        } else if y == 2 {
-            "╭"
-        } else if y == end {
-            "╰"
-        } else if y == mid && y % 5 == 2 {
-            "┼"
-        } else if y == mid {
-            "┤"
-        } else if y % 5 == 2 {
-            "├"
-        } else {
-            "│"
+fn connection(app: &App, peer: &PeerSummary, p: Theme) -> (&'static str, Color) {
+    if !super::can_check(peer) {
+        return match peer.status {
+            PeerStatus::Pending => ("Needs review", p.warn),
+            PeerStatus::Revoked => ("Revoked", p.warn),
+            _ => ("No access", p.muted),
         };
-        line(f, area(bus, hub, 0, 1, height), y, junction.fg(p.main));
     }
-    line(f, bus, mid, "─".repeat(hub as usize).fg(p.main));
-    for (i, peer) in visible.iter().enumerate() {
-        let y = i as u16 * 5;
-        let (route, color) = link_state(app, peer, p);
-        let selected = app.selected == first + i;
-        let width = (bus.width - hub - 1) as usize;
-        let mut branch = vec![if color == p.good { '─' } else { '┈' }; width];
-        if color == p.good && width > 1 {
-            branch[(app.frame / 2) % width] = '●';
+    match &app.data.links {
+        Some(links) if links.iter().any(|l| l.endpoint_id == peer.endpoint_id) => {
+            ("Connected", p.good)
         }
+        Some(_) => ("Paired", p.muted),
+        None => ("Unknown", p.muted),
+    }
+}
+
+// A saved connection alone never implies that a device can call our tools.
+fn sharing(app: &App, peer: &PeerSummary) -> String {
+    if peer.status != PeerStatus::Allowed {
+        return "No tools".into();
+    }
+    // The current daemon requires an explicit list of exact names.
+    let patterns = peer.allow_targets.as_deref().unwrap_or_default();
+    if patterns.is_empty() {
+        return "No tools".into();
+    }
+    let shared: Vec<_> = app
+        .data
+        .targets
+        .iter()
+        .filter(|t| (t.kind != "shell" || peer.full_access) && patterns.contains(&t.name))
+        .collect();
+    match shared.as_slice() {
+        [] => "No matching tools".into(),
+        [one] => clean(&one.name),
+        many => format!("{} tools", many.len()),
+    }
+}
+
+fn device_card(f: &mut Frame, a: Rect, p: Theme, name: &str, caption: &str) {
+    let inner = panel(f, a, p, "");
+    line(
+        f,
+        inner,
+        0,
+        Line::from(clean(name).fg(p.text).bold()).centered(),
+    );
+    line(f, inner, 1, Line::from(caption.fg(p.muted)).centered());
+}
+
+fn empty(f: &mut Frame, a: Rect, p: Theme) {
+    let inner = center(a, 68, 7);
+    line(
+        f,
+        inner,
+        0,
+        Line::from("Connect a device".fg(p.text).bold()).centered(),
+    );
+    line(
+        f,
+        inner,
+        2,
+        Line::from("i  Your Loop · add your own device".fg(p.main).bold()).centered(),
+    );
+    line(
+        f,
+        inner,
+        4,
+        Line::from("g  Other Loop · choose what to share".fg(p.alt).bold()).centered(),
+    );
+    line(
+        f,
+        inner,
+        6,
+        Line::from("J  Join with ticket    m  Connect an agent".fg(p.muted)).centered(),
+    );
+}
+
+fn home(f: &mut Frame, a: Rect, p: Theme, app: &App) {
+    let Some(peer) = app.data.peers.get(app.selected) else {
+        return empty(f, a, p);
+    };
+    let local = &app.data.status.as_ref().unwrap().name;
+    let (status, color) = connection(app, peer, p);
+    let check = app.check_for(peer);
+    let many = app.data.peers.len() > 1;
+    let compact = a.width < 58 || a.height < 12;
+    let a = center(a, 72, if compact { 8 } else { 14 });
+    let caption = peer.loop_side.label();
+    let start = if compact {
+        let [left, right] = Layout::horizontal([Min(1), Length(15)]).areas(a);
+        line(f, left, 0, clean(&peer.name).fg(p.text).bold());
         line(
             f,
-            area(bus, hub + 1, 0, width as u16, height),
-            y + 2,
-            branch.into_iter().collect::<String>().fg(color),
+            right,
+            0,
+            Line::from(format!("● {status}").fg(color).bold()).right_aligned(),
         );
-        let card = area(devices, 0, y, devices.width, 5);
-        let border = if selected { p.main } else { p.edge };
-        let label = format!(
-            " {}{} ",
-            if selected { "▸ " } else { "" },
-            clean(&peer.name)
-        );
-        f.render_widget(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(border))
-                .title(label.fg(if selected { p.main } else { p.text }).bold())
-                .bg(p.bg),
-            card,
-        );
-        let body = card.inner(Margin::new(2, 1));
-        line(f, body, 0, route.fg(color).bold());
-        line(f, body, 1, peer.device_id.clone().fg(p.muted));
         line(
             f,
-            body,
+            a,
+            1,
+            format!("{caption}  ·  From {}", clean(local)).fg(p.muted),
+        );
+        3
+    } else {
+        let [me, bridge, other] = Layout::horizontal([Ratio(1, 3), Ratio(1, 3), Ratio(1, 3)])
+            .areas(area(a, 0, 0, a.width, 4));
+        device_card(f, me, p, local, "Your Loop");
+        device_card(f, other, p, &peer.name, caption);
+        let connected = status == "Connected";
+        let dot = if connected { "●" } else { "○" };
+        line(
+            f,
+            bridge,
+            1,
+            Line::from(format!("{dot} {status}").fg(color).bold()).centered(),
+        );
+        line(
+            f,
+            bridge,
             2,
-            format!("Inbound {}", peer.status.as_str()).fg(p.text),
+            if connected {
+                "─".repeat(bridge.width as usize).fg(color)
+            } else {
+                "┄".repeat(bridge.width as usize).fg(p.edge)
+            },
+        );
+        5
+    };
+    let hint = match status {
+        "Paired" => "No active connection. Enter to reconnect.",
+        "Unknown" => "Check tools to test the connection.",
+        "Needs review" => "Open Devices to review this request.",
+        "Revoked" | "No access" => "Open Devices to review access.",
+        _ => "",
+    };
+    let local_access = sharing(app, peer);
+    let available = if let Some(c) = check {
+        c.result.as_str()
+    } else if super::can_check(peer) {
+        "Not checked yet"
+    } else {
+        "Unavailable"
+    };
+    let pad = if compact { 0 } else { 2 };
+    let step = if compact { 1 } else { 2 };
+    let rows = area(a, 0, start, a.width, step + 1);
+    f.render_widget(Block::default().bg(p.panel), rows);
+    for (y, label, value) in [
+        (0, "You share", local_access.as_str()),
+        (step, "You can use", available),
+    ] {
+        let row = area(rows, pad, y, rows.width - pad, 1);
+        let [key, val] =
+            Layout::horizontal([Length(if compact { 14 } else { 21 }), Min(1)]).areas(row);
+        line(f, key, 0, label.fg(p.muted));
+        line(
+            f,
+            val,
+            0,
+            value
+                .fg(if y == step && check.is_none() {
+                    p.muted
+                } else {
+                    p.text
+                })
+                .bold(),
+        );
+    }
+    let mut actions = vec![];
+    if super::can_check(peer) {
+        let button = if check.is_some() {
+            " Enter  Check again "
+        } else {
+            " Enter  Check tools "
+        };
+        actions.push(button.fg(p.bg).bg(p.main).bold());
+        if check.is_some_and(|c| !c.tools.is_empty()) {
+            actions.push("  l List".fg(p.main).bold());
+        }
+    } else {
+        actions.push(" 2  Devices ".fg(p.bg).bg(p.main).bold());
+    }
+    actions.push("   d Details".fg(p.main).bold());
+    let y = if compact { 6 } else { 9 };
+    line(f, a, y, Line::from(actions).centered());
+    if !hint.is_empty() && check.is_none() {
+        line(
+            f,
+            a,
+            if compact { 7 } else { 11 },
+            Line::from(hint.fg(p.muted)).centered(),
+        );
+    }
+    if many && a.height >= 13 {
+        line(
+            f,
+            a,
+            12,
+            Line::from("↑ ↓  Switch device".fg(p.muted)).centered(),
         );
     }
 }
 
 fn peers(f: &mut Frame, a: Rect, p: Theme, app: &App) {
-    let list = if a.width >= 74 && a.height >= 9 {
-        let [list, detail] =
-            Layout::horizontal([Min(40), Length((a.width / 3).clamp(34, 46))]).areas(a);
-        details(f, detail, p, app);
-        list
-    } else {
-        a
-    };
-    let title = format!("Devices  ·  {}", app.data.peers.len());
-    let inner = panel(f, list, p, &title);
-    let show_access = inner.width >= 44;
-    let name_width = (inner.width as usize).saturating_sub(if show_access { 32 } else { 21 });
-    if !app.data.peers.is_empty() {
-        let header = format!(
-            "   {:<name_width$}  {:<17}{}",
-            "NAME",
-            "LINK",
-            if show_access { "INBOUND" } else { "" }
-        );
-        line(f, inner, 0, header.fg(p.muted));
-    }
     if app.data.peers.is_empty() {
-        let msg = vec![
-            Line::from("No devices paired yet".fg(p.text).bold()),
-            Line::from("i  Create a one-use invite".fg(p.main)),
-            Line::from("J  Join another device".fg(p.alt)),
-        ];
-        let rest = area(inner, 0, 1, inner.width, inner.height.saturating_sub(1));
-        f.render_widget(Paragraph::new(msg).centered(), center(rest, inner.width, 3));
-        return;
+        return empty(f, a, p);
     }
-    let offset = app
-        .selected
-        .saturating_sub(inner.height.saturating_sub(2) as usize);
-    for (i, peer) in app
-        .data
-        .peers
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(inner.height.saturating_sub(1) as usize)
+    let a = center(a, 88, a.height);
+    let columns = Layout::horizontal([Percentage(37), Length(15), Min(1)]);
+    // Keep a group heading visible even when scrolling through a long list.
+    let height = a.height.saturating_sub(1) as usize;
+    let mut offset = app.selected.saturating_sub(height.saturating_sub(2));
+    if app.data.peers.get(offset).map(|p| p.loop_side)
+        != app.data.peers.get(app.selected).map(|p| p.loop_side)
+        && app.selected.saturating_sub(offset) + 3 > height
     {
-        let (route, col) = link_state(app, peer, p);
-        let prefix = if i == app.selected { "▸  " } else { "   " };
-        let label: String = clean(&peer.name).chars().take(name_width).collect();
-        let access = peer.status.as_str();
-        let mut spans = vec![
-            prefix.fg(p.main),
-            format!("{label:<name_width$}  ").fg(p.text).bold(),
-            format!("{route:<17}").fg(col),
-        ];
-        if show_access {
-            spans.push(access.fg(match access {
-                "allowed" => p.good,
-                "pending" | "revoked" => p.warn,
-                _ => p.muted,
-            }));
+        offset += 1;
+    }
+    let mut previous = None;
+    let mut y = 0;
+    for (i, peer) in app.data.peers.iter().enumerate().skip(offset) {
+        if previous != Some(peer.loop_side) {
+            if y + 2 > height {
+                break;
+            }
+            let [heading, status, shared] = columns.areas(area(a, 0, y as u16, a.width, 1));
+            let color = match peer.loop_side {
+                loop_pipe::network::LoopSide::YourLoop => p.main,
+                loop_pipe::network::LoopSide::YourAgent => p.good,
+                loop_pipe::network::LoopSide::OtherLoop => p.alt,
+            };
+            line(f, heading, 0, peer.loop_side.label().fg(color).bold());
+            line(f, status, 0, "Connection".fg(p.muted));
+            line(f, shared, 0, "You share".fg(p.muted));
+            previous = Some(peer.loop_side);
+            y += 1;
         }
-        let row = Line::from(spans);
+        if y >= height {
+            break;
+        }
+        let row = area(a, 0, y as u16, a.width, 1);
+        y += 1;
+        let active = i == app.selected;
+        if active {
+            f.render_widget(Block::default().bg(p.edge), row)
+        }
+        let [name, link, share] = columns.areas(row);
+        let (state, color) = connection(app, peer, p);
+        let mark = if active { " ▸ " } else { "   " };
         line(
             f,
-            inner,
-            (i - offset + 1) as u16,
-            if i == app.selected {
-                row.bg(p.edge)
-            } else {
-                row
-            },
+            name,
+            0,
+            format!("{mark}{}", clean(&peer.name))
+                .fg(if active { p.main } else { p.text })
+                .bold(),
+        );
+        line(f, link, 0, state.fg(color));
+        line(f, share, 0, sharing(app, peer).fg(p.text));
+    }
+    if !app.demo {
+        line(
+            f,
+            a,
+            a.height - 1,
+            " Enter Open   a Share   x Remove or revoke"
+                .fg(p.main)
+                .bold(),
         );
     }
 }
 
 fn records(f: &mut Frame, a: Rect, p: Theme, app: &App) {
-    records_for_tab(f, a, p, app, app.tab);
-}
-
-fn records_for_tab(f: &mut Frame, a: Rect, p: Theme, app: &App, tab: usize) {
-    let n = match tab {
-        2 => app.data.targets.len(),
-        3 => app.data.hooks.len(),
-        _ => app.logs.len(),
-    };
-    let preview = app.tab == 0;
-    let inner = panel(f, a, p, &format!("{}  ·  {n}", TABS[tab]));
+    let tab = app.tab;
+    let n = app.count();
+    if tab == Tab::Tools && n == 0 {
+        let inner = center(a, 68, 8);
+        line(f, inner, 0, "No tools on this device yet".fg(p.text).bold());
+        line(
+            f,
+            inner,
+            2,
+            "Tools are commands or services you can share.".fg(p.muted),
+        );
+        line(
+            f,
+            inner,
+            4,
+            "In another terminal, add a tool that says hi".fg(p.muted),
+        );
+        line(
+            f,
+            inner,
+            5,
+            "loop expose cmd hi --no-args -- /bin/echo hi"
+                .fg(p.main)
+                .bold(),
+        );
+        line(
+            f,
+            inner,
+            7,
+            "Then open Devices and press a to share it.".fg(p.muted),
+        );
+        return;
+    }
+    let inner = panel(f, a, p, &format!("{}  ·  {n}", tab.label()));
     if n == 0 {
         let text = match tab {
-            2 if preview => "No targets · loop expose",
-            3 if preview => "No hooks · loop hook add",
-            2 => "No targets yet. Use loop expose to share one.",
-            3 => "No hooks yet. Use loop hook add to create one.",
+            Tab::Hooks => "No hooks yet. Use loop hook add to create one.",
             _ => "No daemon logs yet.",
         };
         line(
@@ -453,41 +583,26 @@ fn records_for_tab(f: &mut Frame, a: Rect, p: Theme, app: &App, tab: usize) {
         return;
     }
     let height = inner.height as usize;
-    let offset = if preview {
-        0
-    } else {
-        app.selected.saturating_sub(height.saturating_sub(1))
-    };
+    let offset = app.selected.saturating_sub(height.saturating_sub(1));
     for i in offset..n.min(offset + height) {
         let item = match tab {
-            2 if preview => {
+            Tab::Tools => {
                 let t = &app.data.targets[i];
+                let mode = t
+                    .share_mode
+                    .map_or("manual", loop_pipe::capability::ShareMode::as_str);
                 Line::from(vec![
-                    format!(" {:<9}", t.kind).fg(p.alt),
-                    clean(&t.name).fg(p.text).bold(),
-                ])
-            }
-            3 if preview => {
-                let h = &app.data.hooks[i];
-                Line::from(vec![
-                    if h.enabled {
-                        " ●  ".fg(p.good)
-                    } else {
-                        " ○  ".fg(p.muted)
-                    },
-                    format!("{:<14}", h.stage.as_str()).fg(p.main),
-                    clean(&h.name).fg(p.text).bold(),
-                ])
-            }
-            2 => {
-                let t = &app.data.targets[i];
-                Line::from(vec![
-                    format!(" {:<10}", t.kind).fg(p.alt),
+                    format!(" {:<9}", mode).fg(if mode == "personal" { p.good } else { p.muted }),
+                    format!(
+                        "{:<16}",
+                        loop_pipe::capability::boundary(&t.kind, t.allow_args)
+                    )
+                    .fg(p.alt),
                     format!("{:<22}", clean(&t.name)).fg(p.text).bold(),
                     clean(&t.summary).fg(p.muted),
                 ])
             }
-            3 => {
+            Tab::Hooks => {
                 let h = &app.data.hooks[i];
                 Line::from(vec![
                     if h.enabled {
@@ -506,7 +621,7 @@ fn records_for_tab(f: &mut Frame, a: Rect, p: Theme, app: &App, tab: usize) {
             f,
             inner,
             (i - offset) as u16,
-            if !preview && i == app.selected {
+            if i == app.selected {
                 item.bg(p.edge)
             } else {
                 item
@@ -515,30 +630,66 @@ fn records_for_tab(f: &mut Frame, a: Rect, p: Theme, app: &App, tab: usize) {
     }
 }
 
-fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay) {
+fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay, app: &App) {
     let mut lines = Vec::new();
     let width = a.width.saturating_sub(6).min(68);
     let title = match overlay {
+        Overlay::Help if a.height < 21 || width < 52 => {
+            for entry in [
+                "1 Home   2 Devices   3 Tools",
+                "Enter  Check tools on Home",
+                "d  Details    Esc  Home",
+                "i Your Loop  g Other Loop  J Join",
+                "Devices   a Share   x Remove",
+                "T Agent prompts   P Approvals",
+                "4 Hooks   5 Logs   t Theme",
+                "q  Quit dashboard",
+            ] {
+                lines.push(Line::from(entry.fg(p.text)));
+            }
+            "Shortcuts"
+        }
         Overlay::Help => {
             for (key, label) in [
-                ("1–6 / Tab", "Switch views"),
+                ("1–3 / Tab", "Home, Devices, Tools"),
+                ("Enter", "Check tools on Home"),
+                ("d / Esc", "Details / back to Home"),
+                ("4 / 5", "Hooks / logs"),
                 ("↑ ↓ / j k", "Select a row"),
                 ("Ctrl+K / :", "Search commands"),
                 ("s / D", "Start / stop Loop"),
-                ("i / J", "Invite / join a device"),
-                ("P", "Review pending MCP requests"),
-                ("a / x", "Allow / revoke selected peer"),
+                ("i / g / J", "Your Loop / Other Loop / join"),
+                ("p", "Automatic sharing in Your Loop"),
+                ("P", "Review action and MCP requests"),
+                ("T", "Trust an agent or restore review"),
+                ("a / x", "Share / remove in Devices"),
                 ("t / v", "Theme / supported devices"),
                 ("r", "Refresh now"),
                 ("q / Ctrl+C", "Leave dashboard, keep Loop running"),
             ] {
                 lines.push(kv(key, label, p));
             }
-            lines.push(Line::raw(""));
-            lines.push(Line::from(
-                "Idle means no active link. RTT is round-trip time.".fg(p.muted),
-            ));
             "Shortcuts"
+        }
+        Overlay::Setup => {
+            lines.push(Line::from(
+                "1  Open your agent’s MCP server settings.".fg(p.text),
+            ));
+            lines.push(Line::from(
+                "2  Add a local stdio server named Loop.".fg(p.text),
+            ));
+            lines.push(Line::from("   Command   loop".fg(p.main).bold()));
+            lines.push(Line::from("   Arguments mcp".fg(p.main).bold()));
+            lines.push(Line::from(
+                "   For a custom device, append --dir and its path.".fg(p.muted),
+            ));
+            lines.push(Line::from(
+                "3  Reconnect and ask which tools you can use.".fg(p.text),
+            ));
+            lines.push(Line::from(
+                "   Press P here to review pending changes.".fg(p.muted),
+            ));
+            "Connect an agent"
         }
         Overlay::Support => {
             lines.extend(super::DEVICES.lines().map(|l| {
@@ -577,6 +728,73 @@ fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay) {
             ));
             "Command palette"
         }
+        Overlay::Tools(choices, index) | Overlay::GrantTarget { choices, index, .. } => {
+            let sharing = matches!(overlay, Overlay::GrantTarget { .. });
+            if let Overlay::GrantTarget { label, .. } = overlay {
+                lines.push(Line::from(label.as_str().fg(p.text)));
+            }
+            let count = a.height.saturating_sub(11).clamp(2, 10) as usize;
+            for (i, tool) in choices
+                .iter()
+                .enumerate()
+                .skip(index.saturating_sub(count - 1))
+                .take(count)
+            {
+                let boundary = if sharing {
+                    app.data
+                        .targets
+                        .iter()
+                        .find(|t| t.name == *tool)
+                        .map(|t| loop_pipe::capability::boundary(&t.kind, t.allow_args))
+                        .unwrap_or("Unavailable")
+                } else {
+                    ""
+                };
+                let row = format!(
+                    " {}  {}  {}",
+                    if i == *index { "▸" } else { " " },
+                    boundary,
+                    clean(tool)
+                );
+                lines.push(Line::from(if i == *index {
+                    row.fg(p.bg).bg(p.main).bold()
+                } else {
+                    row.fg(p.text)
+                }));
+            }
+            lines.push(Line::raw(""));
+            let keys = if sharing {
+                "Enter Review   p Unlimited   Esc Cancel"
+            } else {
+                "↑↓ Scroll   Esc Close"
+            };
+            lines.push(Line::from(keys.fg(p.muted)));
+            if sharing {
+                "Choose one tool to share"
+            } else {
+                "Tools you can use"
+            }
+        }
+        Overlay::DeviceName(name) => {
+            let manual = app.data.network.as_ref().is_some_and(|n| !n.personal);
+            lines.push(Line::from(if manual {
+                "Manual sharing is on. Press Esc then p for automatic sharing.".fg(p.warn)
+            } else {
+                "Your Loop shares personal tools automatically. Manual tools need explicit grants."
+                    .fg(p.text)
+            }));
+            lines.push(Line::from(
+                "For someone else, press Esc then g.".fg(p.muted),
+            ));
+            lines.push(Line::raw(""));
+            lines.push(Line::from(if name.is_empty() {
+                "❯  Device name, e.g. laptop".fg(p.muted)
+            } else {
+                format!("❯  {}", clean(name)).fg(p.main)
+            }));
+            lines.push(Line::from("Enter  Create invite    Esc  Cancel".fg(p.main)));
+            "Add to Your Loop"
+        }
         Overlay::Join(s) => {
             lines.push(Line::from(
                 "Paste a private ticket or the full join command.".fg(p.text),
@@ -588,6 +806,15 @@ fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay) {
                 format!("❯  ●●●●●●●●  ·  {} characters", s.chars().count()).fg(p.main)
             }));
             lines.push(Line::raw(""));
+            if s.split_whitespace()
+                .map(loop_pipe::network::invite_ticket)
+                .any(|t| {
+                    loop_pipe::network::decode_network_invite(t)
+                        .is_ok_and(|invite| invite.auto_allow)
+                })
+            {
+                lines.push(Line::from("Your Loop shares personal tools automatically. Manual tools need explicit grants.".fg(p.warn)));
+            }
             lines.push(Line::from(
                 "Enter  Start Loop and join    Esc  Cancel".fg(p.muted),
             ));
@@ -598,9 +825,15 @@ fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay) {
             visible,
             offset,
         } => {
-            lines.push(Line::from(
-                "One use  ·  Expires in 1 hour  ·  Approval required".fg(p.warn),
-            ));
+            let terms = match loop_pipe::network::decode_network_invite(t) {
+                Ok(invite) if loop_pipe::network::is_directory_invite(&invite) => {
+                    "Other Loop · directory only · no tools shared"
+                }
+                Ok(invite) if invite.auto_allow => "Your Loop · personal tools shared",
+                Ok(_) => "Your Loop · manual sharing",
+                Err(_) => "Other Loop · no tools shared",
+            };
+            lines.push(Line::from(format!("1 use · 1 hour · {terms}").fg(p.warn)));
             lines.push(Line::raw(""));
             lines.push(Line::from(
                 "Share privately. On the other device press J and paste.".fg(p.text),
@@ -628,12 +861,104 @@ fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay) {
             }
             "Invite a device"
         }
-        Overlay::Review { id, text, page } => {
+        Overlay::Agents(selected) => {
+            let index = app.agent_index(selected);
+            if let Some(agent) = app.data.agents.get(index) {
+                let max = width.saturating_sub(4) as usize;
+                let count = app.data.agents.len();
+                lines.push(Line::from(vec![
+                    format!("{:.20}", agent.label).fg(p.text).bold(),
+                    format!("   {} of {count}", index + 1).fg(p.muted),
+                ]));
+                lines.push(Line::from(
+                    format!("Session {:.8}  ·  PID {}", agent.id, agent.pid).fg(p.muted),
+                ));
+                let len = agent.cwd.chars().count();
+                let cwd = if len > max {
+                    let skip = len.saturating_sub(max.saturating_sub(1));
+                    format!("…{}", agent.cwd.chars().skip(skip).collect::<String>())
+                } else {
+                    agent.cwd.clone()
+                };
+                lines.push(Line::from(cwd.fg(p.muted)));
+                lines.push(Line::from(if agent.trusted_at_launch {
+                    "Starts trusted".fg(p.warn)
+                } else {
+                    "Match the ID with loop_search".fg(p.muted)
+                }));
+                lines.push(Line::from(if agent.trusted {
+                    "Trusted for this session".fg(p.good).bold()
+                } else {
+                    "Local changes require review".fg(p.text)
+                }));
+                lines.push(Line::from(if agent.trusted {
+                    "Enter  Restore review".fg(p.main).bold()
+                } else {
+                    "Enter  Trust this agent".fg(p.main).bold()
+                }));
+                lines.push(Line::from("↑ ↓  Select agent    Esc  Close".fg(p.muted)));
+            } else {
+                lines.push(Line::from("No eligible agents connected.".fg(p.text)));
+                lines.push(Line::from(
+                    "Use loop_search from a client running plain loop mcp.".fg(p.muted),
+                ));
+                lines.push(Line::from("Esc  Close".fg(p.main)));
+            }
+            "Your Loop · agent prompts"
+        }
+        Overlay::Reply {
+            ticket,
+            text,
+            review_page,
+        } => {
+            use super::{reply_preview, REVIEW_PAGE, REVIEW_WIDTH};
+            let preview = reply_preview(text);
+            let pages = preview.len().div_ceil(REVIEW_PAGE);
+            let page = review_page.unwrap_or(pages - 1);
+            lines.push(Line::from(
+                format!("Request {:.8}   {}/{}", ticket, page + 1, pages).fg(p.muted),
+            ));
+            for chunk in preview
+                .as_bytes()
+                .chunks(REVIEW_PAGE)
+                .nth(page)
+                .unwrap_or_default()
+                .chunks(REVIEW_WIDTH)
+            {
+                lines.push(Line::from(
+                    String::from_utf8_lossy(chunk).into_owned().fg(p.text),
+                ));
+            }
+            let keys = if review_page.is_none() {
+                "Enter Review   Esc Cancel"
+            } else if page + 1 == pages {
+                "y Send   e Edit   Esc Cancel"
+            } else {
+                "← → Read more   e Edit   Esc Cancel"
+            };
+            lines.push(Line::from(keys.fg(p.main).bold()));
+            if review_page.is_some() {
+                "Review reply"
+            } else {
+                "Write a reply"
+            }
+        }
+        Overlay::Review {
+            id,
+            text,
+            page,
+            agent,
+        } => {
             use super::{REVIEW_PAGE, REVIEW_WIDTH};
             let pages = text.len().div_ceil(REVIEW_PAGE).max(1);
             lines.push(Line::from(
-                format!("Request {}   {}/{}", id.get(..8).unwrap_or(id), page + 1, pages)
-                    .fg(p.muted),
+                format!(
+                    "Request {}   {}/{}",
+                    id.get(..8).unwrap_or(id),
+                    page + 1,
+                    pages
+                )
+                .fg(p.muted),
             ));
             for chunk in text
                 .as_bytes()
@@ -646,13 +971,25 @@ fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay) {
                     String::from_utf8_lossy(chunk).into_owned().fg(p.text),
                 ));
             }
-            let keys = if page + 1 == pages {
+            let keys = if page + 1 == pages && id.starts_with("open/") {
+                "r Reply   n Decline   Esc Close"
+            } else if page + 1 == pages && id.starts_with("run/") {
+                "y Run once  s Run + share  n Deny"
+            } else if page + 1 == pages && id.starts_with("access/") {
+                "s Share 10 calls for 1h  n Deny"
+            } else if page + 1 == pages && agent.is_some() {
+                "y Once   T Trust this agent   n Deny"
+            } else if page + 1 == pages {
                 "y Approve once   n Deny   Esc Close"
             } else {
                 "← → Read more    n Deny   Esc Close"
             };
             lines.push(Line::from(keys.fg(p.warn).bold()));
-            "MCP request"
+            if id.starts_with("open/") {
+                "Open request"
+            } else {
+                "Request"
+            }
         }
         Overlay::Confirm(prompt, _) => {
             lines.push(Line::from(prompt.as_str().fg(p.text)));
@@ -693,122 +1030,106 @@ pub(super) fn render(f: &mut Frame, app: &App) {
     let online = app.data.status.is_some();
     let [header, nav, body, note, keys] =
         Layout::vertical([Length(2), Length(2), Min(7), Length(1), Length(1)]).areas(a);
-    let dot = ["●", "●", "◉", "◉", "●", "●", "●", "●"][app.frame % 8];
     let mut brand = vec![" ∞ LOOP ".fg(p.bg).bg(p.main).bold()];
-    if let Some(s) = &app.data.status {
-        brand.push(if app.demo {
-            "  ◇ DEMO  ".fg(p.warn).bold()
-        } else {
-            format!("  {dot} ONLINE  ").fg(p.good).bold()
-        });
-        brand.push(clean(&s.name).fg(p.text).bold());
+    brand.push(if app.demo {
+        "  ◇ DEMO".fg(p.warn).bold()
+    } else if online {
+        "  ● ONLINE".fg(p.good).bold()
     } else {
-        brand.push("  ○ OFFLINE".fg(p.warn).bold());
-    }
-    let right = if !app.data.pending.is_empty() {
-        format!(" P  Approvals ({}) ", app.data.pending.len())
-    } else if a.width >= 70 {
-        format!("{}   ·   Ctrl+K  Commands ", p.name)
+        "  ○ OFFLINE".fg(p.warn).bold()
+    });
+    let right = if app.data.pending.is_empty() && !app.data.agents.is_empty() {
+        format!("T  Agents ({}) ", app.data.agents.len()).fg(p.main)
+    } else if app.data.pending.is_empty() {
+        "Ctrl+K  More ".to_owned().fg(p.muted)
     } else {
-        " Ctrl+K ".into()
-    };
-    let [left, rightbox] = Layout::horizontal([Min(1), Length(right.len() as u16)]).areas(header);
-    line(f, left, 0, Line::from(brand));
-    line(
-        f,
-        rightbox,
-        0,
-        right.fg(if app.data.pending.is_empty() {
-            p.muted
-        } else {
-            p.warn
-        }),
-    );
-    let mut tabs = Vec::<Span>::new();
-    for (i, label) in TABS.iter().enumerate() {
-        let text = if a.width >= 60 || app.tab == i {
-            format!(" {} {label} ", i + 1)
-        } else {
-            format!(" {} ", i + 1)
-        };
-        tabs.push(if i == app.tab {
-            text.fg(p.main).bold().underlined()
-        } else {
-            text.fg(p.muted)
-        });
-    }
-    line(f, nav, 0, Line::from(tabs));
-    if app.tab == 4 {
-        records(f, body, p, app);
-    } else if !online {
-        welcome(f, body, p);
-    } else if app.tab == 0 {
-        let [stats, devices] =
-            Layout::vertical([Length(if body.height >= 16 { 6 } else { 4 }), Min(4)]).areas(body);
-        metrics(f, stats, p, app);
-        if devices.height >= 14 && devices.width >= 72 {
-            let [list, below] =
-                Layout::vertical([Min(9), Length((devices.height / 3).clamp(5, 8))]).areas(devices);
-            let [targets, hooks] = Layout::horizontal([Ratio(1, 2); 2]).areas(below);
-            peers(f, list, p, app);
-            records_for_tab(f, targets, p, app, 2);
-            records_for_tab(f, hooks, p, app, 3);
-        } else {
-            peers(f, devices, p, app);
-        }
-    } else if app.tab == 5 {
-        topology(f, body, p, app);
-    } else if app.tab == 1 {
-        peers(f, body, p, app);
-    } else {
-        records(f, body, p, app);
-    }
-    let status = if app.job.is_some() {
-        format!(" {} Working…", ["◐", "◓", "◑", "◒"][app.frame % 4]).fg(p.main)
-    } else if let Some((message, _)) = &app.notice {
-        format!(" {message}").fg(p.warn)
-    } else if let Some(msg) = &app.offline_reason {
-        format!(" {msg}").fg(p.warn)
-    } else if !online {
-        format!(" {}", clean(&app.dir.display().to_string())).fg(p.muted)
-    } else if let Some(links) = &app.data.links {
-        let s = app.data.status.as_ref().unwrap();
-        format!(
-            " Links {}   ·   Allowed {}   ·   Targets {}   ·   Hooks {}",
-            links.len(),
-            s.allowed_peers,
-            s.target_count,
-            s.hook_count
-        )
-        .fg(p.muted)
-    } else {
-        " Link metrics unavailable · restart with the new daemon"
-            .to_string()
+        format!("P  Approvals ({}) ", app.data.pending.len())
             .fg(p.warn)
+            .bold()
     };
-    line(f, note, 0, status);
-    let key_text = if app.job.is_some() {
+    let [left, rightbox] = Layout::horizontal([Min(1), Length(right.width() as u16)]).areas(header);
+    line(f, left, 0, Line::from(brand));
+    line(f, rightbox, 0, right);
+    if !Tab::PRIMARY.contains(&app.tab) {
+        line(
+            f,
+            nav,
+            0,
+            Line::from(vec![
+                " Esc  Home    ".fg(p.muted),
+                app.tab.label().fg(p.main).bold(),
+            ]),
+        );
+    } else if online {
+        let mut tabs = Vec::<Span>::new();
+        for (i, tab) in Tab::PRIMARY.into_iter().enumerate() {
+            let text = format!(" {} {} ", i + 1, tab.label());
+            tabs.push(if tab == app.tab {
+                text.fg(p.main).bold().underlined()
+            } else {
+                text.fg(p.muted)
+            });
+            tabs.push("  ".into());
+        }
+        line(f, nav, 0, Line::from(tabs));
+    }
+    match app.tab {
+        Tab::Logs => records(f, body, p, app),
+        _ if !online => welcome(f, body, p),
+        Tab::Home => home(f, body, p, app),
+        Tab::Devices => peers(f, body, p, app),
+        Tab::Details if body.height >= 14 => {
+            let [traffic, info] = Layout::vertical([Length(5), Min(9)]).areas(body);
+            metrics(f, traffic, p, app);
+            details(f, info, p, app);
+        }
+        Tab::Details => details(f, body, p, app),
+        Tab::Tools | Tab::Hooks => records(f, body, p, app),
+    }
+    if app.job.is_some() {
+        line(
+            f,
+            note,
+            0,
+            format!(" {} Working…", ["◐", "◓", "◑", "◒"][app.frame % 4]).fg(p.main),
+        );
+    } else if let Some((msg, _)) = &app.notice {
+        line(f, note, 0, format!(" {msg}").fg(p.warn));
+    } else if let Some(msg) = &app.offline_reason {
+        line(f, note, 0, format!(" {msg}").fg(p.warn));
+    }
+    let many = app.count() > 1;
+    let keys_text = if app.job.is_some() {
         " q  Quit dashboard"
     } else if app.overlay.is_some() {
         " Esc  Close"
     } else if !online {
-        " s Start   J Join   v Devices   ? Help   q Quit"
+        " v Supported devices    ? Help    q Quit"
     } else if app.demo {
-        " 1–6 Views   t Theme   ? Help   q Exit demo"
-    } else if matches!(app.tab, 1 | 5) && !app.data.peers.is_empty() {
-        " ↑↓ Select   a Allow   x Revoke   ? Help   q Quit"
-    } else if a.width < 72 {
-        " i Invite  J Join  t Theme  ? Help  q Quit"
+        " ↑↓ Select    ? Help    q Exit demo"
+    } else if many
+        && (app.tab == Tab::Devices
+            || app.tab == Tab::Home && (body.width < 58 || body.height < 13))
+    {
+        " ↑↓ Select  i Invite  J Join  ? Help  q Quit"
+    } else if !matches!(app.tab, Tab::Home | Tab::Devices) {
+        if many {
+            " ↑↓ Scroll     Esc Home     ? Help     q Quit"
+        } else {
+            " Esc Home     ? Help     q Quit"
+        }
+    } else if app.data.peers.is_empty() {
+        " v Supported devices    ? Help    q Quit"
     } else {
-        " ↑↓ Select   i Invite   J Join   t Theme   v Devices   ? Help   q Quit"
+        " i Add device    J Join    ? Help    q Quit"
     };
     line(
         f,
         keys,
         0,
-        Line::from(key_text.fg(p.main).bold()).bg(p.panel),
+        Line::from(keys_text.fg(p.main).bold()).bg(p.panel),
     );
     if let Some(dialog) = &app.overlay {
-        popup(f, a, p, dialog);
+        popup(f, a, p, dialog, app)
     }
 }

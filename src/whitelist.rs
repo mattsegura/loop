@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::identity::atomic_write_public;
-use crate::state::{ExposedTarget, PeerRecord};
+use crate::state::{Execution, PeerRecord};
 
 pub const MAX_CALLER_ARGS: usize = 64;
 pub const MAX_ARG_BYTES: usize = 16 * 1024;
@@ -72,27 +72,20 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Checks if a peer may access a target inbound (enforces `status == Allowed`,
-/// `--only` allowlists, and `full_access` for `shell`).
-pub fn peer_may_access_target(peer: &PeerRecord, target: &ExposedTarget) -> bool {
-    if !peer.allows_inbound() {
-        return false;
-    }
-    if target.requires_full_access() && !peer.full_access {
-        return false;
-    }
-    let target_name = target.name();
-    match &peer.allow_targets {
-        None => true,
-        Some(patterns) => {
-            if patterns.is_empty() {
-                return false;
-            }
-            patterns.iter().any(|pat| {
-                let p = pat.trim();
-                p == "*" || glob_match(p, target_name)
-            })
-        }
+/// Only a live grant for this exact name and privilege level admits a call.
+pub fn peer_may_access_target(peer: &PeerRecord, target: &Execution) -> bool {
+    visible_targets(peer)(target)
+}
+
+/// Use only for one synchronous snapshot. Recheck permissions on every call.
+pub(crate) fn visible_targets(peer: &PeerRecord) -> impl Fn(&Execution) -> bool + '_ {
+    let eligible = peer.allows_inbound();
+    move |target| {
+        eligible
+            && peer
+                .grants
+                .get(target.name())
+                .is_some_and(|grant| grant.live() && grant.shell == target.requires_full_access())
     }
 }
 
@@ -102,32 +95,46 @@ pub fn resolve_folder_scope(cwd: &Path) -> Result<Option<ResolvedScope>> {
     let mut cur = Some(cwd.to_path_buf());
     while let Some(dir) = cur {
         let candidate = dir.join(PROJECT_SCOPE_FILE);
-        if candidate.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let meta = std::fs::metadata(&candidate)
-                    .with_context(|| format!("Failed to stat {}", candidate.display()))?;
-                if (meta.permissions().mode() & 0o002) != 0 {
-                    return Err(anyhow!(
-                        "Refusing world-writable scope file {}",
-                        candidate.display()
-                    ));
-                }
+        // Only a missing entry means "continue to the parent". An unreadable
+        // scope, dangling link or directory must never silently disable filtering.
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = dir.parent().map(PathBuf::from);
+                continue;
             }
-            let raw = std::fs::read_to_string(&candidate)
-                .with_context(|| format!("Failed to read {}", candidate.display()))?;
-            let parsed: FolderScopeFile = serde_json::from_str(&raw)
-                .with_context(|| format!("Invalid JSON in {}", candidate.display()))?;
-            return Ok(Some(ResolvedScope {
-                source: "project".into(),
-                file: Some(candidate.to_string_lossy().to_string()),
-                allow: parsed.allow,
-                deny: parsed.deny,
-                default_peer: parsed.default_peer,
-            }));
+            result => {
+                result.with_context(|| format!("Failed to inspect {}", candidate.display()))?
+            }
+        };
+        let meta = std::fs::metadata(&candidate)
+            .with_context(|| format!("Failed to stat {}", candidate.display()))?;
+        if !meta.is_file() {
+            return Err(anyhow!(
+                "Expected a regular scope file at {}",
+                candidate.display()
+            ));
         }
-        cur = dir.parent().map(PathBuf::from);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if (meta.permissions().mode() & 0o002) != 0 {
+                return Err(anyhow!(
+                    "Refusing world-writable scope file {}",
+                    candidate.display()
+                ));
+            }
+        }
+        let raw = std::fs::read_to_string(&candidate)
+            .with_context(|| format!("Failed to read {}", candidate.display()))?;
+        let parsed: FolderScopeFile = serde_json::from_str(&raw)
+            .with_context(|| format!("Invalid JSON in {}", candidate.display()))?;
+        return Ok(Some(ResolvedScope {
+            source: "project".into(),
+            file: Some(candidate.to_string_lossy().to_string()),
+            allow: parsed.allow,
+            deny: parsed.deny,
+            default_peer: parsed.default_peer,
+        }));
     }
     Ok(None)
 }
@@ -176,6 +183,51 @@ pub fn scope_allows_target_aliases(
         }
     }
     false
+}
+
+/// Resolve map and invocation filters against the same locally pinned identity.
+/// Match identifier aliases for denials and explicit allow entries only: a name
+/// glob such as `dev*/test` must not start allowing every `dev_...` device.
+pub(crate) fn scope_allows_device(
+    scope: &ResolvedScope,
+    name: &str,
+    endpoint: &str,
+    local: bool,
+    target: &str,
+) -> bool {
+    let short = crate::identity::short_device_id(endpoint);
+    let matches = |pat: &str, deny: bool| {
+        if pattern_matches_target(pat, name, target)
+            || (local && pattern_matches_target(pat, "local", target))
+        {
+            return true;
+        }
+        let Some((peer, action)) = pat.trim().split_once('/') else {
+            return false;
+        };
+        if !glob_match(action, target) {
+            return false;
+        }
+        let explicit = peer.trim().to_ascii_lowercase();
+        if local && explicit == "self" {
+            return true;
+        }
+        if deny
+            && (glob_match(peer, endpoint)
+                || glob_match(peer, &short)
+                || (local && glob_match(peer, "self")))
+        {
+            return true;
+        }
+        let id = explicit.strip_prefix("dev_").unwrap_or(&explicit);
+        // Prefix lookup is caller convenience. Never expand an ambiguous
+        // prefix to a positive permission, but respect its deny rule.
+        explicit == short
+            || explicit == endpoint
+            || (deny && id.len() >= 4 && endpoint.starts_with(id))
+    };
+    !scope.deny.iter().any(|p| matches(p, true))
+        && (scope.allow.is_empty() || scope.allow.iter().any(|p| matches(p, false)))
 }
 
 pub fn update_project_scope(
@@ -228,9 +280,9 @@ pub fn update_project_scope(
 }
 
 /// Validates caller arguments against a whitelisted `Cmd` or trusted `Shell` target (fail-closed).
-pub fn validate_cmd_invocation(target: &ExposedTarget, caller_args: &[String]) -> Result<()> {
+pub fn validate_cmd_invocation(target: &Execution, caller_args: &[String]) -> Result<()> {
     match target {
-        ExposedTarget::Cmd {
+        Execution::Cmd {
             name,
             allow_args,
             allowed_subcommands,
@@ -272,7 +324,7 @@ pub fn validate_cmd_invocation(target: &ExposedTarget, caller_args: &[String]) -
             }
             Ok(())
         }
-        ExposedTarget::Shell { name, .. } => {
+        Execution::Shell { name, .. } => {
             if caller_args.is_empty() {
                 return Err(anyhow!(
                     "Open target \"{name}\" requires a program: loop run <peer>/{name} -- <program> [args...]"
@@ -298,7 +350,7 @@ pub fn validate_cmd_invocation(target: &ExposedTarget, caller_args: &[String]) -
             }
             Ok(())
         }
-        ExposedTarget::Pipe { name, .. } => Err(anyhow!(
+        Execution::Pipe { name, .. } => Err(anyhow!(
             "Target \"{name}\" is a pipe target, not a command (use `loop pipe` or `loop tunnel`)"
         )),
         _ => Err(anyhow!(
@@ -355,6 +407,46 @@ mod tests {
     use crate::state::PeerStatus;
 
     #[test]
+    fn device_scope_checks_aliases_without_broadening_name_globs() {
+        let endpoint = "654321abcdef12345";
+        let mut scope = ResolvedScope {
+            source: "project".into(),
+            file: None,
+            allow: vec!["dev*/ping".into()],
+            deny: vec![],
+            default_peer: None,
+        };
+        assert!(!scope_allows_device(
+            &scope, "host", endpoint, false, "ping"
+        ));
+        scope.allow = vec![format!(
+            "{}/ping",
+            crate::identity::short_device_id(endpoint)
+        )];
+        assert!(scope_allows_device(&scope, "host", endpoint, false, "ping"));
+        for alias in ["host", "6543", "dev_6543", endpoint] {
+            scope.deny = vec![format!("{alias}/ping")];
+            assert!(!scope_allows_device(
+                &scope, "host", endpoint, false, "ping"
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_scope_entry_cannot_fall_back_to_no_restrictions() {
+        let dir = std::env::temp_dir().join(crate::operations::new_id().unwrap());
+        let path = dir.join(PROJECT_SCOPE_FILE);
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink("missing-scope", &path).unwrap();
+        assert!(resolve_folder_scope(&dir).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(resolve_folder_scope(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn glob_and_scope_rules() {
         assert!(glob_match("workstation/*", "workstation/git"));
         assert!(glob_match("*/git", "workstation/git"));
@@ -368,7 +460,11 @@ mod tests {
             default_peer: None,
         };
         assert!(scope_allows_target_aliases(&scope, &["workstation"], "git"));
-        assert!(!scope_allows_target_aliases(&scope, &["workstation"], "danger-rm"));
+        assert!(!scope_allows_target_aliases(
+            &scope,
+            &["workstation"],
+            "danger-rm"
+        ));
         assert!(!scope_allows_target_aliases(&scope, &["otherbox"], "git"));
     }
 
@@ -438,13 +534,12 @@ mod tests {
             name: "workstation".into(),
             status: PeerStatus::Denied,
             outbound: true,
-            allow_targets: None,
-            full_access: false,
+            grants: Default::default(),
             addrs: vec![],
             relay_url: None,
             updated_at: 1,
         };
-        let target = ExposedTarget::Cmd {
+        let target = Execution::Cmd {
             name: "git".into(),
             program: "/usr/bin/git".into(),
             fixed_args: vec![],
@@ -460,7 +555,7 @@ mod tests {
 
     #[test]
     fn cmd_subcommand_and_no_args_enforced() {
-        let target = ExposedTarget::Cmd {
+        let target = Execution::Cmd {
             name: "git".into(),
             program: "/usr/bin/git".into(),
             fixed_args: vec![],
@@ -475,7 +570,7 @@ mod tests {
         assert!(validate_cmd_invocation(&target, &["push".into()]).is_err());
         assert!(validate_cmd_invocation(&target, &[]).is_err());
 
-        let locked = ExposedTarget::Cmd {
+        let locked = Execution::Cmd {
             name: "uname".into(),
             program: "/usr/bin/uname".into(),
             fixed_args: vec!["-a".into()],
@@ -492,7 +587,10 @@ mod tests {
 
     #[test]
     fn tcp_and_listen_loopback_enforced_by_default() {
-        assert_eq!(validate_tcp_addr(":11434", false).unwrap(), "127.0.0.1:11434");
+        assert_eq!(
+            validate_tcp_addr(":11434", false).unwrap(),
+            "127.0.0.1:11434"
+        );
         assert!(validate_tcp_addr("10.0.0.5:8080", false).is_err());
         assert_eq!(
             validate_tcp_addr("10.0.0.5:8080", true).unwrap(),

@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "name": "services",
+  "version": "1.0.0",
+  "targets": [
+    {
+      "kind": "cmd",
+      "name": "supabase",
+      "description": "Check Supabase Auth health",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "http",
+        "54321",
+        "/auth/v1/health"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "kind": "cmd",
+      "name": "obsidian",
+      "description": "Check CouchDB reachability without credentials",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "couchdb",
+        "5984",
+        "/_up"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "kind": "cmd",
+      "name": "letta-status",
+      "description": "Check Letta Code health",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "http",
+        "4500",
+        "/healthz"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "kind": "cmd",
+      "name": "nats",
+      "description": "Check NATS protocol greeting",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "nats",
+        "4222"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    }
+  ]
+}

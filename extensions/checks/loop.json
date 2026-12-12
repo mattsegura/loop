@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "name": "checks",
+  "version": "1.0.0",
+  "targets": [
+    {
+      "kind": "cmd",
+      "name": "git",
+      "description": "Branch, revision and tracked changes in owner-selected repositories",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "git"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "kind": "cmd",
+      "name": "jobs",
+      "description": "List or run an owner-defined check. Use list or run NAME",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "jobs"
+      ],
+      "timeoutSecs": 330,
+      "allowedSubcommands": [
+        "list",
+        "run"
+      ]
+    }
+  ],
+  "files": [
+    "checks.json"
+  ]
+}

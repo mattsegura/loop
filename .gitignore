@@ -1,3 +1,6 @@
 /target
 .DS_Store
 *.log
+/output/
+__pycache__/
+*.pyc

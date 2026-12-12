@@ -74,9 +74,17 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
     let work_dir = TempDir::new("ws");
 
     // 1. Start two local --no-relay daemons (workstation + laptop).
-    let (ok, _) = run_loop_json(host_dir.path(), None, &["up", "--name", "workstation", "--no-relay"]);
+    let (ok, _) = run_loop_json(
+        host_dir.path(),
+        None,
+        &["up", "--name", "workstation", "--no-relay"],
+    );
     assert!(ok, "host daemon failed to start");
-    let (ok, _) = run_loop_json(client_dir.path(), None, &["up", "--name", "laptop", "--no-relay"]);
+    let (ok, _) = run_loop_json(
+        client_dir.path(),
+        None,
+        &["up", "--name", "laptop", "--no-relay"],
+    );
     assert!(ok, "client daemon failed to start");
 
     // 2. Expose commands on BOTH machines (`echo` and `sleeper` on host; `secret` on client).
@@ -90,14 +98,30 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
         host_dir.path(),
         None,
         &[
-            "expose", "cmd", "sleeper", "--no-args", "--timeout", "30", "--", "/bin/sleep", "30",
+            "expose",
+            "cmd",
+            "sleeper",
+            "--no-args",
+            "--timeout",
+            "30",
+            "--",
+            "/bin/sleep",
+            "30",
         ],
     );
     assert!(ok);
     let (ok, _) = run_loop_json(
         client_dir.path(),
         None,
-        &["expose", "cmd", "secret", "--no-args", "--", "/bin/echo", "client-secret"],
+        &[
+            "expose",
+            "cmd",
+            "secret",
+            "--no-args",
+            "--",
+            "/bin/echo",
+            "client-secret",
+        ],
     );
     assert!(ok);
 
@@ -116,11 +140,18 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
 
     // 4. Directional trust check:
     //    (a) Client cannot call host yet (pending).
-    let (ok, res) = run_loop_json(client_dir.path(), None, &["run", "workstation/echo", "--", "hi"]);
+    let (ok, res) = run_loop_json(
+        client_dir.path(),
+        None,
+        &["run", "workstation/echo", "--", "hi"],
+    );
     assert!(!ok, "pending client should be blocked: {res}");
     //    (b) Host CANNOT call client's exposed `secret` target (client's inbound status is `denied`).
     let (ok, res) = run_loop_json(host_dir.path(), None, &["run", "laptop/secret"]);
-    assert!(!ok, "host must NOT gain inbound access when client joins: {res}");
+    assert!(
+        !ok,
+        "host must NOT gain inbound access when client joins: {res}"
+    );
 
     // 5. Empty `--only ""` must fail closed.
     let (ok, _) = run_loop_json(host_dir.path(), None, &["allow", "laptop", "--only", ""]);
@@ -134,7 +165,11 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
     );
     assert!(ok);
 
-    let (ok, res) = run_loop_json(client_dir.path(), None, &["run", "workstation/echo", "--", "hello"]);
+    let (ok, res) = run_loop_json(
+        client_dir.path(),
+        None,
+        &["run", "workstation/echo", "--", "hello"],
+    );
     assert!(ok, "allowed client should run echo: {res}");
     assert_eq!(res["stdout"].as_str().unwrap().trim(), "hello");
 
@@ -147,10 +182,21 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
         r#"{ "allow": [], "deny": ["local/secret"] }"#,
     )
     .unwrap();
-    let (ok, res) = run_loop_json(client_dir.path(), Some(work_dir.path()), &["run", "local/secret"]);
+    let (ok, res) = run_loop_json(
+        client_dir.path(),
+        Some(work_dir.path()),
+        &["run", "local/secret"],
+    );
     assert!(!ok, "deny local/secret must block local/secret: {res}");
-    let (ok, res) = run_loop_json(client_dir.path(), Some(work_dir.path()), &["run", "laptop/secret"]);
-    assert!(!ok, "deny local/secret must also block laptop/secret: {res}");
+    let (ok, res) = run_loop_json(
+        client_dir.path(),
+        Some(work_dir.path()),
+        &["run", "laptop/secret"],
+    );
+    assert!(
+        !ok,
+        "deny local/secret must also block laptop/secret: {res}"
+    );
     // `--no-scope` after `<target>` must now work as documented.
     let (ok, res) = run_loop_json(
         client_dir.path(),
@@ -179,7 +225,11 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
         ],
     );
     assert!(ok);
-    let (ok, res) = run_loop_json(client_dir.path(), None, &["run", "workstation/echo", "--", "secret"]);
+    let (ok, res) = run_loop_json(
+        client_dir.path(),
+        None,
+        &["run", "workstation/echo", "--", "secret"],
+    );
     assert!(ok, "redacted echo failed: {res}");
     assert_eq!(res["stdout"].as_str(), Some("[REDACTED]\n"));
 
@@ -202,7 +252,11 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
         ],
     );
     assert!(ok);
-    let (ok, res) = run_loop_json(client_dir.path(), None, &["run", "workstation/echo", "--", "secret"]);
+    let (ok, res) = run_loop_json(
+        client_dir.path(),
+        None,
+        &["run", "workstation/echo", "--", "secret"],
+    );
     assert!(!ok, "empty after_call stdout must fail closed: {res}");
     assert!(!res["stdout"].as_str().unwrap_or("").contains("secret"));
 
@@ -296,7 +350,10 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
     assert!(ok);
 
     let status = running.wait().unwrap();
-    assert!(!status.success(), "revoked sleeper command should exit non-zero");
+    assert!(
+        !status.success(),
+        "revoked sleeper command should exit non-zero"
+    );
     assert!(
         start.elapsed() < Duration::from_secs(5),
         "revoke took too long to terminate active command: {:?}",
@@ -304,21 +361,35 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
     );
 
     // 11. Re-joining a peer that we previously revoked works outbound while keeping inbound revoked.
-    let (ok, inv2) = run_loop_json(client_dir.path(), None, &["invite", "--auto-allow"]);
+    let (ok, inv2) = run_loop_json(client_dir.path(), None, &["invite"]);
     assert!(ok);
     let ticket2 = inv2["ticket"].as_str().unwrap().to_string();
-    let (ok, joined2) = run_loop_json(
-        host_dir.path(),
-        None,
-        &["join", &ticket2, "--no-relay"],
+    let (ok, joined2) = run_loop_json(host_dir.path(), None, &["join", &ticket2, "--no-relay"]);
+    assert!(
+        ok,
+        "explicit join to previously revoked peer must work outbound: {joined2}"
     );
-    assert!(ok, "explicit join to previously revoked peer must work outbound: {joined2}");
+    assert!(
+        run_loop_json(
+            client_dir.path(),
+            None,
+            &["allow", "workstation", "--only", "secret"]
+        )
+        .0
+    );
     // Host can now call client's `secret` outbound, while client STILL remains revoked inbound on host!
     let (ok, res) = run_loop_json(host_dir.path(), None, &["run", "laptop/secret"]);
     assert!(ok, "outbound call after explicit join should work: {res}");
     assert_eq!(res["stdout"].as_str().unwrap().trim(), "client-secret");
-    let (ok, res) = run_loop_json(client_dir.path(), None, &["run", "workstation/echo", "--", "nope"]);
-    assert!(!ok, "revoked peer must stay blocked inbound even after host joins it: {res}");
+    let (ok, res) = run_loop_json(
+        client_dir.path(),
+        None,
+        &["run", "workstation/echo", "--", "nope"],
+    );
+    assert!(
+        !ok,
+        "revoked peer must stay blocked inbound even after host joins it: {res}"
+    );
 }
 
 #[test]
@@ -349,7 +420,8 @@ fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
     for (dir, name) in [(&laptop, "laptop"), (&tv, "tv"), (&agent, "agent")] {
         call(dir, &["up", "--name", name, "--no-relay"]);
     }
-    call(&laptop, &["network", "create"]);
+    // The manual option keeps the original opt-in, current-members-only behavior.
+    call(&laptop, &["network", "create", "--manual"]);
     let first = call(&laptop, &["network", "invite", "tv"]);
     let ticket = first["ticket"].as_str().unwrap();
     denied(&tv, &["join", ticket]);
@@ -357,7 +429,10 @@ fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
     denied(&agent, &["network", "join", ticket]);
     denied(&tv, &["network", "invite", "other"]);
     for name in ["mute", "private"] {
-        call(&tv, &["expose", "cmd", name, "--no-args", "--", "/bin/echo", name]);
+        call(
+            &tv,
+            &["expose", "cmd", name, "--no-args", "--", "/bin/echo", name],
+        );
     }
     denied(&laptop, &["run", "tv/mute"]);
     call(&tv, &["expose", "shell"]);
@@ -365,18 +440,41 @@ fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
     denied(&tv, &["network", "share", "*"]);
     call(&tv, &["network", "share", "mute"]);
     let second = call(&laptop, &["network", "invite", "agent"]);
-    call(&agent, &["network", "join", second["ticket"].as_str().unwrap()]);
+    call(
+        &agent,
+        &["network", "join", second["ticket"].as_str().unwrap()],
+    );
     call(&laptop, &["down"]);
     wait_member_count(&tv, 3);
+    // A newly enrolled device did not receive a share issued before it joined.
+    denied(&agent, &["run", "tv/mute"]);
+    call(&tv, &["network", "share", "mute"]);
     let map = call(&agent, &["map"]);
-    assert!(map["machines"].as_array().unwrap().iter()
-        .any(|m| m["name"] == "laptop" && m["online"] == false), "{map}");
+    assert!(
+        map["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "laptop" && m["online"] == false),
+        "{map}"
+    );
     let targets = map["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 1, "{map}");
     assert_eq!(targets[0]["target"], "tv/mute");
     assert_eq!(call(&agent, &["run", "tv/mute"])["stdout"], "mute\n");
     denied(&agent, &["run", "tv/private"]);
-    call(&tv, &["expose", "cmd", "mute", "--no-args", "--", "/bin/echo", "mute"]);
+    call(
+        &tv,
+        &[
+            "expose",
+            "cmd",
+            "mute",
+            "--no-args",
+            "--",
+            "/bin/echo",
+            "mute",
+        ],
+    );
     denied(&agent, &["run", "tv/mute"]);
     call(&tv, &["network", "share", "mute"]);
     call(&tv, &["network", "unshare"]);
@@ -395,4 +493,75 @@ fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
     denied(&agent, &["run", "tv/mute"]);
     call(&tv, &["network", "share", "mute"]);
     denied(&agent, &["run", "tv/mute"]);
+}
+
+#[test]
+fn standalone_restart_and_finite_sharing_without_python() {
+    let desk = TempDir::new("desk");
+    let guest = TempDir::new("guest");
+    let cli = |dir: &Path, args: &[&str]| {
+        let out = Command::new(loop_bin())
+            .env("PATH", "/nonexistent")
+            .current_dir(dir)
+            .arg("--dir")
+            .arg(dir)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let host = |args: &[&str]| cli(desk.path(), args);
+    let caller = |args: &[&str]| cli(guest.path(), args);
+    host(&["up", "--name", "desk", "--no-relay"]);
+    caller(&["up", "--name", "guest", "--no-relay"]);
+    host(&[
+        "expose",
+        "cmd",
+        "ready",
+        "--no-args",
+        "--",
+        "/bin/echo",
+        "ready",
+    ]);
+    let invite = host(&["invite"]);
+    caller(&["join", invite["ticket"].as_str().unwrap(), "--no-relay"]);
+    let key = caller(&["status"]);
+    host(&[
+        "contacts",
+        "add",
+        "Alex",
+        key["endpointId"].as_str().unwrap(),
+    ]);
+    let request = "Let Alex use my ready 6 times for 1 hour";
+    assert_eq!(host(&["share", request])["applied"], false);
+    assert_eq!(host(&["share", request, "--apply"])["remaining"], 6);
+    let call = || run_loop(guest.path(), Some(guest.path()), &["run", "desk/ready"]);
+    assert!(call().status.success());
+    host(&["down"]);
+    host(&["up", "--no-relay"]);
+    let discovery = caller(&["map", "--peer", "desk"]);
+    assert_eq!(discovery["machines"][0]["build"]["protocol"], 1);
+    let allowed = std::thread::scope(|s| {
+        let jobs = (0..15).map(|_| s.spawn(call)).collect::<Vec<_>>();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .filter(|out| out.status.success())
+            .count()
+    });
+    assert_eq!(allowed, 5);
+    let access = run_loop(desk.path(), None, &["access"]);
+    assert!(String::from_utf8_lossy(&access.stdout).contains("Exhausted"));
+    assert!(!run_loop(desk.path(), None, &["share", request, "--apply"])
+        .status
+        .success());
+    host(&["share", request, "--apply", "--replace"]);
+    host(&["revoke", "guest"]);
+    assert!(!call().status.success());
 }

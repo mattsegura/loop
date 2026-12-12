@@ -64,13 +64,31 @@ pub async fn connect_daemon(data_dir: &Path) -> Result<UnixStream> {
 
 /// Sends one typed request/reply RPC to the local daemon and unwraps `DaemonReply`.
 pub async fn rpc_call(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonData> {
+    if matches!(req, DaemonRequest::Allow { .. }) {
+        let DaemonData::Status(status) = rpc_once(data_dir, &DaemonRequest::Status).await? else {
+            return Err(anyhow!("Cannot verify grant support"));
+        };
+        anyhow::ensure!(
+            status
+                .build
+                .is_some_and(|build| build.supports("bounded-grants")),
+            "This daemon cannot confirm grant limits. Update it before granting access."
+        );
+    }
+    rpc_once(data_dir, req).await
+}
+
+async fn rpc_once(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonData> {
     let stream = connect_daemon(data_dir).await?;
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     write_json_line(&mut w, req).await?;
-    let reply: DaemonReply = read_json_line(&mut reader)
-        .await?
-        .ok_or_else(|| anyhow!("Daemon closed connection without replying"))?;
+    let reply: DaemonReply = if matches!(req, DaemonRequest::Map { .. }) {
+        crate::protocol::read_map(&mut reader).await?
+    } else {
+        read_json_line(&mut reader).await?
+    }
+    .ok_or_else(|| anyhow!("Daemon closed connection without replying"))?;
     if !reply.ok {
         return Err(anyhow!(
             "{}",
@@ -212,16 +230,15 @@ pub async fn run_streaming(
     json_mode: bool,
 ) -> Result<(i32, Option<serde_json::Value>)> {
     let stream = connect_daemon(data_dir).await?;
-    let (r, w) = stream.into_split();
+    let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
+    write_json_line(&mut w, req).await?;
+    // The caller retains the write half after stdin EOF. Dropping the set aborts
+    // a blocked input task on every return path, including cancellation.
     let writer = Arc::new(Mutex::new(w));
-    {
-        let mut guard = writer.lock().await;
-        write_json_line(&mut *guard, req).await?;
-    }
-
     let stdin_writer = writer.clone();
-    let stdin_task = tokio::spawn(async move {
+    let mut input = tokio::task::JoinSet::new();
+    input.spawn(async move {
         if pipe_stdin {
             let mut stdin = tokio::io::stdin();
             let mut buf = [0u8; 8192];
@@ -240,13 +257,8 @@ pub async fn run_streaming(
                 }
             }
         }
-        {
-            let mut guard = stdin_writer.lock().await;
-            let _ = write_json_line(&mut *guard, &RunClientMsg::Eof).await;
-        }
-        // Keep the Unix socket write half alive until Exit or Ctrl+C so early client exit
-        // is distinguishable from normal stdin EOF.
-        std::future::pending::<()>().await;
+        let mut guard = stdin_writer.lock().await;
+        let _ = write_json_line(&mut *guard, &RunClientMsg::Eof).await;
     });
 
     let mut stdout_buf = Vec::<u8>::new();
@@ -313,7 +325,7 @@ pub async fn run_streaming(
         }
     }
 
-    stdin_task.abort();
+    drop(input);
 
     if json_mode {
         let payload = serde_json::json!({
@@ -442,76 +454,76 @@ pub async fn run_capture(
     let mut reader = BufReader::new(r);
     write_json_line(&mut w, req).await?;
 
-    let stdin_owned = stdin_bytes.map(|b| b.to_vec());
-    let stdin_task = tokio::spawn(async move {
-        if let Some(bytes) = stdin_owned {
-            for chunk in bytes.chunks(8192) {
-                if write_json_line(
-                    &mut w,
-                    &RunClientMsg::Stdin {
-                        data: b64_encode(chunk),
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    return;
-                }
+    let send_input = async {
+        for chunk in stdin_bytes.unwrap_or_default().chunks(8192) {
+            let msg = RunClientMsg::Stdin {
+                data: b64_encode(chunk),
+            };
+            if write_json_line(&mut w, &msg).await.is_err() {
+                return;
             }
         }
         let _ = write_json_line(&mut w, &RunClientMsg::Eof).await;
-        // Keep the Unix socket write half alive until Exit so early client exit
-        // is distinguishable from normal stdin EOF.
-        std::future::pending::<()>().await;
-    });
-
-    let mut out = RunCapture {
-        exit_code: 1,
-        timed_out: false,
-        truncated: false,
-        pre_exec: false,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        error: None,
     };
+    // Borrow the writer until Exit, even after stdin EOF. If the command ends
+    // during a blocked write, dropping this future also drops the socket.
+    let response = read_run_capture(&mut reader);
+    tokio::pin!(response);
+    tokio::select! {
+        result = &mut response => result,
+        _ = send_input => response.await,
+    }
+}
 
-    let res = loop {
-        match read_json_line::<_, RunServerMsg>(&mut reader).await {
-            Ok(Some(RunServerMsg::Stdout { data })) => {
+/// No Exit frame arrived. The caller cannot infer whether execution completed.
+#[derive(Debug)]
+pub struct CommandStreamClosed;
+
+impl std::fmt::Display for CommandStreamClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Command stream closed before exit. Outcome unknown. Verify before retrying.")
+    }
+}
+
+impl std::error::Error for CommandStreamClosed {}
+
+pub(crate) async fn read_run_capture(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<RunCapture> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    loop {
+        match read_json_line::<_, RunServerMsg>(reader).await? {
+            Some(RunServerMsg::Stdout { data }) => {
                 if let Ok(bytes) = b64_decode(&data) {
-                    out.stdout.extend_from_slice(&bytes);
+                    stdout.extend_from_slice(&bytes);
                 }
             }
-            Ok(Some(RunServerMsg::Stderr { data })) => {
+            Some(RunServerMsg::Stderr { data }) => {
                 if let Ok(bytes) = b64_decode(&data) {
-                    out.stderr.extend_from_slice(&bytes);
+                    stderr.extend_from_slice(&bytes);
                 }
             }
-            Ok(Some(RunServerMsg::Exit {
+            Some(RunServerMsg::Exit {
                 code,
                 timed_out,
                 truncated,
                 pre_exec,
                 error,
-            })) => {
-                out.exit_code = code;
-                out.timed_out = timed_out;
-                out.truncated = truncated;
-                out.pre_exec = pre_exec;
-                out.error = error;
-                break Ok(out);
+            }) => {
+                return Ok(RunCapture {
+                    exit_code: code,
+                    timed_out,
+                    truncated,
+                    pre_exec,
+                    stdout,
+                    stderr,
+                    error,
+                });
             }
-            Ok(None) => {
-                break Err(anyhow!(
-                    "Command stream closed before exit. Outcome unknown. Verify before retrying."
-                ));
-            }
-            Err(err) => break Err(err),
+            None => return Err(CommandStreamClosed.into()),
         }
-    };
-
-    stdin_task.abort();
-    res
+    }
 }
 
 /// Live bidirectional raw tunnel stream opened through `loop.sock` (`pipe`, `tcp`, or `unix`).
@@ -583,4 +595,114 @@ pub async fn run_stdio_pipe(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{net::UnixListener, time::timeout};
+
+    #[tokio::test]
+    async fn capture_preserves_output_and_requires_exit() {
+        let mut frames = Vec::new();
+        for frame in [
+            RunServerMsg::Stdout {
+                data: b64_encode(b"out"),
+            },
+            RunServerMsg::Stderr {
+                data: b64_encode(b"err"),
+            },
+        ] {
+            write_json_line(&mut frames, &frame).await.unwrap();
+        }
+        let error = read_run_capture(&mut frames.as_slice()).await.unwrap_err();
+        assert!(error.is::<CommandStreamClosed>());
+        assert!(error.to_string().contains("Outcome unknown"));
+        write_json_line(
+            &mut frames,
+            &RunServerMsg::Exit {
+                code: 124,
+                timed_out: true,
+                truncated: true,
+                pre_exec: true,
+                error: Some("timeout".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let result = read_run_capture(&mut frames.as_slice()).await.unwrap();
+        assert_eq!(result.stdout, b"out");
+        assert_eq!(result.stderr, b"err");
+        assert_eq!(result.exit_code, 124);
+        assert!(result.timed_out && result.truncated && result.pre_exec);
+        assert_eq!(result.error.as_deref(), Some("timeout"));
+    }
+
+    async fn command_socket(
+        streaming: bool,
+    ) -> (BufReader<UnixStream>, tokio::task::JoinHandle<Result<()>>) {
+        let dir = PathBuf::from("/tmp").join(crate::operations::new_id().unwrap());
+        ensure_private_dir(&dir).unwrap();
+        let path = control_socket_path(&dir).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        let client_dir = dir.clone();
+        let task = tokio::spawn(async move {
+            let req = DaemonRequest::Run {
+                operation_id: None,
+                target: "local/test".into(),
+                args: vec![],
+                cwd: None,
+                no_scope: false,
+            };
+            if streaming {
+                run_streaming(&client_dir, &req, false, true).await?;
+            } else {
+                run_capture(&client_dir, &req, None).await?;
+            }
+            Ok(())
+        });
+        let mut reader = BufReader::new(listener.accept().await.unwrap().0);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(matches!(
+            read_json_line(&mut reader).await.unwrap(),
+            Some(DaemonRequest::Run { .. })
+        ));
+        assert!(matches!(
+            read_json_line(&mut reader).await.unwrap(),
+            Some(RunClientMsg::Eof)
+        ));
+        (reader, task)
+    }
+
+    #[tokio::test]
+    async fn cancelling_capture_closes_socket_after_stdin_eof() {
+        let (mut reader, task) = command_socket(false).await;
+        assert!(timeout(Duration::from_millis(40), reader.read_u8())
+            .await
+            .is_err());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            timeout(Duration::from_secs(1), reader.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_streaming_reply_closes_socket() {
+        let (mut reader, task) = command_socket(true).await;
+        reader.get_mut().write_all(b"invalid\n").await.unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(
+            timeout(Duration::from_secs(1), reader.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
 }

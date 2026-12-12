@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "name": "host",
+  "version": "1.0.0",
+  "targets": [
+    {
+      "kind": "cmd",
+      "name": "health",
+      "description": "System load, disk, and Linux memory, CPU and uptime",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "health"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "kind": "cmd",
+      "name": "docker-status",
+      "description": "Container names and states from a local report socket",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "report",
+        "/run/loop-tools-docker.sock"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "kind": "cmd",
+      "name": "bb",
+      "description": "BB host and agent summary from a local report socket",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py",
+        "report",
+        "/run/loop-tools-bb.sock"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    }
+  ]
+}

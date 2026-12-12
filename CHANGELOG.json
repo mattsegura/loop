@@ -1,8 +1,42 @@
 {
   "schema": 1,
   "repo": "mattsegura/loop",
-  "updatedAt": "2026-12-12T00:12:31.000Z",
+  "updatedAt": "2026-12-12T22:37:40.414Z",
   "releases": [
+    {
+      "version": "v4.2.0",
+      "date": "2026-12-12",
+      "publishedAt": "2026-12-12T22:37:40.414Z",
+      "title": "Network requests, bounded sharing and account sign-in",
+      "summary": "Ask a person or device for help, queue a request while offline and share a tool with limits on time and use.",
+      "source": "loop@v4.2.0",
+      "changes": [
+        {
+          "kind": "new",
+          "title": "Network dashboard",
+          "detail": "Browse devices, requests, shares and activity. Use the browser console with Python 3.10 or later.",
+          "icon": "spark"
+        },
+        {
+          "kind": "new",
+          "title": "Account sign-in",
+          "detail": "Run `loop login` with the optional `loop-cloud` companion. Local pairing still works without an account.",
+          "icon": "spark"
+        },
+        {
+          "kind": "improved",
+          "title": "MCP access",
+          "detail": "Plain `loop mcp` now gives a trusted local client owner access, including running programs and granting access. Use `loop mcp --review` to require local review for changes, or `--agent NAME` for a separate identity with explicit grants.",
+          "icon": "shield"
+        },
+        {
+          "kind": "improved",
+          "title": "Upgrading from 4.1",
+          "detail": "Stop the daemon and back up its full data directory first. The new ledger format is not backward compatible. Check `loop access` after upgrading.",
+          "icon": "shield"
+        }
+      ]
+    },
     {
       "version": "v4.1.0",
       "date": "2026-12-12",

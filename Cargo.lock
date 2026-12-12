@@ -1627,18 +1627,22 @@ dependencies = [
 
 [[package]]
 name = "loop-pipe"
-version = "4.1.0"
+version = "4.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "crossterm",
  "getrandom 0.4.4",
  "iroh",
+ "libc",
  "ratatui",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "url",
 ]
 
 [[package]]

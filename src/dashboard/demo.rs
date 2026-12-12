@@ -8,34 +8,60 @@ pub(super) fn populate(app: &mut App) {
     for (name, status) in [
         ("studio-mac", PeerStatus::Allowed),
         ("build-server", PeerStatus::Allowed),
-        ("kitchen-pi", PeerStatus::Pending),
-        ("travel-laptop", PeerStatus::Denied),
+        ("alex-mac", PeerStatus::Pending),
+        ("maya-laptop", PeerStatus::Denied),
     ] {
         peers.push(PeerSummary {
+            grant_details: Default::default(),
+            loop_side: if matches!(name, "studio-mac" | "build-server") {
+                network::LoopSide::YourLoop
+            } else {
+                network::LoopSide::OtherLoop
+            },
             grant_source: (status == PeerStatus::Allowed).then(|| "individual".to_owned()),
             name: name.into(),
             device_id: format!("demo_{name}"),
             endpoint_id: name.into(),
             status,
             outbound: status != PeerStatus::Pending,
-            allow_targets: None,
+            allow_targets: match name {
+                "studio-mac" => Some(vec![]),
+                "build-server" => Some(vec!["build".into()]),
+                _ => None,
+            },
             full_access: false,
             updated_at: 0,
         });
     }
     let targets = [
-        ("preview", "tcp", "localhost:3000"),
-        ("build", "cmd", "Run the project build"),
-        ("tools", "pipe", "Local tools"),
+        (
+            "preview",
+            "tcp",
+            "localhost:3000",
+            loop_pipe::capability::ShareMode::Manual,
+        ),
+        (
+            "build",
+            "cmd",
+            "Run the project build",
+            loop_pipe::capability::ShareMode::Personal,
+        ),
+        (
+            "tools",
+            "pipe",
+            "Local tools",
+            loop_pipe::capability::ShareMode::Manual,
+        ),
     ]
     .into_iter()
-    .map(|(name, kind, summary)| TargetSummary {
+    .map(|(name, kind, summary, share_mode)| TargetSummary {
         capability: Default::default(),
         name: name.into(),
         kind: kind.into(),
         summary: summary.into(),
         allowed_subcommands: vec![],
         allow_args: false,
+        share_mode: Some(share_mode),
     })
     .collect();
     let hooks = vec![HookRecord {
@@ -48,6 +74,7 @@ pub(super) fn populate(app: &mut App) {
         enabled: true,
     }];
     let status = StatusReply {
+        build: Some(loop_pipe::protocol::BuildInfo::current()),
         ok: true,
         name: "home-base".into(),
         device_id: "demo_home".into(),
@@ -63,6 +90,9 @@ pub(super) fn populate(app: &mut App) {
         already_running: true,
     };
     app.data = Snapshot {
+        agents: vec![],
+        network: None,
+        revision: Some(0),
         status: Some(status),
         peers,
         targets,
@@ -71,7 +101,7 @@ pub(super) fn populate(app: &mut App) {
         pending: vec![],
     };
     app.logs = vec![
-        "[demo] kitchen-pi requested access",
+        "[demo] alex-mac requested access",
         "[demo] build-server connected via relay",
         "[demo] studio-mac connected directly",
         "[demo] home-base started",

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "name": "weather",
+  "version": "1.0.0",
+  "files": ["station.json"],
+  "targets": [
+    {
+      "kind": "cmd",
+      "name": "temperature",
+      "description": "Read the sample station temperature in degrees Celsius",
+      "program": "python3",
+      "fixedArgs": ["-I", "./station.py", "temperature"],
+      "noArgs": true,
+      "capability": {"effect": "readOnly", "safeToRetry": true}
+    },
+    {
+      "kind": "cmd",
+      "name": "diagnostics",
+      "description": "Read the sample station maintenance status",
+      "program": "python3",
+      "fixedArgs": ["-I", "./station.py", "diagnostics"],
+      "noArgs": true,
+      "capability": {"effect": "readOnly", "safeToRetry": true}
+    }
+  ]
+}
