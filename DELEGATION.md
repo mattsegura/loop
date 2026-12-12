@@ -1,6 +1,6 @@
 # Delegating a capability
 
-Use matching builds of Loop Core v4.1.0 or later for the controller, providers and agent. A controller is the machine running the Loop daemon where you submit work. A provider runs the requested command. They can be the same device.
+Use matching builds from this checkout for the controller, providers and agent. The published v4.1.0 build predates the bounded grant and delegation commands below. A controller is the machine running the Loop daemon where you submit work. A provider runs the requested command. They can be the same device.
 
 ## Add and test an action
 
@@ -42,14 +42,32 @@ An action can specify `"verification": "status"` to name its local readback comm
 
 ## Review access and readiness
 
-On the provider, use `loop access` or `loop --json access` for the inbound decision, grant source, matching patterns and effective target names for each device. Hooks can still reject a specific request. Use `loop peers` to review existing grants before replacing a list.
+On the provider, use `loop access` or `loop --json access` for the inbound decision, grant source, limits and effective target names for each device. Hooks can still reject a specific request. Use `loop peers` to review existing grants before replacing a list.
 
-- `loop allow assistant --only status` replaces that device’s individual allowlist.
-- `loop network share status` replaces the list for network-managed devices, including future members.
+- `loop allow assistant --only status` replaces that device’s individual grants. Add `--keep` to preserve unrelated entries.
+- `loop allow assistant --only report --keep --max-uses 2 --ttl-secs 600 --approval-required` adds two supervised calls for ten minutes. The corresponding `loop/device.allow` inputs are `keep`, `maxUses`, `ttlSecs` and `approvalRequired`. Each approved tunnel covers its full session. Delegation defaults to off. The provider can enable it with `--delegatable` or the `delegatable` input to `loop/device.allow`.
+- New personal networks share `personal` tools with your trusted devices automatically. Open commands, pipes, tunnels, shells, bound resources and versioned actions start as `manual` (change with `loop target mode <name> personal|manual`). `loop network share status` switches this provider to manual sharing for current managed devices. Future members start with no targets on this provider.
 - `loop network unshare` leaves independent grants active. The response identifies devices with separate grants.
 - `loop revoke assistant` disconnects and blocks a peer locally.
 
 On the caller run `loop doctor living-room/status`. Pending means the provider answered and is waiting for its owner to approve this device. Unreachable means discovery received no usable reply. Sleep, connectivity and a stopped daemon can all cause that state. Discovery checks visibility without launching programs. Use `loop --json map tv.state` to inspect matching providers and their public descriptions.
+
+## Transfer a limited number of calls
+
+The owner of `living-room` can run `loop allow assistant --only status --keep --max-uses 3 --delegatable`. On the assistant machine, run `loop allow reviewer --from living-room/status --max-uses 1`. The reviewer must already be paired with the provider. Use the reviewer’s verified full endpoint ID if it has no name on the assistant machine.
+
+- The provider authenticates the sender, subtracts one use and issues one use to the reviewer in a single state update. An unlimited grant stays unlimited. Every transfer requires a positive use count.
+- Omit `--ttl-secs` to inherit expiry, or specify a shorter lifetime. Approval requirements carry over. A transfer cannot authorize further delegation or shell access.
+- A transfer can renew a spent or expired transfer from the same sender. It cannot overwrite live access, a grant from another sender or an owner grant. Replacing the original grant or revoking its holder disconnects recipients. Spent and expired transfers do not refund uses.
+- Run `loop access` on the provider to check remaining uses and the parent endpoint. If the transfer reply is lost, check access before retrying.
+
+The MCP operation uses the same provider check and the local owner's existing approval inbox. In `loop_run`, request the transfer with the following arguments.
+
+```json
+{"target":"loop/permission.delegate","arguments":{"from":"living-room/status","recipient":"reviewer","maxUses":1}}
+```
+
+Review the provider and recipient endpoint IDs before approving. Resume once in the same MCP session. A later change to folder scope can still block the transfer. Network share changes preserve transfers for other capabilities. An explicit owner share of the same capability takes precedence.
 
 ## Run once and inspect the outcome
 
@@ -58,13 +76,34 @@ loop run --operation-id read-001 living-room/status
 loop receipt read-001
 ```
 
-Use a fresh ID for a new intention and keep the same ID for the same request. The controller records the request digest in the private local `operations.json` ledger (separate from `state.json`) before dispatch. A duplicate or conflicting ID is refused for seven days. The ledger has no fixed receipt count. New calls require enough local storage to record the receipt before dispatch. The guarantee is local to this controller and data directory. Different IDs or independent controllers can still cause duplicate work. The regular streaming CLI without `--operation-id` remains untracked. Tracked CLI calls capture output and do not forward stdin.
+Use a fresh ID for a new intention and keep the same ID for the same request. The controller records the request digest in the private local `operations.d/` ledger (separate from `state.json`) before dispatch. A duplicate or conflicting ID is refused for seven days. The ledger has no fixed receipt count. New calls require enough local storage to record the receipt before dispatch. The guarantee is local to this controller and data directory. Different IDs or independent controllers can still cause duplicate work. The regular streaming CLI without `--operation-id` remains untracked.
 
-MCP command and nested tool calls without an explicit `operationId` are untracked; supply `operationId` on writes to track and deduplicate them and recover status after a dropped reply. Inspect a receipt in the same workspace with `loop_inspect({"type":"receipt","id":"read-001"})`. After a dropped tool reply, Loop can reconnect to list tools but does not automatically replay a tool call. Pre-execution rejections (invalid arguments, denied hooks, missing targets, or explicit remote MCP JSON-RPC errors) record as `failed` rather than `unknown`. An interrupted dispatch becomes `unknown` on controller restart. Check the actual provider before considering a new write. Receipts for immediate calls keep only the status and request metadata.
+Tracked CLI calls capture output and send empty input by default. Add `--stdin` before the target to read up to 1 MiB through EOF before reserving the call. The request digest covers those bytes. Neither receipt stores the input. The provider program and its hooks may still handle or log it.
+
+```sh
+printf '%s' 'Explain a solar eclipse.' | loop --json run --operation-id prompt-001 --stdin model.generate
+loop receipt prompt-001 --provider
+```
+
+MCP generates an operation ID if omitted. Supply your own stable `operationId` before a write so you still know which receipt to inspect after a lost reply. Inspect a receipt in the same workspace with `loop_inspect({"type":"receipt","id":"read-001"})`. After a dropped tool reply, Loop can reconnect to list tools but does not automatically replay a tool call. Pre-execution rejections (invalid arguments, denied hooks, missing targets, or explicit remote MCP JSON-RPC errors) record as `failed` rather than `unknown`. An interrupted dispatch becomes `unknown` on controller restart. Check the actual provider before considering a new write. Receipts for immediate calls keep only the status and request metadata.
+
+## Stop one running action
+
+A direct tracked call to an action covered by a signed Bind has a separate provider receipt. With an active `studio/compute.job` call and operation ID `job-042`, use a second terminal on the same caller.
+
+```sh
+loop receipt job-042 --provider
+loop cancel job-042
+loop receipt job-042 --provider
+```
+
+MCP can query the same result using `loop_inspect({"type":"receipt","id":"job-042","provider":true})` from the original MCP scope. A caller cannot cancel another identity's operation by guessing its ID. The provider records process status without storing inputs or output. A stop request does not undo external work or refund a use. An interrupted command can return exit 130 and an unknown outcome. Check external state before retrying. The [remote compute check](examples/proofs/README.md) verifies worker exit separately.
 
 ## Queue on an always-on controller
 
 Pair the devices on a computer that stays online. Submit there, directly or through an MCP client connected to that controller. For example, a client that supports stdio can launch `ssh my-controller loop mcp --no-auto-start` over an existing authorized SSH connection. Start Loop on the controller first.
+
+For a bound action, use `loop submit --operation-id read-001a sensor.read` or `loop_run` with `{"target":"sensor.read","queue":true,"operationId":"read-001a"}`. The job waits for visibility at the assigned provider. If the binding expires, is withdrawn or changes, it fails without switching providers. For other commands use a qualified target or list the providers you trust with the arguments.
 
 ```sh
 loop submit --operation-id read-002 living-room/status
@@ -74,7 +113,7 @@ loop job read-003
 loop cancel read-002
 ```
 
-The last command only succeeds while a job is waiting. To queue through MCP, call `loop_run` with `{"target":"tv.state","providers":["living-room","backup"],"operationId":"read-004","queue":true}`. Only list providers authorized to receive the arguments. For sensitive tasks pin a single `provider/target`.
+The last command cancels a queued job while it is waiting. For a tracked direct call to a bound action, it can also request a stop at the original provider. To queue through MCP, call `loop_run` with `{"target":"tv.state","providers":["living-room","backup"],"operationId":"read-004","queue":true}`. Only list providers authorized to receive the arguments. For sensitive tasks pin a single `provider/target`.
 
 The controller pins provider identities at submission, checks live workspace scope and discovery before dispatch, and selects the first listed provider with one matching visible command. Ambiguous or unavailable providers are skipped. No automatic failover occurs after dispatch. Queueing supports commands with an argument array, excluding shell, live stdin, streams and nested MCP calls. An offline controller pauses its jobs. Restarting that same controller resumes waiting jobs. No private keys or live work are moved to another device.
 

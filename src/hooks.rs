@@ -387,6 +387,7 @@ impl Drop for ProcessGroupGuard {
 
 async fn invoke_hook_process(hook: &HookRecord, stdin_json: &[u8]) -> Result<Vec<u8>> {
     let mut cmd = Command::new(&hook.program);
+    crate::sys::seal_descriptors(&mut cmd)?;
     cmd.args(&hook.fixed_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -525,8 +526,14 @@ mod tests {
         );
 
         assert_eq!(matching_hooks(&map, HookStage::BeforeCall, "git").len(), 1);
-        assert_eq!(matching_hooks(&map, HookStage::BeforeCall, "docker").len(), 0);
-        assert_eq!(matching_hooks(&map, HookStage::AfterCall, "docker").len(), 1);
+        assert_eq!(
+            matching_hooks(&map, HookStage::BeforeCall, "docker").len(),
+            0
+        );
+        assert_eq!(
+            matching_hooks(&map, HookStage::AfterCall, "docker").len(),
+            1
+        );
     }
 
     #[test]

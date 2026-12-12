@@ -1,0 +1,20 @@
+{
+  "repositories": {
+    "jev": "/opt/jev-ultrafast",
+    "listener": "/opt/letta-discord-listener"
+  },
+  "checks": {
+    "js-check": {
+      "repository": "jev",
+      "argv": ["/usr/local/bin/node", "--check", "jev_ultrafast/static/app.js"]
+    },
+    "python-check": {
+      "repository": "jev",
+      "argv": ["/usr/bin/python3", "-I", "-c", "from pathlib import Path; files=list(Path('jev_ultrafast').rglob('*.py')); assert files; [compile(p.read_bytes(), str(p), 'exec') for p in files]"]
+    },
+    "typecheck": {
+      "repository": "listener",
+      "argv": ["/usr/local/bin/node", "node_modules/typescript/bin/tsc", "--noEmit", "--incremental", "false", "--pretty", "false"]
+    }
+  }
+}

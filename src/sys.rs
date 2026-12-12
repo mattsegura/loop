@@ -8,6 +8,14 @@ use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
 
+pub(crate) fn process_exists(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // Signal zero only checks process existence. No signal is sent.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
 /// Returns the current effective UID on Unix.
 #[cfg(unix)]
 pub fn geteuid() -> u32 {
@@ -67,7 +75,9 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
                 .recursive(true)
                 .mode(0o700)
                 .create(path)
-                .with_context(|| format!("Failed to create private directory {}", path.display()))?;
+                .with_context(|| {
+                    format!("Failed to create private directory {}", path.display())
+                })?;
         }
 
         let meta = std::fs::symlink_metadata(path)
@@ -94,9 +104,8 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
             ));
         }
         if (meta.mode() & 0o077) != 0 {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).with_context(
-                || format!("Failed to restrict permissions on {}", path.display()),
-            )?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("Failed to restrict permissions on {}", path.display()))?;
             let verify = std::fs::symlink_metadata(path)?;
             if (verify.mode() & 0o077) != 0 {
                 return Err(anyhow!(
@@ -237,9 +246,12 @@ pub fn rotate_private_log_if_large(path: &Path, max_bytes: u64) -> Result<()> {
             ensure_private_dir(parent)?;
         }
     }
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("Cannot rotate log path without filename: {}", path.display()))?;
+    let file_name = path.file_name().ok_or_else(|| {
+        anyhow!(
+            "Cannot rotate log path without filename: {}",
+            path.display()
+        )
+    })?;
     let mut rotated_name = file_name.to_os_string();
     rotated_name.push(".1");
     let rotated = path.with_file_name(rotated_name);
@@ -276,9 +288,7 @@ pub fn atomic_write_file(path: &Path, data: &[u8], private: bool, rand_suffix: &
 
     let tmp = parent.join(format!(
         ".{}.tmp.{}.{rand_suffix}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id()
     ));
 
@@ -303,8 +313,8 @@ pub fn atomic_write_file(path: &Path, data: &[u8], private: bool, rand_suffix: &
         return Err(err);
     }
 
-    if let Err(err) = std::fs::rename(&tmp, path)
-        .with_context(|| format!("Failed to replace {}", path.display()))
+    if let Err(err) =
+        std::fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))
     {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -373,6 +383,68 @@ impl DaemonLock {
 
         Ok(Self { _file: file })
     }
+}
+
+use tokio::process::Command;
+// Preserve Rust's spawn error pipe until exec. Only stdin/stdout/stderr may survive.
+#[cfg(target_os = "macos")]
+pub(crate) fn seal_descriptors(cmd: &mut Command) -> Result<()> {
+    let mut limit: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&limit);
+    // SAFETY: the sysctl writes at most the size of the supplied integer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            std::ptr::addr_of_mut!(limit).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    anyhow::ensure!(
+        rc == 0 && size == std::mem::size_of_val(&limit) && limit > 3,
+        "Cannot determine file descriptor limit"
+    );
+    // SAFETY: after fork only use async-signal-safe fcntl and inspect errno.
+    unsafe {
+        cmd.pre_exec(move || {
+            for fd in 3..limit {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EBADF) {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn seal_descriptors(cmd: &mut Command) -> Result<()> {
+    // SAFETY: only an integer-only close_range syscall runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn seal_descriptors(_: &mut Command) -> Result<()> {
+    anyhow::bail!("No supported descriptor isolation")
 }
 
 #[cfg(test)]

@@ -247,15 +247,20 @@ fn spawn_mock_http_mcp() -> (u16, Arc<AtomicUsize>, Arc<AtomicBool>) {
                 }
                 "tools/call" => {
                     let n = calls_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    if msg["params"]["name"] == "drop-reply" {
+                        continue;
+                    }
                     let text = json!({ "count": n, "session": session_id }).to_string();
-                    let resp_body = json!({
+                    let resp_body = if matches!(msg["params"]["name"].as_str(),Some("rpc-error" | "rpc-error-fresh")) {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"invalid arguments"}})
+                    } else {json!({
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(json!(3)),
                         "result": {
                             "content": [{ "type": "text", "text": text }],
                             "isError": false
                         }
-                    })
+                    })}
                     .to_string();
                     let _ = write!(
                         stream,
@@ -309,6 +314,12 @@ while IFS= read -r line; do
       ;;
     *'"tools/call"'*)
       id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      case "$line" in
+        *'"drop-reply"'*) exit 0 ;;
+        *'"rpc-error'*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"invalid arguments"}}\n' "$id"
+          continue ;;
+      esac
       count=$((count + 1))
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"pid\\":%s,\\"count\\":%s,\\"tag\\":\\"%s\\"}"}],"isError":false}}\n' "${id:-3}" "$$" "$count" "${LOOP_E2E_TAG:-}"
       ;;
@@ -373,7 +384,7 @@ done
     );
     assert!(ok);
 
-    let (ok, inv) = run_loop_json(host_dir.path(), None, &["invite", "--auto-allow"]);
+    let (ok, inv) = run_loop_json(host_dir.path(), None, &["invite"]);
     assert!(ok);
     let ticket = inv["ticket"].as_str().unwrap().to_string();
     let (ok, _) = run_loop_json(
@@ -383,6 +394,14 @@ done
     );
     assert!(ok);
 
+    assert!(
+        run_loop_json(
+            host_dir.path(),
+            None,
+            &["allow", "laptop", "--only", "stdio-mcp,http-mcp"]
+        )
+        .0
+    );
     let mut mcp = McpClientProc::spawn(client_dir.path(), work_dir.path());
     let init = mcp.request("initialize", json!({ "protocolVersion": "2024-11-05" }));
     assert_eq!(init["result"]["serverInfo"]["name"], "loop-mcp");
@@ -462,28 +481,47 @@ done
     assert_eq!(h2_body["session"], "sess_live_1");
     assert_eq!(http_calls.load(Ordering::SeqCst), 2);
 
-    // 4. Live `.loop.json` deny blocks cached HTTP and pipe sessions immediately.
+    let mut check_error = |kind: &str, tool: &str, expected: &str| {
+        let id = format!("{kind}-{tool}");
+        let reply = mcp.call(
+            "loop_run",
+            json!({
+                "target":format!("workstation/{kind}-mcp"),"mcpTool":tool,"operationId":id
+            }),
+        );
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert_eq!(
+            message.matches("Outcome unknown").count(),
+            usize::from(expected == "unknown"),
+            "{message}"
+        );
+        assert_eq!(
+            mcp.body("loop_inspect", json!({"type":"receipt","id":id}))["status"],
+            expected
+        );
+    };
+    for kind in ["http", "stdio"] {
+        check_error(kind, "rpc-error", "failed");
+        check_error(kind, "drop-reply", "unknown");
+    }
+    assert_eq!(
+        http_calls.load(Ordering::SeqCst),
+        4,
+        "never retry a tool call"
+    );
+    // Reopen both sessions before exercising the live scope checks.
+    for kind in ["http", "stdio"] {
+        check_error(kind, "rpc-error-fresh", "failed");
+    }
+
+    // 4. Live scope denial must fail before dispatch, even on cached sessions.
     std::fs::write(
         work_dir.path().join(".loop.json"),
         r#"{ "allow": [], "deny": ["workstation/http-mcp", "workstation/stdio-mcp"] }"#,
     )
     .unwrap();
-    let denied_http = mcp.request(
-        "tools/call",
-        json!({ "name": "loop_run", "arguments": { "target": "workstation/http-mcp", "mcpTool": "shared_counter" } }),
-    );
-    assert!(
-        denied_http.get("error").is_some(),
-        "denied http-mcp should error: {denied_http}"
-    );
-    let denied_pipe = mcp.request(
-        "tools/call",
-        json!({ "name": "loop_run", "arguments": { "target": "workstation/stdio-mcp", "mcpTool": "whoami" } }),
-    );
-    assert!(
-        denied_pipe.get("error").is_some(),
-        "denied stdio-mcp should error: {denied_pipe}"
-    );
+    check_error("http", "shared_counter", "failed");
+    check_error("stdio", "whoami", "failed");
     std::fs::remove_file(work_dir.path().join(".loop.json")).unwrap();
 
     // 5. Revoking laptop blocks both MCP targets.
@@ -528,6 +566,196 @@ impl McpClientProc {
         let res = self.body("loop_run", approved["resume"].clone());
         assert!(!self.call("loop_run", approved["resume"].clone())["error"].is_null());
         res
+    }
+}
+
+#[test]
+fn dashboard_trust_is_isolated_revocable_and_bound_to_the_reviewed_request() {
+    use loop_pipe::{
+        client::rpc_call,
+        management::Action,
+        protocol::{DaemonData, DaemonRequest},
+    };
+    let root = TempDir::new("trust-ui");
+    let cwd = TempDir::new("trust-cwd");
+    let dir = root.path();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let owner = |action: Action| {
+        rt.block_on(rpc_call(dir, &DaemonRequest::Management { action }))
+            .map(|result| match result {
+                DaemonData::Report { report } => report,
+                _ => panic!("expected private owner report"),
+            })
+    };
+    let session = |flags: &[&str]| {
+        let mut client = McpClientProc::spawn_options(dir, cwd.path(), flags);
+        client.request(
+            "initialize",
+            json!({"clientInfo":{"name":"same-agent","trusted":true}}),
+        );
+        let entry = client.body("loop_search", json!({"query":"loop/network.create"}));
+        let sessions = owner(Action::Agents).unwrap();
+        let agent = sessions["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["pid"] == client.child.id())
+            .unwrap();
+        let id = agent["id"].as_str().unwrap().to_owned();
+        assert_eq!(entry["agentSession"]["id"], &id[..8]);
+        assert_eq!(agent["label"], "same-agent");
+        (client, id)
+    };
+    let trust = |id: &str, trusted, approval: Option<&str>| {
+        owner(Action::Trust {
+            id: id.into(),
+            trusted,
+            approval: approval.map(str::to_owned),
+        })
+    };
+    let requires_review = |client: &mut McpClientProc| {
+        client.body(
+            "loop_inspect",
+            json!({"type":"operation","target":"loop/network.create"}),
+        )["requiresApproval"]
+            == true
+    };
+    let (mut one, id1) = session(&[]);
+    let (mut two, id2) = session(&[]);
+    assert_ne!(id1, id2);
+    assert!(requires_review(&mut one) && requires_review(&mut two));
+    for target in [
+        "loop/agent.trust",
+        "loop/permission.trust",
+        "loop/permission.approve",
+    ] {
+        let forged = one.call(
+            "loop_run",
+            json!({"target":target,"arguments":{"id":id1,"trusted":true}}),
+        );
+        assert!(!forged["error"].is_null());
+    }
+    let req = one.op("loop/network.create", json!({}));
+    let other = one.op("loop/device.invite", json!({}));
+    let key = req["approvalId"].as_str().unwrap();
+    assert!(trust(&id2, true, Some(key)).is_err());
+    assert!(requires_review(&mut two));
+    trust(&id1, true, Some(key)).unwrap();
+    assert!(!requires_review(&mut one) && requires_review(&mut two));
+    assert_eq!(
+        one.body("loop_run", req["resume"].clone())["personal"],
+        true
+    );
+    assert!(trust(&id1, true, Some(key)).is_err());
+    let pending = one.body(
+        "loop_inspect",
+        json!({"type":"approval","id":other["approvalId"]}),
+    );
+    assert_eq!(pending["status"], "approval_required");
+    assert_eq!(one.op("loop/network.unshare", json!({}))["personal"], false);
+    let scope = cwd.path().join(".loop.json");
+    std::fs::write(&scope, r#"{"allow":["loop/network.status"]}"#).unwrap();
+    assert!(!one.call("loop_run", json!({"target":"loop/network.personal"}))["error"].is_null());
+    std::fs::remove_file(scope).unwrap();
+    trust(&id1, false, None).unwrap();
+    assert!(requires_review(&mut one));
+    assert_eq!(
+        one.op("loop/network.personal", json!({}))["status"],
+        "approval_required"
+    );
+    trust(&id1, true, None).unwrap();
+    drop(one);
+    assert!(trust(&id1, true, None).is_err());
+    let (mut fresh, new_id) = session(&[]);
+    assert_ne!(new_id, id1);
+    assert!(requires_review(&mut fresh));
+    let (mut launched, flag_id) = session(&["--trusted"]);
+    assert!(!requires_review(&mut launched));
+    trust(&flag_id, false, None).unwrap();
+    assert!(requires_review(&mut launched));
+    assert_eq!(
+        launched.op("loop/network.personal", json!({}))["status"],
+        "approval_required"
+    );
+    trust(&id2, true, None).unwrap();
+    assert!(run_loop_json(dir, None, &["down"]).0);
+    assert!(run_loop_json(dir, None, &["up", "--no-relay"]).0);
+    assert!(requires_review(&mut two));
+    assert!(!requires_review(&mut launched));
+}
+
+#[test]
+fn trusted_launch_handles_enrollment_and_removal_without_promoting_other_sessions() {
+    let owner = TempDir::new("trust");
+    let peer = TempDir::new("mine");
+    let cwd = TempDir::new("scope");
+    let d = owner.path();
+    let mut agent = McpClientProc::spawn_options(d, cwd.path(), &["--trusted"]);
+    let mut ordinary = McpClientProc::spawn(d, cwd.path());
+    let mut member = McpClientProc::spawn_options(peer.path(), peer.path(), &["--trusted"]);
+    for (client, expected) in [(&mut agent, false), (&mut ordinary, true)] {
+        let op = client.body(
+            "loop_inspect",
+            json!({"type":"operation","target":"loop/network.remove"}),
+        );
+        assert_eq!(op["requiresApproval"], expected);
+        let list = client.body("loop_search", json!({"query":"loop/network.remove"}));
+        assert_eq!(list["operations"][0]["requiresApproval"], expected);
+    }
+    assert_eq!(agent.op("loop/network.create", json!({}))["personal"], true);
+    let invite = agent.op("loop/network.invite", json!({"name":"my-device"}));
+    assert_eq!(invite["autoAllow"], true);
+    let joined = member.op("loop/network.join", json!({"ticket":invite["ticket"]}));
+    assert_eq!(joined["personal"], true);
+    let remove = json!({"target":"loop/network.remove","arguments":{"peer":"my-device"}});
+    let mut forged = remove.clone();
+    forged["trusted"] = json!(true);
+    assert!(!ordinary.call("loop_run", forged)["error"].is_null());
+    assert_eq!(
+        ordinary.body("loop_run", remove.clone())["status"],
+        "approval_required"
+    );
+    assert_eq!(
+        agent.op("loop/permission.request", remove.clone())["status"],
+        "approval_required"
+    );
+    let scope = cwd.path().join(".loop.json");
+    std::fs::write(&scope, r#"{"allow":["loop/network.status"]}"#).unwrap();
+    assert!(!agent.call("loop_run", remove.clone())["error"].is_null());
+    assert_eq!(
+        agent.op("loop/network.status", json!({}))["members"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+    std::fs::remove_file(scope).unwrap();
+    let removed = agent.body("loop_run", remove);
+    assert_eq!(removed["members"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        run_loop_json(d, None, &["approvals"]).1["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    for flags in [
+        vec!["--agent", "user"],
+        vec!["--peer", "user"],
+        vec!["--no-scope"],
+    ] {
+        let out = Command::new(loop_bin())
+            .args(["mcp", "--trusted"])
+            .args(flags)
+            .arg("--dir")
+            .arg(d)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--trusted"));
     }
 }
 
@@ -672,7 +900,15 @@ fn mcp_pair_grant_call_and_revoke() {
         json!({"target":target,"operationId":"one-greeting"})
     )["error"]
         .is_null());
+    let stale = a.op(
+        "loop/device.allow",
+        json!({"peer":peer,"targets":["greet"],"maxUses":1}),
+    );
+    let id = stale["approvalId"].as_str().unwrap();
+    assert!(run_loop_json(host.path(), None, &["approvals", "approve", id]).0);
     a.approved(host.path(), "loop/device.revoke", json!({"peer":peer}));
+    let resumed = a.call("loop_run", stale["resume"].clone());
+    assert!(!resumed["error"].is_null() || resumed["result"]["isError"] == true);
     let blocked = b.call("loop_run", json!({"target":target}));
     assert!(!blocked["error"].is_null() || blocked["result"]["isError"] == true);
 }
@@ -698,6 +934,20 @@ fn mcp_network_and_hook_lifecycle() {
         agent.op("loop/network.status", json!({}))["shared"],
         json!(["greet"])
     );
+    agent.approved(d, "loop/target.disable", json!({"name":"greet"}));
+    assert_eq!(
+        agent.op("loop/network.status", json!({}))["shared"],
+        json!([])
+    );
+    assert_eq!(
+        agent.op("loop/target.inventory", json!({}))["connections"]["greet"]["enabled"],
+        false
+    );
+    agent.approved(d, "loop/target.enable", json!({"name":"greet"}));
+    assert_eq!(
+        agent.op("loop/target.list", json!({}))["targets"][0]["capability"]["id"],
+        "demo.greet"
+    );
     agent.approved(d, "loop/network.unshare", json!({}));
     agent.approved(d,"loop/hook.create",json!({"name":"observe","stage":"before_call","program":"/bin/echo","fixedArgs":["private-test"]}));
     agent.approved(d, "loop/hook.disable", json!({"name":"observe"}));
@@ -707,6 +957,156 @@ fn mcp_network_and_hook_lifecycle() {
     agent.approved(d, "loop/hook.enable", json!({"name":"observe"}));
     agent.approved(d, "loop/hook.remove", json!({"name":"observe"}));
     agent.approved(d, "loop/target.remove", json!({"name":"greet"}));
+}
+
+#[test]
+fn bound_action_works_from_cli_and_mcp_with_one_shared_budget() {
+    let host = TempDir::new("model");
+    let client = TempDir::new("caller");
+    let owner = host.path();
+    let caller = client.path();
+    let ok = |dir: &Path, args: &[&str]| {
+        let (success, body) = run_loop_json(dir, Some(dir), args);
+        assert!(success, "{} failed: {body}", args[0]);
+        body
+    };
+    ok(owner, &["up", "--name", "studio", "--no-relay"]);
+    ok(owner, &["network", "create"]);
+    ok(
+        owner,
+        &["network", "bind", "model", "local", "--ttl-secs", "600"],
+    );
+    ok(
+        owner,
+        &[
+            "add",
+            "model.generate",
+            "--desc",
+            "Synthetic echo provider",
+            "--",
+            "/bin/cat",
+        ],
+    );
+    let invite = ok(owner, &["network", "invite", "alex"]);
+    ok(caller, &["up", "--name", "alex", "--no-relay"]);
+    ok(
+        caller,
+        &[
+            "network",
+            "join",
+            invite["ticket"].as_str().unwrap(),
+            "--no-relay",
+        ],
+    );
+    let mut agent = McpClientProc::spawn(caller, caller);
+    let query = json!({"query":"model.generate"});
+    assert_eq!(
+        agent.body("loop_search", query.clone())["targets"],
+        json!([])
+    );
+    let grant = [
+        "allow",
+        "alex",
+        "--only",
+        "model.generate",
+        "--max-uses",
+        "4",
+        "--ttl-secs",
+        "120",
+    ];
+    ok(owner, &grant);
+    let map = agent.body("loop_search", query.clone());
+    let entry = &map["targets"][0];
+    assert_eq!(entry["resource"], "model");
+    assert_eq!(entry["capability"]["id"], "model.generate");
+    let action = &entry["capability"]["id"];
+    let call = json!({"target":action,"operationId":"generate","stdin":"synthetic prompt"});
+    let mut wrong = McpClientProc::spawn_options(caller, caller, &["--peer", "local"]);
+    for queued in [false, true] {
+        let blocked = wrong.call("loop_run", json!({"target":action,"queue":queued}));
+        assert!(!blocked["error"].is_null() || blocked["result"]["isError"] == true);
+    }
+    let reply = agent.call("loop_run", call.clone());
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("synthetic prompt"));
+    assert!(!agent.call("loop_run", call)["error"].is_null());
+    let receipt = agent.body(
+        "loop_inspect",
+        json!({"type":"receipt","id":"generate","provider":true}),
+    );
+    assert_eq!(receipt["status"], "succeeded");
+    assert_eq!(receipt["provider"], ok(owner, &["status"])["endpointId"]);
+    assert!(!receipt.to_string().contains("synthetic prompt"));
+
+    let mut queued = agent.body(
+        "loop_run",
+        json!({"target":action,"queue":true,"operationId":"deferred"}),
+    );
+    assert_eq!(queued["status"], "waiting");
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    while matches!(queued["status"].as_str(), Some("waiting" | "dispatching")) {
+        assert!(std::time::Instant::now() < deadline, "{queued}");
+        std::thread::sleep(Duration::from_millis(100));
+        queued = agent.body("loop_inspect", json!({"type":"receipt","id":"deferred"}));
+    }
+    assert_eq!(queued["status"], "succeeded");
+    assert_eq!(queued["provider"], receipt["provider"]);
+
+    let mut scoped = McpClientProc::spawn_options(caller, caller, &["--peer", "studio"]);
+    let reply = scoped.call("loop_run", json!({"target":action,"stdin":"pinned"}));
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let tracked = |input: &[u8]| {
+        let mut child = Command::new(loop_bin())
+            .current_dir(caller)
+            .arg("--dir")
+            .arg(caller)
+            .args([
+                "--json",
+                "run",
+                "--operation-id",
+                "typed",
+                "--stdin",
+                "model.generate",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert!(tracked(&vec![b'a'; 1024 * 1024 + 1])["error"]
+        .as_str()
+        .unwrap()
+        .contains("1 MiB"));
+    let reply = tracked(b"one private input");
+    assert_eq!(reply["stdout"], "one private input");
+    assert_eq!(reply["receipt"]["capabilityId"], "model.generate");
+    assert_eq!(reply["receipt"]["provider"], receipt["provider"]);
+    assert!(tracked(b"changed")["error"]
+        .as_str()
+        .unwrap()
+        .contains("different request"));
+    let receipts = std::fs::read_dir(caller.join("operations.d")).unwrap();
+    for file in receipts
+        .map(|item| item.unwrap().path())
+        .chain([owner.join("state.json")])
+    {
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(!text.contains("one private input") && !text.contains("synthetic prompt"));
+    }
+    assert_eq!(agent.body("loop_search", query)["targets"], json!([]));
+    assert_eq!(
+        agent.call("loop_run", json!({"target":action}))["result"]["isError"],
+        true
+    );
+    ok(owner, &grant);
+    ok(owner, &["revoke", "alex"]);
+    assert!(!run_loop_json(caller, Some(caller), &["run", "model.generate"]).0);
 }
 
 #[test]
@@ -766,14 +1166,20 @@ fn cli_and_mcp_page_all_jobs_without_crossing_workspace_scope() {
     assert_eq!(first["recent"].as_array().unwrap().len(), 100);
     assert_eq!(last["recent"].as_array().unwrap().len(), 3);
     assert!(last.get("nextAfter").is_none());
-    let ids = [&first, &last].into_iter()
+    let ids = [&first, &last]
+        .into_iter()
         .flat_map(|page| page["recent"].as_array().unwrap())
         .map(|row| row["id"].as_str().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(ids.len(), 103);
-    assert_eq!(run_loop_json(d, None, &["jobs", "--after", after]), (true, last));
-    let denied = outsider.call("loop_run",
-        json!({"target":"loop/job.list","arguments":{"after":after}}));
+    assert_eq!(
+        run_loop_json(d, None, &["jobs", "--after", after]),
+        (true, last)
+    );
+    let denied = outsider.call(
+        "loop_run",
+        json!({"target":"loop/job.list","arguments":{"after":after}}),
+    );
     assert!(!denied["error"].is_null() || denied["result"]["isError"] == true);
 }
 
@@ -866,4 +1272,163 @@ fn lists_and_independent_owner_requests_are_not_cut_off_by_item_count() {
     let lists = agent.op("loop/target.list", json!({}));
     assert_eq!(lists["targets"].as_array().unwrap().len(), 1);
     assert_eq!(lists["targets"][0]["name"], "test-0");
+}
+
+#[test]
+fn named_agent_uses_a_separate_persistent_endpoint() {
+    let dir = TempDir::new("profiles");
+    let root = dir.path();
+    let mut owner = McpClientProc::spawn(root, root);
+    let owner_id = owner.op("loop/daemon.status", json!({}))["deviceId"].clone();
+    assert!(owner_id.is_string());
+    assert!(
+        run_loop_json(
+            root,
+            None,
+            &["expose", "cmd", "owner-only", "--", "/bin/echo"]
+        )
+        .0
+    );
+    let profile = TempDir(root.join("agents").join("reviewer"));
+    let mut agent = McpClientProc::spawn_options(root, root, &["--agent", "reviewer"]);
+    let agent_id = agent.op("loop/daemon.status", json!({}))["deviceId"].clone();
+    assert!(agent_id.is_string());
+    assert_ne!(agent_id, owner_id);
+    assert_eq!(
+        agent.op("loop/target.list", json!({}))["targets"],
+        json!([])
+    );
+    assert_eq!(
+        run_loop_json(profile.path(), None, &["status"]).1["deviceId"],
+        agent_id
+    );
+    drop(agent);
+    assert!(run_loop_json(profile.path(), None, &["down"]).0);
+    let mut again = McpClientProc::spawn_options(root, root, &["--agent", "reviewer"]);
+    assert_eq!(
+        again.op("loop/daemon.status", json!({}))["deviceId"],
+        agent_id
+    );
+    assert_eq!(
+        owner.op("loop/target.list", json!({}))["targets"][0]["name"],
+        "owner-only"
+    );
+}
+
+#[test]
+fn mcp_owner_can_transfer_one_use_to_a_paired_recipient() {
+    let host = TempDir::new("provider");
+    let alice = TempDir::new("alice");
+    let bob = TempDir::new("bob");
+    let mut owner = McpClientProc::spawn(host.path(), host.path());
+    let mut sender = McpClientProc::spawn(alice.path(), alice.path());
+    let mut recipient = McpClientProc::spawn(bob.path(), bob.path());
+    let mut provider = String::new();
+    for (profile, client, name) in [
+        (&alice, &mut sender, "alice"),
+        (&bob, &mut recipient, "bob"),
+    ] {
+        let ticket = owner.approved(host.path(), "loop/device.invite", json!({}));
+        let joined = client.approved(
+            profile.path(),
+            "loop/device.join",
+            json!({"ticket":ticket["ticket"],"name":name}),
+        );
+        provider = joined["hostName"].as_str().unwrap().to_owned();
+    }
+    let bob_id = run_loop_json(bob.path(), None, &["status"]).1["endpointId"].clone();
+    owner.approved(
+        host.path(),
+        "loop/target.expose",
+        json!({"name":"ping","kind":"cmd","program":"/bin/echo","fixedArgs":["pong"]}),
+    );
+    owner.approved(
+        host.path(),
+        "loop/device.allow",
+        json!({"peer":"alice","targets":["ping"],"maxUses":1,"delegatable":true}),
+    );
+    let target = format!("{provider}/ping");
+    let grant = sender.approved(
+        alice.path(),
+        "loop/permission.delegate",
+        json!({"from":target,"recipient":bob_id,"maxUses":1}),
+    );
+    assert_eq!(grant["recipient"], bob_id);
+    assert_eq!(grant["grant"]["remaining"], 1);
+    let reply = recipient.call("loop_run", json!({"target":target}));
+    assert!(reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("pong"));
+    let denied = sender.call("loop_run", json!({"target":target}));
+    assert!(!denied["error"].is_null() || denied["result"]["isError"] == true);
+}
+
+#[test]
+fn extension_approval_is_bound_to_reviewed_bytes_and_scope() {
+    let dir = TempDir::new("ext");
+    let cwd = TempDir::new("pkg");
+    let mut agent = McpClientProc::spawn(dir.path(), cwd.path());
+    agent.request("initialize", json!({}));
+    let map = agent.body("loop_search", json!({}));
+    assert_eq!(map["source"], "loop-core");
+    let manifest = json!({
+        "schemaVersion":1,"name":"fixture","version":"1.0.0","targets":[
+            {"kind":"cmd","name":"answer","description":"Return the fixture",
+             "program":"/bin/cat","fixedArgs":["./value"]}
+        ]
+    });
+    std::fs::write(cwd.path().join("loop.json"), manifest.to_string()).unwrap();
+    let file = cwd.path().join("value");
+    std::fs::write(&file, "one").unwrap();
+    let inspect = || {
+        let (ok, data) =
+            run_loop_json(dir.path(), Some(cwd.path()), &["extension", "inspect", "."]);
+        assert!(ok);
+        json!({"source":cwd.path(),"digest":data["digest"]})
+    };
+    let args = inspect();
+    let req = agent.op("loop/extension.install", args);
+    assert_eq!(req["status"], "approval_required");
+    assert!(
+        run_loop_json(
+            dir.path(),
+            None,
+            &["approvals", "approve", req["approvalId"].as_str().unwrap()]
+        )
+        .0
+    );
+    std::fs::write(&file, "two").unwrap();
+    assert!(!agent.call("loop_run", req["resume"].clone())["error"].is_null());
+    assert_eq!(
+        agent.op("loop/extension.list", json!({}))["extensions"],
+        json!({})
+    );
+    let installed = agent.approved(dir.path(), "loop/extension.install", inspect());
+    assert_eq!(installed["installed"], "fixture");
+    assert_eq!(installed["grants"], json!([]));
+    std::fs::write(&file, "three").unwrap();
+    assert_eq!(
+        agent.approved(dir.path(), "loop/extension.update", inspect())["updated"],
+        true
+    );
+    assert_eq!(
+        agent.op("loop/extension.list", json!({}))["extensions"]["fixture"]["targets"],
+        json!(["answer"])
+    );
+    let scope = cwd.path().join(".loop.json");
+    std::fs::write(&scope, r#"{"allow":["loop/extension.list"]}"#).unwrap();
+    assert_eq!(
+        agent.op("loop/extension.list", json!({}))["extensions"],
+        json!({})
+    );
+    std::fs::remove_file(scope).unwrap();
+    assert_eq!(
+        agent.approved(
+            dir.path(),
+            "loop/extension.remove",
+            json!({"name":"fixture"})
+        )["removed"],
+        "fixture"
+    );
 }

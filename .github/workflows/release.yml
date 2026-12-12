@@ -73,12 +73,16 @@ jobs:
       - name: Combine checksums
         run: |
           cp install.sh artifacts/
+          sh examples/package-check.sh artifacts/loop-check.tar.gz
           cd artifacts
-          sha256sum install.sh > install.sh.sha256
+          sha256sum install.sh loop-check.tar.gz > install.sh.sha256
           test "$(find . -maxdepth 1 -name 'loop-*.sha256' | wc -l)" -eq 4
           cat *.sha256 | sort > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
           rm -f loop-*.sha256
+      - name: Verify offline installer and packaged examples
+        timeout-minutes: 3
+        run: cd artifacts && sh ../examples/verify-release.sh custom
       - name: Attach binaries to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -92,6 +96,8 @@ jobs:
             ```
 
             Press `s` to start Loop, `i` to invite a device or `J` to join one. Use `loop ui --demo` to explore offline and `loop mcp` to connect an agent.
+
+            Download `loop-check.tar.gz` and check its SHA-256 against `SHA256SUMS.txt`. Extract it and follow `loop-check/README.md` to test a scoped grant and a custom MCP client with disposable identities.
 
             [Setup and permissions](https://github.com/mattsegura/loop/blob/${{ github.ref_name }}/README.md) · [Changes](https://github.com/mattsegura/loop/blob/${{ github.ref_name }}/CHANGELOG.md)
           files: |

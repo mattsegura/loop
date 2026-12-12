@@ -1,0 +1,15 @@
+[Unit]
+Description=Private Loop provider
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/loop --dir %h/.loop/provider up --foreground --name provider
+Restart=on-failure
+RestartSec=15s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

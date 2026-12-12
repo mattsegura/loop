@@ -21,6 +21,38 @@ fn render(state: &mut ServerState, body: Value) -> Value {
     let text = state.spills.format_or_spill(body.to_string());
     text_tool_result(text, false)
 }
+fn context(state: &ServerState) -> ContextInfo {
+    ContextInfo {
+        session: state.session.clone(),
+        cwd: state.cfg.cwd.clone(),
+        no_scope: state.cfg.no_scope,
+        trusted: state.cfg.trusted,
+    }
+}
+
+// Discovery also works offline. Never start a daemon just to check trust.
+// This report is advisory. The daemon independently checks live trust on dispatch.
+pub(super) async fn session_status(state: &ServerState) -> Option<Value> {
+    if !state.cfg.dashboard_trust || !state.cfg.data_dir.is_dir() {
+        return None;
+    }
+    let request = DaemonRequest::Management {
+        action: Local::Session {
+            context: context(state),
+            label: state.client_label.clone(),
+            pid: std::process::id(),
+        },
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        rpc_call(&state.cfg.data_dir, &request),
+    )
+    .await
+    {
+        Ok(Ok(DaemonData::Report { report })) => Some(report),
+        _ => None,
+    }
+}
 async fn request(state: &mut ServerState, action: Local) -> ToolResult<Value> {
     let reply = rpc_call(&state.cfg.data_dir, &DaemonRequest::Management { action })
         .await
@@ -34,9 +66,13 @@ async fn schema(state: &mut ServerState, target: &str) -> ToolResult<Value> {
     if state.cfg.peer.is_some() {
         return Err(invalid("Local operations unavailable with --peer"));
     }
+    let trusted = session_status(state)
+        .await
+        .map_or(state.cfg.trusted, |v| v["trusted"] == true);
     let op = discover(
         state.cfg.cwd.as_deref(),
         state.cfg.no_scope,
+        trusted,
         None,
         Some(target),
     )
@@ -82,16 +118,15 @@ pub(super) async fn route(
             return Err(invalid("Use a target qualified with the configured peer"));
         }
     }
-    let context = ContextInfo {
-        session: state.session.clone(),
-        cwd: cfg.cwd.clone(),
-        no_scope: cfg.no_scope,
-    };
+    let context = context(state);
     let resume = tool == "loop_run" && target == "loop/permission.resume";
     if cfg.auto_start && !(resume || tool == "loop_inspect" && kind == "approval") {
         let relay = super::super::env_relay_url();
         start_daemon_background(&cfg.data_dir,None,relay.as_deref(),cfg.no_relay).await
             .map_err(|_|(-32603,"Unable to start local Loop. The owner can check loop status and the local daemon log.".into()))?;
+    }
+    if tool != "loop_search" {
+        session_status(state).await;
     }
     let action = if tool == "loop_inspect" && kind == "approval" {
         let id = opt_str(args, "id").ok_or_else(|| invalid("Provide an approval id"))?;
@@ -141,10 +176,20 @@ pub(super) async fn search(
     peer: Option<String>,
 ) -> ToolResult<Value> {
     let cfg = &state.cfg;
+    let session = session_status(state).await;
+    let trusted = session
+        .as_ref()
+        .map_or(cfg.trusted, |v| v["trusted"] == true);
     let ops = if cfg.peer.is_none() && peer.is_none() {
-        discover(cfg.cwd.as_deref(), cfg.no_scope, query.as_deref(), None)
-            .await
-            .map_err(failed)?
+        discover(
+            cfg.cwd.as_deref(),
+            cfg.no_scope,
+            trusted,
+            query.as_deref(),
+            None,
+        )
+        .await
+        .map_err(failed)?
     } else {
         json!([])
     };
@@ -165,6 +210,12 @@ pub(super) async fn search(
         state.mcp.record_map(&map);
         serde_json::to_value(map).map_err(|e| failed(e.into()))?
     };
+    body["source"] = "loop-core".into();
+    if let Some(v) = session {
+        if let Some(id) = v["agentId"].as_str().and_then(|id| id.get(..8)) {
+            body["agentSession"] = json!({"id":id, "trusted":trusted});
+        }
+    }
     body["operations"] = ops;
     Ok(render(state, body))
 }

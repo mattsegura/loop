@@ -8,6 +8,7 @@
 # Environment variables:
 #   LOOP_REPO       GitHub repository (default: mattsegura/loop)
 #   LOOP_RELEASE    Release tag or "latest" (default: latest)
+#   LOOP_ARTIFACT_DIR  Optional trusted local release directory for offline installation
 #   LOOP_BIN_DIR    Install directory (default: $HOME/.local/bin)
 set -eu
 
@@ -71,7 +72,6 @@ main() {
   LOOP_RELEASE="${LOOP_RELEASE:-latest}"
   LOOP_BIN_DIR="${LOOP_BIN_DIR:-$HOME/.local/bin}"
 
-  need_cmd curl
   artifact="$(detect_artifact)"
 
   case "$LOOP_REPO" in
@@ -90,9 +90,15 @@ main() {
   TMP="$(mktemp -d)"
   trap cleanup EXIT INT TERM
 
-  printf 'Downloading %s from %s...\n' "$artifact" "$LOOP_REPO"
-  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/${artifact}" -o "${TMP}/${artifact}"
-  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/SHA256SUMS.txt" -o "${TMP}/SHA256SUMS.txt"
+  if [ -n "${LOOP_ARTIFACT_DIR:-}" ]; then
+    cp "$LOOP_ARTIFACT_DIR/$artifact" "$TMP/$artifact"
+    cp "$LOOP_ARTIFACT_DIR/SHA256SUMS.txt" "$TMP/SHA256SUMS.txt"
+  else
+    need_cmd curl
+    printf 'Downloading %s from %s...\n' "$artifact" "$LOOP_REPO"
+    curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/${artifact}" -o "${TMP}/${artifact}"
+    curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/SHA256SUMS.txt" -o "${TMP}/SHA256SUMS.txt"
+  fi
 
   expected="$(awk -v name="$artifact" '$2 == name { print $1; exit }' "${TMP}/SHA256SUMS.txt")"
   if [ -z "$expected" ]; then

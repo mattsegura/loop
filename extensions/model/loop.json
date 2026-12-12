@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "model",
+  "version": "1.0.0",
+  "files": [],
+  "targets": [
+    {
+      "name": "complete",
+      "kind": "cmd",
+      "description": "Experimental macOS offline completion. One UTF-8 prompt on stdin, up to 4096 bytes, 256 generated tokens and 60 seconds.",
+      "program": "python3",
+      "fixedArgs": ["-I", "-S", "./adapter.py", "run"],
+      "timeoutSecs": 60,
+      "noArgs": true
+    }
+  ]
+}

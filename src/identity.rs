@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
 // Cryptographic machine identity (`device.key`), SHA-256 helpers, and pairing tickets (`loop1_...`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +12,7 @@ use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::sys::{atomic_write_file, ensure_private_dir, set_private_file_mode};
+use crate::sys::{atomic_write_file, ensure_private_dir};
 
 pub const TICKET_PREFIX: &str = "loop1_";
 
@@ -92,43 +93,46 @@ pub fn generate_invite_code() -> Result<String> {
 
 /// Loads or creates the 32-byte raw Ed25519 key (`0600` on Unix) used directly by `iroh`.
 pub fn load_or_create_secret_key(data_dir: &Path) -> Result<SecretKey> {
-    ensure_private_dir(data_dir)?;
+    anyhow::ensure!(
+        !data_dir.join("owner.key").try_exists()?,
+        "An offline root cannot act as a device"
+    );
+    if !data_dir.join("device.key").try_exists()? {
+        for file in ["state.json", "operations.json", "provider_receipts.json"] {
+            anyhow::ensure!(!data_dir.join(file).try_exists()?,
+                "Existing Loop data is missing its device key. Restore the complete identity or use a fresh directory.");
+        }
+    }
+    load_key(data_dir, "device.key")
+}
 
-    let key_path = data_dir.join("device.key");
+pub(crate) fn load_key(data_dir: &Path, filename: &str) -> Result<SecretKey> {
+    ensure_private_dir(data_dir)?;
+    let key_path = data_dir.join(filename);
     match std::fs::symlink_metadata(&key_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(anyhow!(
-                    "Refusing to read symlinked device key: {}",
-                    key_path.display()
-                ));
-            }
-            if !meta.is_file() {
-                return Err(anyhow!(
-                    "Expected regular file at {}, found non-file",
-                    key_path.display()
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let my_uid = crate::sys::geteuid();
-                if meta.uid() != my_uid {
-                    return Err(anyhow!(
-                        "Refusing to read device key {} owned by uid {} (expected {})",
-                        key_path.display(),
-                        meta.uid(),
-                        my_uid
-                    ));
-                }
-            }
-            let bytes = std::fs::read(&key_path)
-                .with_context(|| format!("Failed to read {}", key_path.display()))?;
-            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                anyhow!("Invalid device.key length (expected 32 raw Ed25519 bytes)")
-            })?;
-            set_private_file_mode(&key_path)?;
-            return Ok(SecretKey::from_bytes(&arr));
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            anyhow::ensure!(meta.is_file(), "Device key must be a regular file");
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&key_path)?;
+            let info = file.metadata()?;
+            anyhow::ensure!(
+                info.is_file() && info.nlink() == 1 && info.uid() == crate::sys::geteuid(),
+                "Device key must be a single-link file owned by you"
+            );
+            anyhow::ensure!(
+                info.len() == 32,
+                "Invalid device.key length (expected 32 raw Ed25519 bytes)"
+            );
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            let mut bytes = [0; 32];
+            file.read_exact(&mut bytes)?;
+            let key = SecretKey::from_bytes(&bytes);
+            zero_bytes(&mut bytes);
+            return Ok(key);
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
@@ -153,6 +157,78 @@ fn zero_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Reads public endpoint IDs for local `--agent <name>` profiles stored under `<data_dir>/agents/`.
+/// Never creates keys and ignores symlinks or files not owned by the current user.
+pub fn local_agent_endpoints(data_dir: &Path) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let root = data_dir.join("agents");
+    let Ok(meta) = std::fs::symlink_metadata(&root) else {
+        return ids;
+    };
+    if !meta.is_dir() {
+        return ids;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != crate::sys::geteuid() {
+            return ids;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let key_path = entry.path().join("device.key");
+        let Ok(key_meta) = std::fs::symlink_metadata(&key_path) else {
+            continue;
+        };
+        if !key_meta.is_file() || key_meta.len() != 32 {
+            continue;
+        }
+        #[cfg(unix)]
+        let opened = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&key_path)
+        };
+        #[cfg(not(unix))]
+        let opened = std::fs::OpenOptions::new().read(true).open(&key_path);
+        let Ok(mut file) = opened else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(info) = file.metadata() else {
+                continue;
+            };
+            if !info.is_file()
+                || info.nlink() != 1
+                || info.uid() != crate::sys::geteuid()
+                || info.len() != 32
+            {
+                continue;
+            }
+        }
+        let mut bytes = [0u8; 32];
+        if std::io::Read::read_exact(&mut file, &mut bytes).is_ok() {
+            let endpoint = SecretKey::from_bytes(&bytes).public().to_string();
+            ids.insert(endpoint);
+        }
+        zero_bytes(&mut bytes);
+    }
+    ids
+}
+
 pub fn short_device_id(endpoint_id: &str) -> String {
     let prefix: String = endpoint_id.chars().take(16).collect();
     format!("dev_{prefix}")
@@ -165,6 +241,9 @@ pub fn encode_ticket(ticket: &InviteTicket) -> Result<String> {
 
 pub fn decode_ticket(raw: &str) -> Result<InviteTicket> {
     let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix("loopconnect://join/#")
+        .unwrap_or(trimmed);
     let payload = trimmed
         .strip_prefix(TICKET_PREFIX)
         .ok_or_else(|| anyhow!("Invalid invite ticket (expected {TICKET_PREFIX}...)"))?;
@@ -250,6 +329,13 @@ mod tests {
         let encoded = encode_ticket(&ticket).unwrap();
         assert!(encoded.starts_with(TICKET_PREFIX));
         let decoded = decode_ticket(&encoded).unwrap();
+        assert_eq!(
+            decode_ticket(&format!("loopconnect://join/#{encoded}"))
+                .unwrap()
+                .endpoint_id,
+            ticket.endpoint_id
+        );
+        assert!(decode_ticket(&format!("loopconnect://network/#{encoded}")).is_err());
         assert_eq!(decoded.endpoint_id, ticket.endpoint_id);
         assert_eq!(decoded.host_name, "workstation");
         assert_eq!(decoded.code, ticket.code);

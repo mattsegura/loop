@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,13 +15,11 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex};
 
-use crate::hooks::{
-    run_after_call_hooks, run_before_call_hooks, AfterCallResult, HookContext,
-};
+use crate::hooks::{run_after_call_hooks, run_before_call_hooks, AfterCallResult, HookContext};
 use crate::protocol::{
     b64_decode, b64_encode, read_json_line, write_json_line, RunClientMsg, RunServerMsg,
 };
-use crate::state::{ExposedTarget, HookRecord, MAX_CMD_TIMEOUT_SECS};
+use crate::state::{Execution, HookRecord, MAX_CMD_TIMEOUT_SECS};
 use crate::sys::kill_process_group;
 use crate::whitelist::validate_cmd_invocation;
 
@@ -61,11 +59,162 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+async fn read_structured_stdin<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Vec<u8>, (i32, &'static str)> {
+    let mut buf = Vec::new();
+    let mut remaining = crate::contract::MAX_INPUT;
+    let timeout = tokio::time::sleep(crate::transport::HEADER_READ_TIMEOUT);
+    tokio::pin!(timeout);
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => return Err((130, "Command cancelled")),
+            _ = &mut timeout => return Err((124, "Timed out reading versioned input")),
+            res = read_json_line::<_, RunClientMsg>(reader) => res,
+        };
+        match msg {
+            Ok(Some(RunClientMsg::Stdin { data })) => {
+                let Ok(raw) = b64_decode(&data) else {
+                    return Err((126, "Invalid stdin encoding"));
+                };
+                let Some(left) = remaining.checked_sub(raw.len()) else {
+                    return Err((126, "Versioned input exceeds the envelope limit"));
+                };
+                remaining = left;
+                buf.extend_from_slice(&raw);
+            }
+            Ok(Some(RunClientMsg::Eof)) => return Ok(buf),
+            Ok(Some(RunClientMsg::Cancel)) => return Err((130, "Command cancelled by caller")),
+            Ok(None) => return Err((126, "Incomplete versioned input")),
+            Err(_) => return Err((126, "Client stream reset")),
+        }
+    }
+}
+
+// Only an explicit cancellation, reset, or disallowed disconnect stops the child.
+// Keep reading after a stdin EOF so the caller can still cancel a long-running job.
+async fn forward_stdin<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    mut stdin: Option<ChildStdin>,
+    cancel_on_eof: bool,
+    structured: bool,
+    prebuffered: Option<Vec<u8>>,
+) -> &'static str {
+    if let Some(bytes) = prebuffered {
+        if let Some(mut sin) = stdin.take() {
+            let _ = sin.write_all(&bytes).await;
+            drop(sin);
+        }
+    }
+    let mut remaining = crate::contract::MAX_INPUT;
+    loop {
+        match read_json_line::<_, RunClientMsg>(reader).await {
+            Ok(Some(RunClientMsg::Stdin { data })) => {
+                let Ok(raw) = b64_decode(&data) else {
+                    if structured {
+                        return "Invalid stdin encoding";
+                    }
+                    continue;
+                };
+                if structured {
+                    let Some(left) = remaining.checked_sub(raw.len()) else {
+                        return "Versioned input exceeds the envelope limit";
+                    };
+                    remaining = left;
+                }
+                if let Some(sin) = &mut stdin {
+                    if sin.write_all(&raw).await.is_err() {
+                        stdin = None;
+                    }
+                }
+            }
+            Ok(Some(RunClientMsg::Eof)) => stdin = None,
+            Ok(Some(RunClientMsg::Cancel)) => return "Command cancelled by caller",
+            Ok(None) if cancel_on_eof => return "Client disconnected",
+            Ok(None) => {
+                drop(stdin);
+                return std::future::pending().await;
+            }
+            Err(_) => return "Client stream reset",
+        }
+    }
+}
+
+async fn forward_output<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reader: R,
+    writer: &Mutex<W>,
+    total: &AtomicUsize,
+    output_limit: usize,
+    mut capture: Option<&mut Vec<u8>>,
+    is_stderr: bool,
+) {
+    let mut buf = vec![0u8; 8192];
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        // Keep draining both pipes after the first overrun, without growing the counter.
+        if total.load(Ordering::Relaxed) > output_limit {
+            continue;
+        }
+        let prev = total.fetch_add(n, Ordering::Relaxed);
+        let take = n.min(output_limit.saturating_sub(prev));
+        if take == 0 {
+            continue;
+        }
+        if let Some(bytes) = &mut capture {
+            bytes.extend_from_slice(&buf[..take]);
+        } else if write_chunked_output(&mut *writer.lock().await, &buf[..take], is_stderr)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 /// Executes a whitelisted `Cmd` or trusted `Shell` target with optional `before_call`/`after_call`
 /// hooks, process-group cleanup, and immediate cancellation on peer revocation or disconnect.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_whitelisted_cmd<R, W>(
-    target: &ExposedTarget,
+    target: &Execution,
+    caller_args: &[String],
+    hook_ctx: &HookContext,
+    before_hooks: &[HookRecord],
+    after_hooks: &[HookRecord],
+    client_reader: &mut R,
+    client_writer: Arc<Mutex<W>>,
+    cancel_rx: watch::Receiver<bool>,
+    cancel_on_eof: bool,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    run_recorded_cmd(
+        target,
+        caller_args,
+        hook_ctx,
+        before_hooks,
+        after_hooks,
+        client_reader,
+        client_writer,
+        cancel_rx,
+        cancel_on_eof,
+        None,
+        false,
+        None,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_recorded_cmd<R, W>(
+    target: &Execution,
     caller_args: &[String],
     hook_ctx: &HookContext,
     before_hooks: &[HookRecord],
@@ -74,18 +223,29 @@ pub async fn run_whitelisted_cmd<R, W>(
     client_writer: Arc<Mutex<W>>,
     mut cancel_rx: watch::Receiver<bool>,
     cancel_on_eof: bool,
-) -> Result<()>
+    receipt: Option<&crate::provider::Commit>,
+    structured: bool,
+    expected_input_commitment: Option<(&str, &str)>,
+    extension_sandbox: Option<(&Path, &Path, &str)>,
+) -> Result<crate::operations::Outcome>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     if *cancel_rx.borrow() {
-        return send_exit_error(&client_writer, 130, "Command cancelled".into(), true).await;
+        return send_exit_error(
+            receipt,
+            &client_writer,
+            130,
+            "Command cancelled".into(),
+            true,
+        )
+        .await;
     }
 
     // 1. Validate raw caller arguments first (fail-closed before invoking hooks).
     if let Err(err) = validate_cmd_invocation(target, caller_args) {
-        return send_exit_error(&client_writer, 126, err.to_string(), true).await;
+        return send_exit_error(receipt, &client_writer, 126, err.to_string(), true).await;
     }
 
     // 2. Run matching before_call hooks (cancel-safe: revoking/disconnecting kills pending hooks).
@@ -99,10 +259,12 @@ where
         match hook_res {
             Some(Ok(outcome)) => (outcome.args, outcome.extra_env),
             Some(Err(err)) => {
-                return send_exit_error(&client_writer, 126, format!("{err:#}"), true).await;
+                return send_exit_error(receipt, &client_writer, 126, format!("{err:#}"), true)
+                    .await;
             }
             None => {
                 return send_exit_error(
+                    receipt,
                     &client_writer,
                     130,
                     "Command cancelled during before_call hook".into(),
@@ -115,19 +277,26 @@ where
 
     // Re-check cancellation right before spawning so a peer revoked during a slow hook can never exec.
     if *cancel_rx.borrow() {
-        return send_exit_error(&client_writer, 130, "Command cancelled".into(), true).await;
+        return send_exit_error(
+            receipt,
+            &client_writer,
+            130,
+            "Command cancelled".into(),
+            true,
+        )
+        .await;
     }
 
     // Re-validate args after before_call rewrites so a hook cannot bypass bounds or subcommand rules.
     if !before_hooks.is_empty() {
         if let Err(err) = validate_cmd_invocation(target, &effective_args) {
-            return send_exit_error(&client_writer, 126, err.to_string(), true).await;
+            return send_exit_error(receipt, &client_writer, 126, err.to_string(), true).await;
         }
     }
 
     // 3. Build OS Command directly (zero implicit shell, isolated process group on Unix).
     let (program, fixed_args, run_args, cwd, env_allow, timeout_secs) = match target {
-        ExposedTarget::Cmd {
+        Execution::Cmd {
             program,
             fixed_args,
             cwd,
@@ -142,11 +311,12 @@ where
             env_allow.as_slice(),
             *timeout_secs,
         ),
-        ExposedTarget::Shell {
+        Execution::Shell {
             cwd, timeout_secs, ..
         } => {
             let Some((prog, rest)) = effective_args.split_first() else {
                 return send_exit_error(
+                    receipt,
                     &client_writer,
                     126,
                     "Open target requires a program after `--`".into(),
@@ -166,10 +336,67 @@ where
         _ => return Err(anyhow!("Not an executable command target")),
     };
 
-    let mut cmd = Command::new(program);
-    cmd.args(fixed_args)
-        .args(run_args)
-        .stdin(Stdio::piped())
+    let _worker_lock;
+    let mut isolated = false;
+    let mut output_limit = MAX_OUTPUT_BYTES;
+    let mut cmd = if let Some((data_dir, snapshot_dir, digest)) = extension_sandbox {
+        let (spec, rewritten_fixed) = match crate::task_runner::build_extension_sandbox(
+            data_dir,
+            snapshot_dir,
+            digest,
+            program,
+            fixed_args,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                return send_exit_error(
+                    receipt,
+                    &client_writer,
+                    126,
+                    format!("Extension sandbox rejected target: {err:#}"),
+                    true,
+                )
+                .await;
+            }
+        };
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                return send_exit_error(
+                    receipt,
+                    &client_writer,
+                    126,
+                    format!("Failed to locate sandbox launcher: {err}"),
+                    true,
+                )
+                .await;
+            }
+        };
+        isolated = spec.strict;
+        output_limit = spec.max_output_bytes();
+        _worker_lock = match spec.reserve_worker(target.name()) {
+            Ok(lock) => lock,
+            Err(e) => {
+                return send_exit_error(receipt, &client_writer, 126, e.to_string(), true).await
+            }
+        };
+        let spec_json = serde_json::to_string(&spec)?;
+        let mut c = Command::new(exe);
+        c.arg("__sandbox_exec").arg(spec_json).arg(program);
+        if let Some(rewritten) = rewritten_fixed {
+            c.args(rewritten);
+        } else {
+            c.args(fixed_args);
+        }
+        c.args(run_args);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(fixed_args).args(run_args);
+        c
+    };
+    crate::sys::seal_descriptors(&mut cmd)?;
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -178,23 +405,30 @@ where
     #[cfg(unix)]
     cmd.process_group(0);
 
-    for key in SAFE_BASE_ENV {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
+    if structured || isolated {
+        // Structured and isolated adapters receive only their declared executable, fixed
+        // arguments and stdin. Never inherit HOME, PATH or hook credentials.
+        cmd.current_dir("/");
+    } else {
+        for key in SAFE_BASE_ENV {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        for key in env_allow {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        for (k, v) in &hook_env {
+            cmd.env(k, v);
         }
     }
-    for key in env_allow {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
-    for (k, v) in &hook_env {
-        cmd.env(k, v);
-    }
-    if let Some(dir) = cwd {
+    if let Some(dir) = cwd.filter(|_| !structured && !isolated) {
         let p = Path::new(dir);
         if !p.is_dir() {
             return send_exit_error(
+                receipt,
                 &client_writer,
                 126,
                 format!("Configured directory does not exist: {dir}"),
@@ -205,10 +439,39 @@ where
         cmd.current_dir(p);
     }
 
+    // For Loop/1 structured calls, buffer and verify the <= 32 KiB stdin envelope
+    // (including any signed task input commitment) before spawning the adapter.
+    let prebuffered_stdin = if structured {
+        match read_structured_stdin(client_reader, &mut cancel_rx).await {
+            Ok(bytes) => {
+                if let Some((tok, expected)) = expected_input_commitment {
+                    let actual = crate::task::input_commitment(tok, &bytes).unwrap_or_default();
+                    if actual != expected {
+                        return send_exit_error(
+                            receipt,
+                            &client_writer,
+                            126,
+                            "Task input does not match signed lease".into(),
+                            true,
+                        )
+                        .await;
+                    }
+                }
+                Some(bytes)
+            }
+            Err((code, msg)) => {
+                return send_exit_error(receipt, &client_writer, code, msg.into(), true).await;
+            }
+        }
+    } else {
+        None
+    };
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
             return send_exit_error(
+                receipt,
                 &client_writer,
                 127,
                 format!("Failed to spawn \"{program}\": {err}"),
@@ -220,296 +483,111 @@ where
     let child_pid = child.id();
     let mut pg_guard = ProcessGroupGuard(child_pid);
 
-    let mut child_stdin = child.stdin.take();
-    let mut child_stdout = child.stdout.take().context("Missing child stdout")?;
-    let mut child_stderr = child.stderr.take().context("Missing child stderr")?;
-
-    let total_bytes = Arc::new(AtomicUsize::new(0));
-    let truncated = Arc::new(AtomicBool::new(false));
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take().context("Missing child stdout")?;
+    let child_stderr = child.stderr.take().context("Missing child stderr")?;
+    let total_bytes = AtomicUsize::new(0);
     let buffer_for_after = !after_hooks.is_empty();
-
-    let captured_stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let captured_stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
-
-    let out_writer = client_writer.clone();
-    let out_bytes = total_bytes.clone();
-    let out_trunc = truncated.clone();
-    let out_cap = captured_stdout.clone();
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        loop {
-            match child_stdout.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let prev = out_bytes.fetch_add(n, Ordering::Relaxed);
-                    if prev >= MAX_OUTPUT_BYTES {
-                        out_trunc.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    let take = n.min(MAX_OUTPUT_BYTES - prev);
-                    if take < n {
-                        out_trunc.store(true, Ordering::Relaxed);
-                    }
-                    if buffer_for_after {
-                        out_cap.lock().await.extend_from_slice(&buf[..take]);
-                    } else {
-                        let frame = RunServerMsg::Stdout {
-                            data: b64_encode(&buf[..take]),
-                        };
-                        let mut w = out_writer.lock().await;
-                        match tokio::time::timeout(
-                            STREAM_WRITE_TIMEOUT,
-                            write_json_line(&mut *w, &frame),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) | Err(_) => break,
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    let err_writer = client_writer.clone();
-    let err_bytes = total_bytes.clone();
-    let err_trunc = truncated.clone();
-    let err_cap = captured_stderr.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
-        loop {
-            match child_stderr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let prev = err_bytes.fetch_add(n, Ordering::Relaxed);
-                    if prev >= MAX_OUTPUT_BYTES {
-                        err_trunc.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    let take = n.min(MAX_OUTPUT_BYTES - prev);
-                    if take < n {
-                        err_trunc.store(true, Ordering::Relaxed);
-                    }
-                    if buffer_for_after {
-                        err_cap.lock().await.extend_from_slice(&buf[..take]);
-                    } else {
-                        let frame = RunServerMsg::Stderr {
-                            data: b64_encode(&buf[..take]),
-                        };
-                        let mut w = err_writer.lock().await;
-                        match tokio::time::timeout(
-                            STREAM_WRITE_TIMEOUT,
-                            write_json_line(&mut *w, &frame),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) | Err(_) => break,
-                        }
-                    }
-                }
-            }
-        }
-    });
-
+    let mut captured_stdout = Vec::new();
+    let mut captured_stderr = Vec::new();
     let timeout = Duration::from_secs(timeout_secs.clamp(1, MAX_CMD_TIMEOUT_SECS));
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let mut exit_code: i32;
-    let mut run_error: Option<String> = None;
-    let mut reader_open = true;
-
-    loop {
-        tokio::select! {
-            status = child.wait() => {
-                match status {
-                    Ok(st) => {
-                        exit_code = st.code().unwrap_or(1);
-                    }
-                    Err(e) => {
-                        exit_code = 1;
-                        run_error = Some(format!("Process wait error: {e}"));
-                    }
-                }
-                break;
-            }
-            _ = &mut deadline => {
-                timed_out = true;
-                exit_code = 124;
-                run_error = Some(format!("Command timed out after {}s", timeout.as_secs()));
-                kill_process_group(child_pid);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                break;
-            }
-            _ = wait_cancelled(&mut cancel_rx) => {
-                cancelled = true;
-                exit_code = 130;
-                run_error = Some("Command cancelled (peer disconnected or revoked)".into());
-                kill_process_group(child_pid);
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                break;
-            }
-            msg = read_json_line::<R, RunClientMsg>(client_reader), if reader_open => {
-                match msg {
-                    Ok(Some(RunClientMsg::Stdin { data })) => {
-                        if let (Some(ref mut sin), Ok(raw)) = (&mut child_stdin, b64_decode(&data)) {
-                            let write_err = tokio::select! {
-                                res = sin.write_all(&raw) => res.is_err(),
-                                status = child.wait() => {
-                                    match status {
-                                        Ok(st) => {
-                                            exit_code = st.code().unwrap_or(1);
-                                        }
-                                        Err(e) => {
-                                            exit_code = 1;
-                                            run_error = Some(format!("Process wait error: {e}"));
-                                        }
-                                    }
-                                    break;
-                                }
-                                _ = &mut deadline => {
-                                    timed_out = true;
-                                    exit_code = 124;
-                                    run_error = Some(format!("Command timed out after {}s", timeout.as_secs()));
-                                    kill_process_group(child_pid);
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    break;
-                                }
-                                _ = wait_cancelled(&mut cancel_rx) => {
-                                    cancelled = true;
-                                    exit_code = 130;
-                                    run_error = Some("Command cancelled (peer disconnected or revoked)".into());
-                                    kill_process_group(child_pid);
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    break;
-                                }
-                            };
-                            if write_err {
-                                child_stdin = None;
-                            }
-                        }
-                    }
-                    Ok(Some(RunClientMsg::Eof)) => {
-                        if let Some(mut sin) = child_stdin.take() {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(200),
-                                sin.shutdown(),
-                            )
-                            .await;
-                        }
-                    }
-                    Ok(Some(RunClientMsg::Cancel)) => {
-                        cancelled = true;
-                        exit_code = 130;
-                        run_error = Some("Command cancelled by caller".into());
-                        kill_process_group(child_pid);
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        break;
-                    }
-                    Ok(None) => {
-                        reader_open = false;
-                        if let Some(mut sin) = child_stdin.take() {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(200),
-                                sin.shutdown(),
-                            )
-                            .await;
-                        }
-                        if cancel_on_eof {
-                            cancelled = true;
-                            exit_code = 130;
-                            run_error = Some("Client disconnected".into());
-                            kill_process_group(child_pid);
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        cancelled = true;
-                        exit_code = 130;
-                        run_error = Some("Client stream reset".into());
-                        kill_process_group(child_pid);
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        break;
-                    }
-                }
-            }
-        }
+    enum Stop {
+        Timeout,
+        Cancelled(&'static str),
     }
-
-    drop(child_stdin);
-
-    // Drain stdout/stderr bounded by the remaining command deadline so a background grandchild
-    // inheriting stdio FDs cannot hang the command past `--timeout`.
-    if timed_out || cancelled {
-        let mut out_handle = stdout_task;
-        let mut err_handle = stderr_task;
+    const CANCELLED: &str = "Command cancelled. Check the provider before retrying.";
+    let outcome = {
+        // Scoped futures keep all I/O tied to this invocation, including blocked writes.
         let drain = async {
-            let _ = tokio::join!(&mut out_handle, &mut err_handle);
+            tokio::join!(
+                forward_output(
+                    child_stdout,
+                    &client_writer,
+                    &total_bytes,
+                    output_limit,
+                    buffer_for_after.then_some(&mut captured_stdout),
+                    false
+                ),
+                forward_output(
+                    child_stderr,
+                    &client_writer,
+                    &total_bytes,
+                    output_limit,
+                    buffer_for_after.then_some(&mut captured_stderr),
+                    true
+                ),
+            );
         };
-        if tokio::time::timeout(Duration::from_millis(200), drain)
-            .await
-            .is_err()
-        {
-            out_handle.abort();
-            err_handle.abort();
-        }
-    } else {
-        let mut out_handle = stdout_task;
-        let mut err_handle = stderr_task;
-        let drain_finished = tokio::select! {
-            _ = async { let _ = tokio::join!(&mut out_handle, &mut err_handle); } => true,
-            _ = &mut deadline => false,
-            _ = wait_cancelled(&mut cancel_rx) => {
-                cancelled = true;
-                false
+        tokio::pin!(drain);
+        let mut drained = false;
+        let status = {
+            let input = forward_stdin(
+                client_reader,
+                child_stdin,
+                cancel_on_eof,
+                structured,
+                prebuffered_stdin,
+            );
+            tokio::pin!(input);
+            loop {
+                tokio::select! {
+                    status = child.wait() => break Ok(status),
+                    reason = &mut input => break Err(Stop::Cancelled(reason)),
+                    _ = &mut deadline => break Err(Stop::Timeout),
+                    _ = wait_cancelled(&mut cancel_rx) => break Err(Stop::Cancelled(CANCELLED)),
+                    _ = &mut drain, if !drained => drained = true,
+                }
             }
         };
-        if !drain_finished {
-            kill_process_group(child_pid);
-            out_handle.abort();
-            err_handle.abort();
-            if cancelled {
-                exit_code = 130;
-                run_error = Some("Command cancelled (peer disconnected or revoked)".into());
-            } else {
-                timed_out = true;
-                exit_code = 124;
-                run_error = Some(format!("Command timed out after {}s", timeout.as_secs()));
+        match status {
+            Err(stop) => {
+                kill_process_group(child_pid);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if !drained {
+                    let _ = tokio::time::timeout(Duration::from_millis(200), drain).await;
+                }
+                Err(stop)
+            }
+            Ok(status) if drained => Ok(status),
+            Ok(status) => {
+                // A grandchild may still hold the pipes. Keep the original deadline.
+                let result = tokio::select! {
+                    _ = &mut drain => Ok(status),
+                    _ = &mut deadline => Err(Stop::Timeout),
+                    _ = wait_cancelled(&mut cancel_rx) => Err(Stop::Cancelled(CANCELLED)),
+                };
+                if result.is_err() {
+                    kill_process_group(child_pid);
+                }
+                result
             }
         }
-    }
-
-    // Disarm guard: on clean exit + clean stdio EOF we do NOT signal an already-reaped PID.
+    };
     pg_guard.disarm();
-
-    if cancelled {
-        let _ = send_exit_error(
-            &client_writer,
-            exit_code,
-            run_error.unwrap_or_else(|| "Command cancelled".into()),
-            false,
-        )
-        .await;
-        return Ok(());
-    }
+    let truncated = total_bytes.into_inner() > output_limit;
+    let (exit_code, timed_out, run_error) = match outcome {
+        Ok(Ok(status)) => (status.code().unwrap_or(1), false, None),
+        Ok(Err(e)) => (1, false, Some(format!("Process wait error: {e}"))),
+        Err(Stop::Timeout) => (
+            124,
+            true,
+            Some(format!("Command timed out after {}s", timeout.as_secs())),
+        ),
+        Err(Stop::Cancelled(reason)) => {
+            let _ = send_exit_error(receipt, &client_writer, 130, reason.into(), false).await;
+            return Ok(crate::operations::Outcome::Unknown);
+        }
+    };
 
     // 4. If after_call hooks exist, pass captured stdout/stderr through them (cancel-safe, fail-closed).
     if buffer_for_after {
         let initial = AfterCallResult {
-            stdout: std::mem::take(&mut *captured_stdout.lock().await),
-            stderr: std::mem::take(&mut *captured_stderr.lock().await),
+            stdout: captured_stdout,
+            stderr: captured_stderr,
             exit_code,
         };
         let hook_res = tokio::select! {
@@ -521,10 +599,14 @@ where
                 let exit_msg = RunServerMsg::Exit {
                     code: processed.exit_code,
                     timed_out,
-                    truncated: truncated.load(Ordering::Relaxed),
+                    truncated,
                     pre_exec: false,
                     error: run_error,
                 };
+                let exit_outcome = exit_msg_outcome(&exit_msg);
+                if let Some(record) = receipt {
+                    record.finish(&exit_msg).await?;
+                }
                 let write_fut = async {
                     let mut w = client_writer.lock().await;
                     write_chunked_output(&mut *w, &processed.stdout, false).await?;
@@ -533,15 +615,18 @@ where
                 };
                 tokio::select! {
                     res = write_fut => res?,
-                    _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+                    _ = wait_cancelled(&mut cancel_rx) => return Ok(crate::operations::Outcome::Unknown),
                 }
+                return Ok(exit_outcome);
             }
             Some(Err(err)) => {
                 // Fail closed: never emit unredacted output if an after_call hook failed.
-                return send_exit_error(&client_writer, 126, format!("{err:#}"), false).await;
+                return send_exit_error(receipt, &client_writer, 126, format!("{err:#}"), false)
+                    .await;
             }
             None => {
                 return send_exit_error(
+                    receipt,
                     &client_writer,
                     130,
                     "Command cancelled during after_call hook".into(),
@@ -550,31 +635,42 @@ where
                 .await;
             }
         }
-        return Ok(());
     }
 
     let exit_msg = RunServerMsg::Exit {
         code: exit_code,
         timed_out,
-        truncated: truncated.load(Ordering::Relaxed),
+        truncated,
         pre_exec: false,
         error: run_error,
     };
+    let exit_outcome = exit_msg_outcome(&exit_msg);
+    if let Some(record) = receipt {
+        record.finish(&exit_msg).await?;
+    }
     let write_fut = async {
         let mut w = client_writer.lock().await;
         write_server_msg(&mut *w, &exit_msg).await
     };
     tokio::select! {
         res = write_fut => res?,
-        _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+        _ = wait_cancelled(&mut cancel_rx) => return Ok(crate::operations::Outcome::Unknown),
     }
-    Ok(())
+    Ok(exit_outcome)
 }
 
-async fn write_server_msg<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    msg: &RunServerMsg,
-) -> Result<()> {
+fn exit_msg_outcome(msg: &RunServerMsg) -> crate::operations::Outcome {
+    match msg {
+        RunServerMsg::Exit { pre_exec: true, .. } => crate::operations::Outcome::Failed,
+        RunServerMsg::Exit {
+            timed_out, error, ..
+        } if *timed_out || error.is_some() => crate::operations::Outcome::Unknown,
+        RunServerMsg::Exit { code: 0, .. } => crate::operations::Outcome::Succeeded,
+        _ => crate::operations::Outcome::Failed,
+    }
+}
+
+async fn write_server_msg<W: AsyncWrite + Unpin>(writer: &mut W, msg: &RunServerMsg) -> Result<()> {
     tokio::time::timeout(STREAM_WRITE_TIMEOUT, write_json_line(writer, msg))
         .await
         .map_err(|_| anyhow!("Timed out writing stream frame"))?
@@ -601,28 +697,31 @@ async fn write_chunked_output<W: AsyncWrite + Unpin>(
 }
 
 async fn send_exit_error<W: AsyncWrite + Unpin>(
+    receipt: Option<&crate::provider::Commit>,
     writer: &Arc<Mutex<W>>,
     code: i32,
     error: String,
     pre_exec: bool,
-) -> Result<()> {
+) -> Result<crate::operations::Outcome> {
+    let exit = RunServerMsg::Exit {
+        code,
+        timed_out: false,
+        truncated: false,
+        pre_exec,
+        error: Some(error),
+    };
+    let outcome = exit_msg_outcome(&exit);
+    if let Some(record) = receipt {
+        record.finish(&exit).await?;
+    }
     let mut w = tokio::time::timeout(STREAM_WRITE_TIMEOUT, writer.lock())
         .await
         .map_err(|_| anyhow!("Timed out acquiring stream writer"))?;
-    write_server_msg(
-        &mut *w,
-        &RunServerMsg::Exit {
-            code,
-            timed_out: false,
-            truncated: false,
-            pre_exec,
-            error: Some(error),
-        },
-    )
-    .await
+    write_server_msg(&mut *w, &exit).await?;
+    Ok(outcome)
 }
 
-/// Live child process spawned for an `ExposedTarget::Pipe` stream.
+/// Live child process spawned for an `Execution::Pipe` stream.
 pub struct SpawnedPipe {
     child: Child,
     stdin: ChildStdin,
@@ -638,10 +737,39 @@ pub fn spawn_pipe_target(
     cwd: Option<&str>,
     env_allow: &[String],
     hook_env: &BTreeMap<String, String>,
+    extension_sandbox: Option<(&Path, &Path, &str)>,
 ) -> Result<SpawnedPipe> {
-    let mut cmd = Command::new(program);
-    cmd.args(fixed_args)
-        .stdin(Stdio::piped())
+    let mut isolated = false;
+    let mut cmd = if let Some((data_dir, snapshot_dir, digest)) = extension_sandbox {
+        let (spec, rewritten_fixed) = crate::task_runner::build_extension_sandbox(
+            data_dir,
+            snapshot_dir,
+            digest,
+            program,
+            fixed_args,
+        )?;
+        isolated = spec.strict;
+        anyhow::ensure!(
+            !spec.requires_reservation(),
+            "Metered workers require fixed commands"
+        );
+        let exe = std::env::current_exe().context("Failed to locate sandbox launcher")?;
+        let spec_json = serde_json::to_string(&spec)?;
+        let mut c = Command::new(exe);
+        c.arg("__sandbox_exec").arg(spec_json).arg(program);
+        if let Some(rewritten) = rewritten_fixed {
+            c.args(rewritten);
+        } else {
+            c.args(fixed_args);
+        }
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(fixed_args);
+        c
+    };
+    crate::sys::seal_descriptors(&mut cmd)?;
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -650,20 +778,24 @@ pub fn spawn_pipe_target(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    for key in SAFE_BASE_ENV {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
+    if isolated {
+        cmd.current_dir("/");
+    } else {
+        for key in SAFE_BASE_ENV {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        for key in env_allow {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        for (k, v) in hook_env {
+            cmd.env(k, v);
         }
     }
-    for key in env_allow {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
-    for (k, v) in hook_env {
-        cmd.env(k, v);
-    }
-    if let Some(dir) = cwd {
+    if let Some(dir) = cwd.filter(|_| !isolated) {
         let p = Path::new(dir);
         if !p.is_dir() {
             return Err(anyhow!("Configured directory does not exist: {dir}"));
@@ -768,8 +900,8 @@ mod tests {
         }
     }
 
-    fn sh_target(script: &str, timeout_secs: u64) -> ExposedTarget {
-        ExposedTarget::Cmd {
+    fn sh_target(script: &str, timeout_secs: u64) -> Execution {
+        Execution::Cmd {
             name: "test".into(),
             program: "/bin/sh".into(),
             fixed_args: vec!["-c".into(), script.into()],
@@ -780,6 +912,122 @@ mod tests {
             timeout_secs,
             description: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn stdin_eof_keeps_listening_for_cancellation() {
+        let mut input = Vec::new();
+        write_json_line(&mut input, &RunClientMsg::Eof)
+            .await
+            .unwrap();
+        assert_eq!(
+            forward_stdin(&mut &input[..], None, true, false, None).await,
+            "Client disconnected"
+        );
+        write_json_line(&mut input, &RunClientMsg::Cancel)
+            .await
+            .unwrap();
+        for cancel_on_eof in [false, true] {
+            assert_eq!(
+                forward_stdin(&mut &input[..], None, cancel_on_eof, false, None).await,
+                "Command cancelled by caller"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_stdin_does_not_delay_timeout_or_revocation() {
+        // The child never reads stdin. One frame is larger than the OS pipe.
+        let mut input = Vec::new();
+        write_json_line(
+            &mut input,
+            &RunClientMsg::Stdin {
+                data: b64_encode(&vec![b'x'; 512 * 1024]),
+            },
+        )
+        .await
+        .unwrap();
+        for revoke in [false, true] {
+            let target = sh_target("sleep 30", if revoke { 30 } else { 1 });
+            let mut reader = &input[..];
+            let writer = Arc::new(Mutex::new(Vec::new()));
+            let (tx, rx) = watch::channel(false);
+            let ctx = test_ctx();
+            let run = run_whitelisted_cmd(
+                &target,
+                &[],
+                &ctx,
+                &[],
+                &[],
+                &mut reader,
+                writer.clone(),
+                rx,
+                false,
+            );
+            let cancel = async {
+                if revoke {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tx.send(true).unwrap();
+                }
+            };
+            let (result, ()) =
+                tokio::join!(tokio::time::timeout(Duration::from_secs(4), run), cancel);
+            result.unwrap().unwrap();
+            assert!(reader.is_empty());
+            let bytes = writer.lock().await;
+            let frame = read_json_line::<_, RunServerMsg>(&mut &bytes[..])
+                .await
+                .unwrap();
+            assert!(
+                matches!(frame, Some(RunServerMsg::Exit { code, timed_out, pre_exec: false, .. })
+                if (code, timed_out) == if revoke { (130, false) } else { (124, true) })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn both_output_streams_share_one_limit() {
+        let target = sh_target(
+            "head -c 3000000 /dev/zero; head -c 3000000 /dev/zero >&2",
+            15,
+        );
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        let (_tx, rx) = watch::channel(false);
+        run_whitelisted_cmd(
+            &target,
+            &[],
+            &test_ctx(),
+            &[],
+            &[],
+            &mut tokio::io::empty(),
+            writer.clone(),
+            rx,
+            false,
+        )
+        .await
+        .unwrap();
+        let bytes = writer.lock().await;
+        let mut reader = &bytes[..];
+        let (mut out, mut err) = (0, 0);
+        loop {
+            match read_json_line::<_, RunServerMsg>(&mut reader)
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                RunServerMsg::Stdout { data } => out += b64_decode(&data).unwrap().len(),
+                RunServerMsg::Stderr { data } => err += b64_decode(&data).unwrap().len(),
+                RunServerMsg::Exit {
+                    code, truncated, ..
+                } => {
+                    assert_eq!(code, 0);
+                    assert!(truncated);
+                    break;
+                }
+            }
+        }
+        assert!(out > 0 && err > 0);
+        assert_eq!(out + err, MAX_OUTPUT_BYTES);
     }
 
     #[tokio::test]

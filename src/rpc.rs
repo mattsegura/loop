@@ -25,14 +25,210 @@ use crate::router::{
     ResolvedRoute,
 };
 use crate::state::{
-    is_reserved_peer_name, sanitize_peer_name, validate_target_name, ExposedTarget, HookRecord,
+    is_reserved_peer_name, sanitize_peer_name, validate_target_name, Execution, HookRecord,
     HookStage, PeerRecord, PeerStatus, DEFAULT_CMD_TIMEOUT_SECS, MAX_CMD_TIMEOUT_SECS,
 };
 use crate::transport::{parse_endpoint_id, HEADER_READ_TIMEOUT};
 use crate::whitelist::validate_tcp_addr;
 
+async fn replace_capability(
+    shared: &SharedDaemon,
+    name: String,
+    target: Option<crate::capability::Capability>,
+) -> DaemonReply {
+    let summary = target.as_ref().map(target_to_summary);
+    let changed = shared
+        .store
+        .update(|st| {
+            if let Some((owner, _)) = st
+                .extensions
+                .iter()
+                .find(|(_, ext)| ext.targets.contains(&name))
+            {
+                return Err(anyhow!(
+                    "Target {name} belongs to {owner}. Use loop extension update or remove."
+                ));
+            }
+            if let Some(target) = target {
+                anyhow::ensure!(
+                    !st.disabled_targets.contains_key(&name),
+                    "Target {name} is disabled. Enable or remove it first."
+                );
+                st.targets.insert(name.clone(), target);
+            } else if st.targets.remove(&name).is_none()
+                && st.disabled_targets.remove(&name).is_none()
+            {
+                return Err(anyhow!("Target {name} is not exposed"));
+            }
+            let ids = crate::network::forget_target(st, &name);
+            crate::network::refresh_personal(st);
+            Ok(ids)
+        })
+        .await;
+    match changed {
+        Err(err) => DaemonReply::err(err.to_string()),
+        Ok(ids) => {
+            for id in ids {
+                shared.transport.disconnect_peer_immediately(&id).await;
+            }
+            match summary {
+                Some(target) => {
+                    DaemonReply::ok(DaemonData::Target(TargetReply { ok: true, target }))
+                }
+                None => DaemonReply::ok(DaemonData::Removed(RemovedReply {
+                    ok: true,
+                    removed: name,
+                })),
+            }
+        }
+    }
+}
+
+pub(crate) async fn delegation_route(
+    shared: &SharedDaemon,
+    recipient: &str,
+    from: &str,
+    cwd: Option<&str>,
+) -> anyhow::Result<(PeerRecord, String, String)> {
+    let (provider, _) = from
+        .split_once('/')
+        .ok_or_else(|| anyhow!("Specify a remote provider/capability"))?;
+    let scope = load_scope_for_cwd(cwd, false).await?;
+    let ResolvedRoute::Remote { peer, target_name } = resolve_route(
+        &shared.store,
+        &shared.transport.endpoint_id(),
+        from,
+        scope.as_ref(),
+    )
+    .await?
+    else {
+        return Err(anyhow!("Specify a remote provider/capability"));
+    };
+    let recipient = match parse_endpoint_id(recipient) {
+        Ok(id) => id.to_string(),
+        Err(_) => shared.store.read(|st| st.find_peer_id(recipient)).await?,
+    };
+    if let Ok(pinned) = parse_endpoint_id(provider) {
+        anyhow::ensure!(
+            peer.endpoint_id == pinned.to_string(),
+            "Provider identity changed"
+        );
+    }
+    Ok((peer, target_name, recipient))
+}
+
+async fn delegate(
+    shared: &SharedDaemon,
+    recipient: String,
+    from: String,
+    uses: u32,
+    ttl_secs: Option<u64>,
+    cwd: Option<String>,
+) -> anyhow::Result<DaemonData> {
+    let (peer, target_name, recipient) =
+        delegation_route(shared, &recipient, &from, cwd.as_deref()).await?;
+    let (conn, mut send, recv, new) = shared
+        .transport
+        .open_peer_stream(&peer.endpoint_id, &peer.addrs, peer.relay_url.as_deref())
+        .await?;
+    if new {
+        spawn_outbound_acceptor(shared, conn);
+    }
+    write_json_line(
+        &mut send,
+        &PeerRequest::Delegate {
+            recipient: recipient.clone(),
+            target: target_name,
+            uses,
+            ttl_secs,
+        },
+    )
+    .await?;
+    send.finish()?;
+    let reply = tokio::time::timeout(
+        HEADER_READ_TIMEOUT,
+        read_json_line::<_, PeerResponse>(&mut BufReader::new(recv)),
+    )
+    .await??;
+    let Some(PeerResponse::Delegated { result }) = reply else {
+        return Err(anyhow!(
+            "No delegation reply. Check provider access before retrying."
+        ));
+    };
+    let grant = result.map_err(anyhow::Error::msg)?;
+    Ok(DaemonData::Report {
+        report: serde_json::json!({"target":from,"recipient":recipient,"grant":grant}),
+    })
+}
+
 pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -> DaemonReply {
     match req {
+        DaemonRequest::Outbox { action } => match crate::outbox::local(&shared, action).await {
+            Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
+            Err(e) => DaemonReply::err(e.to_string()),
+        },
+        DaemonRequest::PinnedRequests {
+            expected_endpoint,
+            action,
+        } => {
+            use crate::requests::{Action, Query};
+            if expected_endpoint != shared.transport.endpoint_id() {
+                return DaemonReply::err("Configured Loop identity changed".to_string());
+            }
+            let Action::Remote {
+                ref peer,
+                ref query,
+                ..
+            } = action
+            else {
+                return DaemonReply::err("Expected a remote request".to_string());
+            };
+            if !matches!(
+                query,
+                Query::List
+                    | Query::AskPerson { .. }
+                    | Query::PersonStatus { .. }
+                    | Query::CancelPerson { .. }
+            ) || !parse_endpoint_id(peer).is_ok_and(|id| id.to_string() == *peer)
+            {
+                return DaemonReply::err(
+                    "Use a full recipient endpoint and a person request".to_string(),
+                );
+            }
+            match crate::requests::local(&shared, action).await {
+                Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
+                Err(e) => DaemonReply::err(e.to_string()),
+            }
+        }
+        DaemonRequest::Requests { action } => match crate::requests::local(&shared, action).await {
+            Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
+            Err(e) => DaemonReply::err(e.to_string()),
+        },
+        DaemonRequest::Profile => DaemonReply::ok(DaemonData::Report {
+            report: crate::contract::profile(),
+        }),
+        DaemonRequest::Invoke { request } => {
+            match crate::contract::invoke(&shared, *request).await {
+                Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
+                Err(e) => DaemonReply::err(e.to_string()),
+            }
+        }
+        DaemonRequest::Delegate {
+            recipient,
+            from,
+            uses,
+            ttl_secs,
+            cwd,
+        } => match delegate(&shared, recipient, from, uses, ttl_secs, cwd).await {
+            Ok(data) => DaemonReply::ok(data),
+            Err(e) => DaemonReply::err(e.to_string()),
+        },
+        DaemonRequest::Extension { action } => {
+            match crate::extensions::handle(&shared, action).await {
+                Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
+                Err(e) => DaemonReply::err(format!("{e:#}")),
+            }
+        }
         DaemonRequest::Management { action } => {
             match crate::management::handle(&shared, action).await {
                 Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
@@ -57,6 +253,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             let reply = shared
                 .store
                 .read(|st| StatusReply {
+                    build: Some(crate::protocol::BuildInfo::current()),
                     ok: true,
                     name: st.name.clone(),
                     device_id: short_device_id(&ep_id),
@@ -93,6 +290,11 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             max_uses,
             auto_allow,
         } => {
+            if auto_allow {
+                return DaemonReply::err(
+                    "Invitations only pair. Give exact targets after pairing.",
+                );
+            }
             let code = match generate_invite_code() {
                 Ok(c) => c,
                 Err(e) => return DaemonReply::err(e.to_string()),
@@ -127,6 +329,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             match encode_ticket(&ticket) {
                 Ok(encoded) => DaemonReply::ok(DaemonData::Invite(InviteReply {
                     ok: true,
+                    join_link: Some(format!("loopconnect://join/#{encoded}")),
                     join_command: format!("loop join {encoded}"),
                     ticket: encoded,
                     expires_at: rec.expires_at,
@@ -245,16 +448,10 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                         .store
                         .update(|st| {
                             let existing = st.peers.get(&peer_ep).cloned();
-                            let (inbound_status, allow_targets, full_access, final_name) =
-                                match existing {
-                                    Some(prev) => (
-                                        prev.status,
-                                        prev.allow_targets,
-                                        prev.full_access,
-                                        prev.name,
-                                    ),
-                                    None => (PeerStatus::Denied, None, false, preferred_label),
-                                };
+                            let (inbound_status, grants, final_name) = match existing {
+                                Some(prev) => (prev.status, prev.grants, prev.name),
+                                None => (PeerStatus::Denied, Default::default(), preferred_label),
+                            };
                             st.peers.insert(
                                 peer_ep.clone(),
                                 PeerRecord {
@@ -262,8 +459,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                                     name: final_name.clone(),
                                     status: inbound_status,
                                     outbound: true,
-                                    allow_targets,
-                                    full_access,
+                                    grants,
                                     addrs: parsed.addrs,
                                     relay_url: parsed.relay_url,
                                     updated_at: now_unix_secs(),
@@ -298,19 +494,13 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
         }
 
         DaemonRequest::Peers { metrics } => {
+            let local_agents = crate::identity::local_agent_endpoints(shared.store.data_dir());
             let list = shared
                 .store
                 .read(|st| {
                     st.peers
                         .values()
-                        .map(|p| {
-                            peer_to_summary(
-                                p,
-                                st.network
-                                    .as_ref()
-                                    .is_some_and(|n| n.managed.contains(&p.endpoint_id)),
-                            )
-                        })
+                        .map(|p| peer_to_summary(p, st.network.as_ref(), &local_agents))
                         .collect::<Vec<_>>()
                 })
                 .await;
@@ -325,67 +515,148 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             }))
         }
 
-        DaemonRequest::Allow { peer, only, all } => {
+        DaemonRequest::Allow {
+            peer,
+            only,
+            all,
+            ttl_secs,
+            max_uses,
+            approval_required,
+            reviewed_epoch,
+            delegatable,
+            keep,
+        } => {
+            if delegatable && all {
+                return DaemonReply::err("Delegation requires --only");
+            }
+            if keep && all {
+                return DaemonReply::err("Use --keep with --only");
+            }
+            if ttl_secs == Some(0) || max_uses == Some(0) {
+                return DaemonReply::err("Grant limits must be positive");
+            }
             if all && only.is_some() {
                 return DaemonReply::err("Cannot combine --all and --only on `loop allow`.");
             }
-            let cleaned_only = if let Some(patterns) = only {
-                let clean: Vec<String> = patterns
-                    .into_iter()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if clean.is_empty() {
-                    return DaemonReply::err(
-                        "--only requires at least one non-empty target pattern.",
-                    );
-                }
-                Some(clean)
-            } else {
-                None
-            };
-
+            let local_agents = crate::identity::local_agent_endpoints(shared.store.data_dir());
             let res = shared
                 .store
                 .update(|st| {
                     let ep_id = st.find_peer_id(&peer)?;
-                    let rec = st.peers.get_mut(&ep_id).unwrap();
-                    if st
-                        .network
-                        .as_ref()
-                        .is_some_and(|n| n.managed.contains(&ep_id))
-                        && !all
-                        && cleaned_only.is_none()
-                    {
+                    if reviewed_epoch.is_some_and(|epoch| epoch != shared.store.epoch()) {
                         return Err(anyhow!(
-                            "Peer \"{}\" is network-managed; specify --only <targets> or --all to set an individual override.",
-                            rec.name
+                            "Configuration changed. Request a fresh grant review."
                         ));
                     }
-                    // Explicit per-device grants override the shared network policy.
-                    if let Some(net) = &mut st.network {
-                        if net.managed.remove(&ep_id) {
-                            rec.allow_targets = None;
+                    let mut names = if all {
+                        st.targets.keys().cloned().collect::<Vec<_>>()
+                    } else {
+                        only.ok_or_else(|| {
+                            anyhow!("Use --only with exact existing names. Pairing grants nothing.")
+                        })?
+                    };
+                    if names.is_empty() {
+                        return Err(anyhow!("Select at least one existing target"));
+                    }
+                    let mut bind_expiry = None;
+                    for name in &names {
+                        if let Some(rule) =
+                            st.check_capability(&shared.transport.endpoint_id(), name)?
+                        {
+                            if all || ttl_secs.is_none() || max_uses.is_none() {
+                                return Err(anyhow!(
+                                    "Bound Dial requires --only, --ttl-secs and --max-uses"
+                                ));
+                            }
+                            bind_expiry =
+                                Some(rule.expires_at.min(bind_expiry.unwrap_or(u64::MAX)));
+                        }
+                        let target = st
+                            .targets
+                            .get(name)
+                            .ok_or_else(|| anyhow!("Only exact existing targets can be given"))?;
+                        if target.metadata.class.is_some()
+                            && st.binding(&shared.transport.endpoint_id(), name)?.is_none()
+                        {
+                            return Err(anyhow!(
+                                "Bind the resource before granting a versioned capability"
+                            ));
+                        }
+                        if !all && target.execution.requires_full_access() {
+                            return Err(anyhow!("Shell requires explicit trusted --all access"));
                         }
                     }
+                    names.sort();
+                    names.dedup();
+                    if let Some(net) = &mut st.network {
+                        net.managed.remove(&ep_id);
+                    }
+                    let rec = st.peers.get_mut(&ep_id).unwrap();
+                    let expires_at = ttl_secs
+                        .map(|secs| {
+                            now_unix_secs()
+                                .checked_add(secs)
+                                .ok_or_else(|| anyhow!("Expiry overflow"))
+                        })
+                        .transpose()?;
+                    if bind_expiry.is_some_and(|end| expires_at.is_none_or(|t| t > end)) {
+                        return Err(anyhow!(
+                            "Dial cannot outlive Bind. Choose a shorter lifetime."
+                        ));
+                    }
+                    let issuance = if delegatable || max_uses.is_some() || approval_required {
+                        Some(crate::identity::hex_encode(
+                            &crate::identity::random_bytes::<16>()?,
+                        ))
+                    } else {
+                        None
+                    };
+                    let narrowed = rec.grants.keys().any(|n| {
+                        if names.contains(n) {
+                            expires_at.is_some() || max_uses.is_some() || approval_required
+                        } else {
+                            !keep
+                        }
+                    });
                     rec.status = PeerStatus::Allowed;
-                    if all {
-                        rec.allow_targets = None;
-                        rec.full_access = true;
-                    } else if let Some(clean) = cleaned_only {
-                        rec.allow_targets = Some(clean);
-                        rec.full_access = false;
+                    if !keep {
+                        rec.grants.clear();
+                    }
+                    for name in names {
+                        let shell = st.targets[&name].execution.requires_full_access();
+                        rec.grants.insert(
+                            name,
+                            crate::state::Grant {
+                                issuance: issuance.clone(),
+                                paused_remaining: None,
+                                delegatable,
+                                parent: None,
+                                shell,
+                                remaining: max_uses,
+                                expires_at,
+                                approval_required,
+                            },
+                        );
                     }
                     rec.updated_at = now_unix_secs();
-                    Ok(peer_to_summary(rec, false))
+                    let summary = peer_to_summary(rec, st.network.as_ref(), &local_agents);
+                    Ok((ep_id, narrowed, summary, st.prune_delegations()))
                 })
                 .await;
 
             match res {
-                Ok(summary) => DaemonReply::ok(DaemonData::Allow(AllowReply {
-                    ok: true,
-                    peer: summary,
-                })),
+                Ok((ep_id, narrowed, summary, children)) => {
+                    for id in children {
+                        shared.transport.disconnect_peer_immediately(&id).await;
+                    }
+                    if narrowed {
+                        shared.transport.disconnect_peer_immediately(&ep_id).await;
+                    }
+                    DaemonReply::ok(DaemonData::Allow(AllowReply {
+                        ok: true,
+                        peer: summary,
+                    }))
+                }
                 Err(e) => DaemonReply::err(e.to_string()),
             }
         }
@@ -405,15 +676,19 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                         .ok_or_else(|| anyhow!("Peer \"{peer}\" not found"))?;
                     rec.status = PeerStatus::Revoked;
                     rec.outbound = false;
-                    rec.allow_targets = None;
-                    rec.full_access = false;
+                    rec.grants.clear();
                     rec.updated_at = now_unix_secs();
-                    Ok(())
+                    Ok(st.prune_delegations())
                 })
                 .await;
 
             shared.transport.disconnect_peer_immediately(&ep_id).await;
 
+            if let Ok(children) = &save_res {
+                for id in children {
+                    shared.transport.disconnect_peer_immediately(id).await;
+                }
+            }
             if let Err(e) = save_res {
                 return DaemonReply::err(format!(
                     "Disconnected active sessions, but failed to persist revoke: {e}"
@@ -437,6 +712,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             env_allow,
             timeout_secs,
             description,
+            share_mode,
         } => {
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
@@ -458,7 +734,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             {
                 return DaemonReply::err("Target configuration contains invalid characters.");
             }
-            let target = ExposedTarget::Cmd {
+            let target = Execution::Cmd {
                 name: clean_name.clone(),
                 program: prog,
                 fixed_args,
@@ -473,22 +749,12 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 },
                 description,
             };
-            let summary = target_to_summary(&target);
-            match shared
-                .store
-                .update(|st| {
-                    crate::network::forget_target(st, &clean_name);
-                    st.targets.insert(clean_name, target);
-                    Ok(())
-                })
-                .await
+            let cap = match crate::capability::Capability::from(target).with_share_mode(share_mode)
             {
-                Ok(()) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                })),
-                Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
-            }
+                Ok(c) => c,
+                Err(e) => return DaemonReply::err(e.to_string()),
+            };
+            replace_capability(&shared, clean_name, Some(cap)).await
         }
 
         DaemonRequest::ExposeTcp {
@@ -496,6 +762,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             addr,
             allow_non_loopback,
             description,
+            share_mode,
         } => {
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
@@ -505,33 +772,24 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 Ok(a) => a,
                 Err(e) => return DaemonReply::err(e.to_string()),
             };
-            let target = ExposedTarget::Tcp {
+            let target = Execution::Tcp {
                 name: clean_name.clone(),
                 addr: valid_addr,
                 description,
             };
-            let summary = target_to_summary(&target);
-            match shared
-                .store
-                .update(|st| {
-                    crate::network::forget_target(st, &clean_name);
-                    st.targets.insert(clean_name, target);
-                    Ok(())
-                })
-                .await
+            let cap = match crate::capability::Capability::from(target).with_share_mode(share_mode)
             {
-                Ok(()) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                })),
-                Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
-            }
+                Ok(c) => c,
+                Err(e) => return DaemonReply::err(e.to_string()),
+            };
+            replace_capability(&shared, clean_name, Some(cap)).await
         }
 
         DaemonRequest::ExposeUnix {
             name,
             path,
             description,
+            share_mode,
         } => {
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
@@ -541,27 +799,17 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             if p.is_empty() || p.contains('\0') || !Path::new(&p).is_absolute() {
                 return DaemonReply::err("Unix socket path must be an absolute path.");
             }
-            let target = ExposedTarget::Unix {
+            let target = Execution::Unix {
                 name: clean_name.clone(),
                 path: p,
                 description,
             };
-            let summary = target_to_summary(&target);
-            match shared
-                .store
-                .update(|st| {
-                    crate::network::forget_target(st, &clean_name);
-                    st.targets.insert(clean_name, target);
-                    Ok(())
-                })
-                .await
+            let cap = match crate::capability::Capability::from(target).with_share_mode(share_mode)
             {
-                Ok(()) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                })),
-                Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
-            }
+                Ok(c) => c,
+                Err(e) => return DaemonReply::err(e.to_string()),
+            };
+            replace_capability(&shared, clean_name, Some(cap)).await
         }
 
         DaemonRequest::ExposePipe {
@@ -571,6 +819,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             cwd,
             env_allow,
             description,
+            share_mode,
         } => {
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
@@ -588,7 +837,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             {
                 return DaemonReply::err("Target configuration contains invalid characters.");
             }
-            let target = ExposedTarget::Pipe {
+            let target = Execution::Pipe {
                 name: clean_name.clone(),
                 program: prog,
                 fixed_args,
@@ -596,22 +845,12 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 env_allow,
                 description,
             };
-            let summary = target_to_summary(&target);
-            match shared
-                .store
-                .update(|st| {
-                    crate::network::forget_target(st, &clean_name);
-                    st.targets.insert(clean_name, target);
-                    Ok(())
-                })
-                .await
+            let cap = match crate::capability::Capability::from(target).with_share_mode(share_mode)
             {
-                Ok(()) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                })),
-                Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
-            }
+                Ok(c) => c,
+                Err(e) => return DaemonReply::err(e.to_string()),
+            };
+            replace_capability(&shared, clean_name, Some(cap)).await
         }
 
         DaemonRequest::ExposeShell {
@@ -627,7 +866,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             if cwd.as_deref().is_some_and(|d| d.contains('\0')) {
                 return DaemonReply::err("Shell cwd contains a NUL byte.");
             }
-            let target = ExposedTarget::Shell {
+            let target = Execution::Shell {
                 name: clean_name.clone(),
                 cwd,
                 timeout_secs: if timeout_secs == 0 {
@@ -637,59 +876,29 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 },
                 description,
             };
-            let summary = target_to_summary(&target);
-            match shared
-                .store
-                .update(|st| {
-                    crate::network::forget_target(st, &clean_name);
-                    st.targets.insert(clean_name, target);
-                    Ok(())
-                })
-                .await
-            {
-                Ok(()) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                })),
-                Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
-            }
+            let cap = crate::capability::Capability::from(target);
+            replace_capability(&shared, clean_name, Some(cap)).await
         }
 
         DaemonRequest::Unexpose { name } => {
             let key = name.trim().to_lowercase();
-            match shared
-                .store
-                .update(|st| {
-                    crate::network::forget_target(st, &key);
-                    if st.targets.remove(&key).is_none() {
-                        return Err(anyhow!("Target \"{key}\" is not exposed."));
-                    }
-                    Ok(())
-                })
-                .await
-            {
-                Ok(()) => DaemonReply::ok(DaemonData::Removed(RemovedReply {
-                    ok: true,
-                    removed: key,
-                })),
-                Err(e) => DaemonReply::err(e.to_string()),
-            }
+            replace_capability(&shared, key, None).await
         }
 
         DaemonRequest::Targets => {
-            let list = shared
+            let reply = shared
                 .store
-                .read(|st| {
-                    st.targets
+                .read(|st| TargetsReply {
+                    ok: true,
+                    state_revision: Some(shared.store.epoch()),
+                    targets: st
+                        .targets
                         .values()
-                        .map(|t| crate::capability::summary(st, t))
-                        .collect()
+                        .map(crate::router::target_to_summary)
+                        .collect(),
                 })
                 .await;
-            DaemonReply::ok(DaemonData::Targets(TargetsReply {
-                ok: true,
-                targets: list,
-            }))
+            DaemonReply::ok(DaemonData::Targets(reply))
         }
 
         DaemonRequest::HookAdd {
@@ -832,12 +1041,10 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             let ep_id = shared.transport.endpoint_id();
             match resolve_route(&shared.store, &ep_id, &target, scope.as_ref()).await {
                 Ok(ResolvedRoute::Local { target }) => match target {
-                    ExposedTarget::Tcp { .. }
-                    | ExposedTarget::Unix { .. }
-                    | ExposedTarget::Pipe { .. } => {
+                    Execution::Tcp { .. } | Execution::Unix { .. } | Execution::Pipe { .. } => {
                         DaemonReply::ok(DaemonData::TunnelReady(TunnelReadyReply { ok: true }))
                     }
-                    ExposedTarget::Cmd { name, .. } | ExposedTarget::Shell { name, .. } => {
+                    Execution::Cmd { name, .. } | Execution::Shell { name, .. } => {
                         DaemonReply::err(format!(
                             "Target \"{name}\" is a command target; use `loop run` instead."
                         ))

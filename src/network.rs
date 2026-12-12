@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::BufReader;
 use tokio::time::timeout;
 
+use crate::binding::{namespace, validate_resource, Binding, Bindings};
 use crate::daemon::{spawn_outbound_acceptor, SharedDaemon};
 use crate::identity::{
     decode_ticket, encode_ticket, hex_encode, now_unix_secs, random_bytes, sha256_hex,
@@ -23,6 +24,80 @@ use crate::state::{sanitize_peer_name, validate_target_name, NodeState, PeerReco
 use crate::transport::parse_endpoint_id;
 
 const PREFIX: &str = "loopnet1_";
+pub const INVITE_LINK: &str = "loopconnect://network/#";
+// Part of the hashed, single-use code. Changing a legacy ticket's display
+// fields cannot turn it into an invitation to share this device's tools.
+const PERSONAL_CODE: &str = "personal-";
+const DIRECTORY_CODE: &str = "directory-";
+
+/// Relationship to this device, independent of the grant for any particular tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoopSide {
+    YourLoop,
+    YourAgent,
+    #[default]
+    OtherLoop,
+}
+
+impl LoopSide {
+    pub(crate) fn for_peer(
+        network: Option<&Network>,
+        endpoint: &str,
+        local_agents: &BTreeSet<String>,
+    ) -> Self {
+        if network.is_some_and(|network| network.is_personal_member(endpoint)) {
+            Self::YourLoop
+        } else if local_agents.contains(endpoint) {
+            Self::YourAgent
+        } else {
+            Self::OtherLoop
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::YourLoop => "Your Loop",
+            Self::YourAgent => "Your Agents",
+            Self::OtherLoop => "Other Loop",
+        }
+    }
+}
+
+// Keep the ticket in a fragment so the installer host never receives it.
+fn installer_link(site: &str, ticket: &str) -> Option<String> {
+    let mut url = url::Url::parse(site).ok()?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.set_fragment(Some(&format!("network/{ticket}")));
+    Some(url.to_string())
+}
+
+pub fn invite_link(ticket: &str) -> String {
+    std::env::var("LOOP_CONNECT_SITE")
+        .ok()
+        .and_then(|site| installer_link(&site, ticket))
+        .unwrap_or_else(|| format!("{INVITE_LINK}{ticket}"))
+}
+
+pub fn invite_ticket(input: &str) -> &str {
+    if let Some(raw) = input.strip_prefix(INVITE_LINK) {
+        return raw;
+    }
+    if input.starts_with("https://") {
+        if let Some((_, raw)) = input.split_once("#network/") {
+            return raw;
+        }
+    }
+    input
+}
 // Bound work in flight, independent of how many members are enrolled.
 const SYNC_CONCURRENCY: usize = 16;
 // A signed roster travels in both NetworkReply and NetworkSync. Leave room for
@@ -32,12 +107,38 @@ const SYNC_ENVELOPE_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    /// Local identity and owner-signed display name. Never grants access.
+    Home {
+        request: crate::home::Request,
+    },
     Create,
-    Invite { name: String },
-    Join { ticket: String },
-    Share { targets: Vec<String> },
-    Remove { peer: String },
-    Transfer { peer: String },
+    CreateManual,
+    Personal,
+    Bind {
+        resource: String,
+        peer: String,
+        ttl_secs: u64,
+    },
+    Unbind {
+        resource: String,
+    },
+    Invite {
+        name: String,
+        #[serde(default)]
+        directory: bool,
+    },
+    Join {
+        ticket: String,
+    },
+    Share {
+        targets: Vec<String>,
+    },
+    Remove {
+        peer: String,
+    },
+    Transfer {
+        peer: String,
+    },
     Leave,
     Recover,
     Status,
@@ -52,11 +153,17 @@ pub struct Status {
     pub members: BTreeMap<String, String>,
     pub shared: Vec<String>,
     #[serde(default)]
+    pub personal: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: Bindings,
+    #[serde(default)]
     pub pending: Vec<String>,
     #[serde(default)]
     pub individual: Vec<String>,
     #[serde(default)]
     pub pending_removals: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub directory_members: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -94,6 +201,8 @@ impl Contact {
 struct Device {
     name: String,
     contact: Contact,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +232,8 @@ struct Roster {
     owner: String,
     revision: u64,
     members: BTreeMap<String, Device>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bindings: Bindings,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     departed: BTreeSet<String>,
 }
@@ -154,6 +265,23 @@ impl Roster {
 }
 
 impl SignedRoster {
+    /// The first signer and random generation remain stable across signed
+    /// transfers. A new member must validate the *entire* chain before using
+    /// the first signer's name, not just the latest roster signature.
+    fn home_id(&self) -> Result<String> {
+        let r = &self.roster;
+        let origin = r.transfers.first().map_or(&r.owner, |t| &t.from);
+        if !r.transfers.is_empty() {
+            self.successor(&Roster {
+                owner: origin.clone(),
+                revision: 0,
+                transfers: vec![],
+                ..r.clone()
+            })?;
+        }
+        crate::operations::digest(&("loop/home/network/v1", origin, &r.generation))
+    }
+
     fn successor(&self, previous: &Roster) -> Result<()> {
         let r = &self.roster;
         ensure!(
@@ -238,6 +366,11 @@ pub struct Network {
     // These fields are local only. Explicit grants always take precedence.
     pub(crate) managed: BTreeSet<String>,
     shared: Vec<String>,
+    // Local only. Never let a roster sync change an existing sharing policy.
+    #[serde(default)]
+    personal: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_external: bool,
     invites: BTreeMap<String, (String, u64)>,
     #[serde(default)]
     confirmed: BTreeSet<String>,
@@ -245,17 +378,139 @@ pub struct Network {
     removals: BTreeMap<String, (u64, u64)>,
 }
 
-// Replacing the command behind an advertised name requires a fresh opt-in.
-pub(crate) fn forget_target(st: &mut NodeState, name: &str) {
-    st.capabilities.remove(name);
-    if let Some(net) = &mut st.network {
-        net.shared.retain(|target| target != name);
-        for id in &net.managed {
-            if let Some(targets) = st.peers.get_mut(id).and_then(|p| p.allow_targets.as_mut()) {
-                targets.retain(|target| target != name);
+impl Network {
+    pub(crate) fn shares_automatically(&self, target: &crate::capability::Capability) -> bool {
+        self.personal
+            && !self.local_external
+            && target.effective_share_mode() == crate::capability::ShareMode::Personal
+            && target.can_share_personally()
+            && !self
+                .bindings()
+                .contains_key(namespace(target.execution.name()))
+            && !self.bindings().contains_key(namespace(&target.metadata.id))
+    }
+
+    pub(crate) fn is_personal_member(&self, id: &str) -> bool {
+        !self.local_external
+            && self
+                .signed
+                .roster
+                .members
+                .get(id)
+                .is_some_and(|d| !d.external)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn member(&self, id: &str) -> bool {
+        self.signed.roster.members.contains_key(id)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn private_owner_binding(&self, name: &str) -> Option<u64> {
+        let b = self.bindings().get(namespace(name))?;
+        (self.shared.is_empty() && b.provider.as_ref() == Some(&self.signed.roster.owner))
+            .then_some(b.expires_at)
+    }
+
+    pub(crate) fn bindings(&self) -> &Bindings {
+        &self.signed.roster.bindings
+    }
+
+    pub(crate) fn generation(&self) -> &str {
+        &self.signed.roster.generation
+    }
+
+    pub(crate) fn forget_namespace(&mut self, resource: &str) {
+        self.shared.retain(|name| namespace(name) != resource);
+    }
+}
+
+// Materialize ordinary grants, so discovery, calls, tunnels, access reports
+// and revocation all continue through the same authorization checks.
+pub(crate) fn refresh_personal(st: &mut NodeState) {
+    let Some(net) = st
+        .network
+        .as_mut()
+        .filter(|n| n.personal && !n.local_external)
+    else {
+        return;
+    };
+    let explicit: BTreeSet<_> = st
+        .extensions
+        .values()
+        .filter(|package| package.require_review)
+        .flat_map(|package| package.targets.iter())
+        .collect();
+    net.shared = st
+        .targets
+        .iter()
+        .filter(|(name, target)| !explicit.contains(*name) && net.shares_automatically(target))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for id in &net.managed {
+        if let Some(peer) = st
+            .peers
+            .get_mut(id)
+            .filter(|p| p.status == PeerStatus::Allowed)
+        {
+            for name in &net.shared {
+                // Do not replace a separate, limited delegation.
+                peer.grants.entry(name.clone()).or_default();
             }
         }
     }
+}
+
+fn set_personal(st: &mut NodeState, personal: bool) -> Result<()> {
+    let net = st.network.as_mut().context("Not in a network")?;
+    if personal {
+        ensure!(
+            !net.local_external,
+            "Directory-only members cannot enable personal sharing"
+        );
+    }
+    if net.personal != personal {
+        // A ticket issued with different sharing terms must not enroll later.
+        net.invites.clear();
+        net.personal = personal;
+    }
+    refresh_personal(st);
+    Ok(())
+}
+
+// Switching one tool to manual removes its automatic network grant on managed
+// devices while preserving explicit individual grants and active delegations.
+pub(crate) fn forget_managed_target(st: &mut NodeState, name: &str) -> Vec<String> {
+    let Some(net) = &mut st.network else {
+        return vec![];
+    };
+    net.shared.retain(|target| target != name);
+    let mut disconnected = Vec::new();
+    for id in &net.managed {
+        if let Some(peer) = st.peers.get_mut(id) {
+            if peer
+                .grants
+                .get(name)
+                .is_some_and(|grant| grant.parent.is_none())
+            {
+                peer.grants.remove(name);
+                disconnected.push(id.clone());
+            }
+        }
+    }
+    disconnected
+}
+
+// Replacements always drop stale grants. Personal devices receive a fresh
+// grant only when the replacement is itself eligible for automatic sharing.
+pub(crate) fn forget_target(st: &mut NodeState, name: &str) -> Vec<String> {
+    if let Some(net) = &mut st.network {
+        net.shared.retain(|target| target != name);
+    }
+    st.peers
+        .iter_mut()
+        .filter_map(|(id, p)| p.grants.remove(name).map(|_| id.clone()))
+        .collect()
 }
 
 fn network(st: &NodeState) -> Result<&Network> {
@@ -274,8 +529,7 @@ fn revoke(st: &mut NodeState, id: &str) {
     if let Some(p) = st.peers.get_mut(id) {
         p.status = PeerStatus::Revoked;
         p.outbound = false;
-        p.allow_targets = None;
-        p.full_access = false;
+        p.grants.clear();
         p.updated_at = now_unix_secs();
     }
 }
@@ -289,9 +543,7 @@ fn refresh_roster_contacts(st: &NodeState, r: &mut Roster, me: &str, my_contact:
             continue;
         }
         if let Some(p) = st.peers.get(id) {
-            if p.status != PeerStatus::Revoked
-                && (!p.addrs.is_empty() || p.relay_url.is_some())
-            {
+            if p.status != PeerStatus::Revoked && (!p.addrs.is_empty() || p.relay_url.is_some()) {
                 let contact = Contact {
                     addrs: p.addrs.clone(),
                     relay: p.relay_url.clone(),
@@ -304,9 +556,98 @@ fn refresh_roster_contacts(st: &NodeState, r: &mut Roster, me: &str, my_contact:
     }
 }
 
+// An offline recovery lease can replace a lost signer with a surviving
+// member. No signature from the missing key is required. The new signer
+// must prove possession, preserve the generation and advance the revision.
+fn transition(
+    signed: &SignedRoster,
+    old: &Roster,
+    cert: Option<&crate::owner::Certificate>,
+) -> Result<()> {
+    if let Some(cert) = cert {
+        let r = &signed.roster;
+        cert.admit(&r.owner)?;
+        if let Some(next) = cert.successor(&old.owner) {
+            ensure!(
+                r.owner == next
+                    && old.members.contains_key(next)
+                    && r.generation == old.generation
+                    && r.revision > old.revision
+                    && !r.members.contains_key(&old.owner)
+                    && serde_json::to_vec(&r.transfers)? == serde_json::to_vec(&old.transfers)?,
+                "Unexpected recovery transition"
+            );
+            parse_endpoint_id(next)?
+                .verify(&r.message()?, &signed.signature)
+                .map_err(|_| anyhow!("Invalid recovery signer"))?;
+            return Ok(());
+        }
+        for t in r.transfers.iter().skip(old.transfers.len()) {
+            cert.admit(&t.from)?;
+            cert.admit(&t.to)?;
+        }
+    }
+    signed.successor(old)
+}
+
+pub(crate) fn apply_owner(
+    st: &mut NodeState,
+    key: &SecretKey,
+    cert: &crate::owner::Certificate,
+) -> Result<bool> {
+    let mut changed = false;
+    for id in cert.revoked() {
+        if st
+            .peers
+            .get(id)
+            .is_some_and(|p| p.status != PeerStatus::Revoked || p.outbound || !p.grants.is_empty())
+        {
+            revoke(st, id);
+            changed = true;
+        }
+    }
+    changed |= !st.prune_delegations().is_empty();
+    let me = key.public().to_string();
+    if let Some(net) = &st.network {
+        let mut r = net.signed.roster.clone();
+        if cert.successor(&r.owner) == Some(me.as_str()) {
+            ensure!(
+                r.members.contains_key(&me),
+                "Recovery requires a surviving network member"
+            );
+            r.owner = me.clone();
+            r.revision = r
+                .revision
+                .checked_add(1)
+                .context("Network revision exhausted")?;
+            r.members.retain(|id, _| !cert.revoked().contains(id));
+            for b in r.bindings.values_mut() {
+                if b.provider
+                    .as_ref()
+                    .is_some_and(|id| cert.revoked().contains(id))
+                {
+                    b.provider = None;
+                    b.revision = r.revision;
+                }
+            }
+            install_with_owner(st, &me, r.sign(key)?, Some(cert))?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 // Apply only verified, newer membership. Preserve pinned names and local overrides.
 // No automatically discovered peer can ever inherit full access.
 fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<String>> {
+    install_with_owner(st, me, signed, None)
+}
+fn install_with_owner(
+    st: &mut NodeState,
+    me: &str,
+    signed: SignedRoster,
+    cert: Option<&crate::owner::Certificate>,
+) -> Result<Vec<String>> {
     // Fail the transaction before consuming an invite or publishing an update
     // that a peer could not receive over the control protocol.
     ensure!(
@@ -316,8 +657,44 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
     );
     let mut removed = Vec::new();
     if let Some(n) = &st.network {
-        signed.successor(&n.signed.roster)?;
+        transition(&signed, &n.signed.roster, cert)?;
     }
+    let r = &signed.roster;
+    for (resource, binding) in &r.bindings {
+        validate_resource(resource)?;
+        ensure!(
+            binding.revision > 0
+                && binding.revision <= r.revision
+                && binding
+                    .provider
+                    .as_ref()
+                    .is_none_or(|id| r.members.contains_key(id)),
+            "Invalid Bind in network directory"
+        );
+    }
+    if let Some(net) = &st.network {
+        for (resource, old) in net.bindings() {
+            ensure!(
+                r.bindings
+                    .get(resource)
+                    .is_some_and(|new| new == old || new.revision > net.signed.roster.revision),
+                "A binding may only be superseded by a newer signed decision"
+            );
+        }
+    }
+    // Older daemons do not enforce reservations. Never let them load a
+    // directory containing one and silently discard that policy.
+    if !r.bindings.is_empty() {
+        st.version = st.version.max(crate::state::BOUND_STATE_VERSION);
+    }
+    let mut disconnect = Vec::new();
+    for (resource, rule) in &r.bindings {
+        if st.network.as_ref().and_then(|n| n.bindings().get(resource)) != Some(rule) {
+            // Withdrawing a resource disconnects its callers, not their membership.
+            disconnect.extend(st.withdraw_namespace(resource));
+        }
+    }
+    let me_external = signed.roster.members.get(me).is_some_and(|d| d.external);
     let mut prev_contacts: BTreeMap<String, Contact> = BTreeMap::new();
     let mut net = match st.network.take() {
         None => Network {
@@ -325,6 +702,8 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             sockets: Vec::new(),
             managed: BTreeSet::new(),
             shared: vec![],
+            personal: false,
+            local_external: me_external,
             invites: BTreeMap::new(),
             confirmed: BTreeSet::new(),
             removals: BTreeMap::new(),
@@ -354,18 +733,25 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             n
         }
     };
+    net.local_external = me_external;
+    if me_external {
+        net.personal = false;
+        net.managed.clear();
+        net.shared.clear();
+    }
     for id in &removed {
         net.managed.remove(id);
     }
     let mut pinned: BTreeSet<_> = st.peers.values().map(|p| p.name.clone()).collect();
     pinned.insert(st.name.clone());
+    // Manual shares remain snapshots. Personal grants are refreshed below.
     for (id, d) in &signed.roster.members {
         if id == me {
             continue;
         }
+        let personal_pair = !me_external && !d.external;
         if let Some(p) = st.peers.get_mut(id) {
             if p.status != PeerStatus::Revoked {
-                p.outbound = true;
                 let enrolling = matches!(p.status, PeerStatus::Denied | PeerStatus::Pending);
                 let has_contact = !d.contact.addrs.is_empty() || d.contact.relay.is_some();
                 if has_contact
@@ -376,12 +762,19 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
                     p.addrs = d.contact.addrs.clone();
                     p.relay_url = d.contact.relay.clone();
                 }
-                if enrolling {
-                    net.managed.insert(id.clone());
-                    p.status = PeerStatus::Allowed;
-                    p.allow_targets = Some(net.shared.clone());
-                    p.full_access = false;
-                    p.updated_at = now_unix_secs();
+                if personal_pair {
+                    p.outbound = true;
+                    if enrolling {
+                        net.managed.insert(id.clone());
+                        p.status = PeerStatus::Allowed;
+                        p.grants.retain(|_, grant| grant.parent.is_some());
+                        p.updated_at = now_unix_secs();
+                    }
+                } else {
+                    net.managed.remove(id);
+                    if me_external {
+                        p.outbound = true;
+                    }
                 }
             }
             continue;
@@ -393,16 +786,22 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             pinned.insert(fallback.clone());
             fallback
         };
-        net.managed.insert(id.clone());
+        let (status, outbound) = if personal_pair {
+            net.managed.insert(id.clone());
+            (PeerStatus::Allowed, true)
+        } else if me_external {
+            (PeerStatus::Denied, true)
+        } else {
+            (PeerStatus::Pending, false)
+        };
         st.peers.insert(
             id.clone(),
             PeerRecord {
                 name,
                 endpoint_id: id.clone(),
-                status: PeerStatus::Allowed,
-                outbound: true,
-                allow_targets: Some(net.shared.clone()),
-                full_access: false,
+                status,
+                outbound,
+                grants: Default::default(),
                 addrs: d.contact.addrs.clone(),
                 relay_url: d.contact.relay.clone(),
                 updated_at: now_unix_secs(),
@@ -416,7 +815,10 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
     }
     net.signed = signed;
     st.network = Some(net);
-    Ok(removed)
+    disconnect.extend(removed);
+    disconnect.extend(st.prune_delegations());
+    refresh_personal(st);
+    Ok(disconnect)
 }
 
 async fn disconnect(s: &SharedDaemon, ids: Vec<String>) {
@@ -478,9 +880,16 @@ pub(crate) async fn enroll(
             );
             ensure!(r.members.contains_key(&me), "Missing owner");
             refresh_roster_contacts(st, &mut r, &me, my_contact);
+            let external = code.starts_with(DIRECTORY_CODE);
             r.departed.remove(sender);
-            r.members
-                .insert(sender.to_string(), Device { name, contact });
+            r.members.insert(
+                sender.to_string(),
+                Device {
+                    name,
+                    contact,
+                    external,
+                },
+            );
             r.revision += 1;
             let signed = r.sign(key)?;
             install(st, &me, signed.clone())?;
@@ -507,7 +916,7 @@ pub(crate) async fn receive(
             let local = &network(st)?.signed;
             ensure!(unrevoked(st, sender), "Revoked peer");
             if signed.roster.revision > local.roster.revision {
-                signed.successor(&local.roster)?;
+                transition(&signed, &local.roster, s.transport.owner.as_ref())?;
                 signed.verify(&signed.roster.owner, &me, sender)?;
                 Ok(true)
             } else {
@@ -556,7 +965,7 @@ pub(crate) async fn receive(
                 let signature = signed.signature;
                 let removed = if signed.roster.revision > current.revision {
                     ensure!(newer, "Concurrent membership change");
-                    install(st, &me, signed)?
+                    install_with_owner(st, &me, signed, s.transport.owner.as_ref())?
                 } else {
                     vec![]
                 };
@@ -619,7 +1028,7 @@ fn detach(st: &mut NodeState) -> Vec<String> {
     let Some(n) = st.network.take() else {
         return vec![];
     };
-    let ids = n
+    let mut ids: Vec<_> = n
         .signed
         .roster
         .members
@@ -627,11 +1036,15 @@ fn detach(st: &mut NodeState) -> Vec<String> {
         .filter(|id| st.peers.contains_key(*id))
         .cloned()
         .collect();
+    for resource in n.bindings().keys() {
+        ids.extend(st.withdraw_namespace(resource));
+    }
     for id in n.managed {
         if unrevoked(st, &id) {
             st.peers.remove(&id);
         }
     }
+    ids.extend(st.prune_delegations());
     ids
 }
 
@@ -858,11 +1271,27 @@ pub(crate) async fn maintain(s: SharedDaemon) {
     }
 }
 
-async fn join(s: &SharedDaemon, ticket: String) -> Result<()> {
+pub fn is_directory_invite(t: &InviteTicket) -> bool {
+    t.code.starts_with(DIRECTORY_CODE)
+}
+
+pub fn decode_network_invite(ticket: &str) -> Result<InviteTicket> {
     let raw = ticket
         .strip_prefix(PREFIX)
         .context("Expected a loopnet1_ network invite")?;
     let t = decode_ticket(&format!("{TICKET_PREFIX}{raw}"))?;
+    let personal = t.code.starts_with(PERSONAL_CODE);
+    let directory = is_directory_invite(&t);
+    ensure!(
+        t.auto_allow == personal && !(personal && directory),
+        "Inconsistent network invitation"
+    );
+    Ok(t)
+}
+
+async fn join(s: &SharedDaemon, ticket: String) -> Result<()> {
+    let t = decode_network_invite(&ticket)?;
+    let personal = t.auto_allow && !is_directory_invite(&t);
     let me = s.transport.endpoint_id();
     ensure!(
         t.expires_at > now_unix_secs() && me != t.endpoint_id,
@@ -896,6 +1325,7 @@ async fn join(s: &SharedDaemon, ticket: String) -> Result<()> {
                 "Already enrolled or owner revoked"
             );
             install(st, &me, signed)?;
+            set_personal(st, personal)?;
             st.network.as_mut().context("Missing network")?.sockets =
                 s.transport.endpoint().bound_sockets();
             Ok(())
@@ -935,6 +1365,12 @@ pub(crate) async fn remove_member(
                 );
             }
             r.members.remove(&id).context("Not a member")?;
+            for binding in r.bindings.values_mut() {
+                if binding.provider.as_deref() == Some(&id) {
+                    binding.provider = None;
+                    binding.revision = r.revision + 1;
+                }
+            }
             if departure.is_some() {
                 r.departed.insert(id.clone());
             } else {
@@ -961,6 +1397,99 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
     let me = s.transport.endpoint_id();
     let key = s.transport.endpoint().secret_key();
     match action {
+        Action::Home { request } => {
+            return s
+                .store
+                .read(|st| {
+                    let network = st.network.as_ref().filter(|n| n.is_personal_member(&me));
+                    let id = if let Some(n) = network {
+                        // Offline recovery deliberately bypasses a lost signer's
+                        // transfer history. Its pinned root remains authoritative
+                        // across all renewals and approved recoveries.
+                        if let Some(pin) = &st.owner_pin {
+                            crate::operations::digest(&(
+                                "loop/home/enrolled/v1",
+                                pin.root(),
+                                n.generation(),
+                            ))?
+                        } else {
+                            n.signed.home_id()?
+                        }
+                    } else {
+                        crate::operations::digest(&("loop/home/device/v1", &me))?
+                    };
+                    crate::home::handle(
+                        s.store.data_dir(),
+                        request,
+                        key,
+                        format!("loop_{id}"),
+                        network.map(|n| (n.signed.roster.owner.as_str(), n.signed.roster.revision)),
+                    )
+                })
+                .await;
+        }
+        Action::Bind { .. } | Action::Unbind { .. } => {
+            let changed = s
+                .store
+                .update(|st| {
+                    let mut roster = network(st)?.signed.roster.clone();
+                    ensure!(
+                        roster.owner == me,
+                        "Only the network owner can assign a resource"
+                    );
+                    roster.revision += 1;
+                    let now = now_unix_secs();
+                    match action {
+                        Action::Bind {
+                            resource,
+                            peer,
+                            ttl_secs,
+                        } => {
+                            validate_resource(&resource)?;
+                            ensure!(ttl_secs > 0, "Bind requires a positive lifetime");
+                            let id = if peer == "local" || peer == me {
+                                me.clone()
+                            } else {
+                                st.find_peer_id(&peer)?
+                            };
+                            ensure!(
+                                roster.members.contains_key(&id) && unrevoked(st, &id),
+                                "Select an active network member"
+                            );
+                            ensure!(
+                                !roster
+                                    .bindings
+                                    .get(&resource)
+                                    .is_some_and(|r| r.provider.is_some() && r.expires_at > now),
+                                "Resource already bound. Unbind it before assigning it again."
+                            );
+                            roster.bindings.insert(
+                                resource,
+                                Binding {
+                                    provider: Some(id),
+                                    revision: roster.revision,
+                                    expires_at: now
+                                        .checked_add(ttl_secs)
+                                        .context("Bind expiry overflow")?,
+                                },
+                            );
+                        }
+                        Action::Unbind { resource } => {
+                            let rule = roster
+                                .bindings
+                                .get_mut(&resource)
+                                .context("Unknown resource")?;
+                            ensure!(rule.provider.take().is_some(), "Resource already unbound");
+                            rule.revision = roster.revision;
+                        }
+                        _ => unreachable!(),
+                    }
+                    install(st, &me, roster.sign(key)?)
+                })
+                .await?;
+            disconnect(s, changed).await;
+            schedule_sync(s, None);
+        }
         Action::Leave => {
             let (ids, owner, generation, is_owner) = s
                 .store
@@ -1021,9 +1550,9 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     ensure!(
                         me == r.owner
                             && next != me
-                            && r.members.contains_key(&next)
+                            && r.members.get(&next).is_some_and(|d| !d.external)
                             && unrevoked(st, &next),
-                        "Choose another active member on the owner device"
+                        "Choose another personal network member on the owner device"
                     );
                     ensure!(
                         !r.generation.is_empty(),
@@ -1049,8 +1578,9 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 .await?;
             schedule_sync(s, None);
         }
-        Action::Create | Action::Recover => {
+        Action::Create | Action::CreateManual | Action::Recover => {
             let recovery = matches!(action, Action::Recover);
+            let personal = !matches!(action, Action::CreateManual);
             let contact = Contact::local(s);
             let ids = s
                 .store
@@ -1067,6 +1597,7 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     let owner = Device {
                         name: st.name.clone(),
                         contact,
+                        external: false,
                     };
                     let signed = Roster {
                         generation: hex_encode(&random_bytes::<16>()?),
@@ -1074,10 +1605,12 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                         owner: me.clone(),
                         revision: 1,
                         members: BTreeMap::from([(me.clone(), owner)]),
+                        bindings: Bindings::new(),
                         departed: BTreeSet::new(),
                     }
                     .sign(key)?;
                     install(st, &me, signed)?;
+                    set_personal(st, personal)?;
                     st.network.as_mut().context("Missing network")?.sockets =
                         s.transport.endpoint().bound_sockets();
                     Ok(ids)
@@ -1085,15 +1618,15 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 .await?;
             disconnect(s, ids).await;
         }
-        Action::Invite { name } => {
+        Action::Invite { name, directory } => {
             ensure!(
                 !name.is_empty() && name == sanitize_peer_name(&name, ""),
                 "Choose a valid lowercase device name"
             );
-            let code = hex_encode(&random_bytes::<32>()?);
+            let nonce = hex_encode(&random_bytes::<32>()?);
             let now = now_unix_secs();
             let expires_at = now + 3600;
-            let host_name = s
+            let (host_name, code, personal) = s
                 .store
                 .update(|st| {
                     let n = st
@@ -1110,9 +1643,16 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                             && !n.invites.values().any(|(n, _)| n == &name),
                         "Name taken or invite pending"
                     );
+                    let (code, auto_allow) = if directory {
+                        (format!("{DIRECTORY_CODE}{nonce}"), false)
+                    } else if n.personal {
+                        (format!("{PERSONAL_CODE}{nonce}"), true)
+                    } else {
+                        (nonce, false)
+                    };
                     n.invites
                         .insert(sha256_hex(code.as_bytes()), (name, expires_at));
-                    Ok(st.name.clone())
+                    Ok((st.name.clone(), code, auto_allow))
                 })
                 .await?;
             let (addrs, relay_url) = s.transport.collect_self_addrs();
@@ -1124,19 +1664,21 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 relay_url,
                 code,
                 expires_at,
-                auto_allow: false,
+                auto_allow: personal,
             })?
             .replacen(TICKET_PREFIX, PREFIX, 1);
             return Ok(DaemonData::Invite(InviteReply {
                 ok: true,
+                join_link: Some(invite_link(&ticket)),
                 join_command: format!("loop network join {ticket}"),
                 ticket,
                 expires_at,
                 max_uses: 1,
-                auto_allow: false,
+                auto_allow: personal,
             }));
         }
         Action::Join { ticket } => join(s, ticket).await?,
+        Action::Personal => s.store.update(|st| set_personal(st, true)).await?,
         Action::Share { mut targets } => {
             targets.sort();
             targets.dedup();
@@ -1148,12 +1690,21 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                             validate_target_name(name)? == *name,
                             "Use exact target names"
                         );
+                        ensure!(
+                            st.check_capability(&me, name)?.is_none(),
+                            "Bound capabilities require individual limited Dial grants"
+                        );
                         let target = st.targets.get(name).context("Expose the target first")?;
                         ensure!(
-                            !target.requires_full_access(),
+                            target.metadata.class.is_none(),
+                            "Versioned capabilities require individual bounded grants"
+                        );
+                        ensure!(
+                            !target.execution.requires_full_access(),
                             "Shell access requires an explicit per-peer grant"
                         );
                     }
+                    set_personal(st, false)?;
                     let net = st.network.as_mut().context("Not in a network")?;
                     let narrowing = net.shared.iter().any(|n| !targets.contains(n));
                     net.shared = targets.clone();
@@ -1161,7 +1712,14 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     for id in &net.managed {
                         if let Some(p) = st.peers.get_mut(id) {
                             if p.status == PeerStatus::Allowed {
-                                p.allow_targets = Some(targets.clone());
+                                // Membership changes only network grants. An explicit
+                                // owner share of the same name takes precedence.
+                                p.grants.retain(|_, grant| grant.parent.is_some());
+                                p.grants.extend(
+                                    targets
+                                        .iter()
+                                        .map(|n| (n.clone(), crate::state::Grant::default())),
+                                );
                                 if narrowing {
                                     changed.push(id.clone());
                                 }
@@ -1193,6 +1751,8 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     .map(|(id, d)| (short_device_id(id), d.name.clone()))
                     .collect(),
                 shared: n.shared.clone(),
+                personal: n.personal,
+                bindings: r.bindings.clone(),
                 pending: r
                     .members
                     .iter()
@@ -1211,6 +1771,12 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     .filter(|(_, (_, until))| *until > now_unix_secs())
                     .map(|(id, _)| short_device_id(id))
                     .collect(),
+                directory_members: r
+                    .members
+                    .iter()
+                    .filter(|(_, d)| d.external)
+                    .map(|(id, _)| short_device_id(id))
+                    .collect(),
             }))
         })
         .await
@@ -1222,7 +1788,7 @@ mod tests {
 
     #[tokio::test]
     async fn many_members_can_enroll_share_and_revoke_without_relays() {
-        use crate::state::ExposedTarget;
+        use crate::state::Execution;
         use crate::{
             store::StateStore, transport::PeerTransport, whitelist::peer_may_access_target,
         };
@@ -1238,7 +1804,7 @@ mod tests {
         let mut st = NodeState::new(Some("owner".into()));
         st.targets.insert(
             "ping".into(),
-            ExposedTarget::Cmd {
+            Execution::Cmd {
                 name: "ping".into(),
                 program: "/bin/echo".into(),
                 fixed_args: vec!["ok".into()],
@@ -1248,7 +1814,8 @@ mod tests {
                 env_allow: vec![],
                 timeout_secs: 5,
                 description: "Health check".into(),
-            },
+            }
+            .into(),
         );
         let s = SharedDaemon {
             store: StateStore::new(dir.clone(), st),
@@ -1257,6 +1824,7 @@ mod tests {
             network_changes: watch::channel(None).0,
             approvals: Default::default(),
             ops: crate::operations::OperationStore::new_in_memory(dir.clone()),
+            provider_receipts: crate::provider::ProviderStore::new_in_memory(dir.clone()),
         };
         let owner = s.transport.endpoint_id();
         handle(&s, Action::Create).await.unwrap();
@@ -1266,19 +1834,28 @@ mod tests {
                 &s,
                 Action::Invite {
                     name: format!("member-{i}"),
+                    directory: false,
                 },
             )
             .await
             .unwrap() else {
                 panic!("expected invite")
             };
-            let t = decode_ticket(&inv.ticket.replacen(PREFIX, TICKET_PREFIX, 1)).unwrap();
+            assert_eq!(invite_ticket(inv.join_link.as_deref().unwrap()), inv.ticket);
+            let mut t = decode_network_invite(&inv.ticket).unwrap();
+            assert!(t.auto_allow);
+            t.auto_allow = false;
+            let altered = encode_ticket(&t)
+                .unwrap()
+                .replacen(TICKET_PREFIX, PREFIX, 1);
+            assert!(decode_network_invite(&altered).is_err());
             pending.push((SecretKey::from_bytes(&[i; 32]).public().to_string(), t.code));
         }
         assert!(handle(
             &s,
             Action::Invite {
-                name: "member-40".into()
+                name: "member-40".into(),
+                directory: false,
             }
         )
         .await
@@ -1295,10 +1872,15 @@ mod tests {
         assert!(enroll(&s, last, code.clone(), contact).await.is_err());
         let saved = NodeState::load_or_create(&dir, None).unwrap();
         assert_eq!(network(&saved).unwrap().signed.roster.members.len(), 41);
-        assert!(!peer_may_access_target(
+        assert!(network(&saved).unwrap().personal);
+        assert!(peer_may_access_target(
             &saved.peers[last],
-            &saved.targets["ping"]
+            &saved.targets["ping"].execution
         ));
+        // An upgrade cannot turn an older manual sharing policy into personal mode.
+        let mut old = serde_json::to_value(network(&saved).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("personal");
+        assert!(!serde_json::from_value::<Network>(old).unwrap().personal);
         handle(
             &s,
             Action::Share {
@@ -1333,7 +1915,8 @@ mod tests {
                 assert!(st
                     .peers
                     .values()
-                    .all(|p| peer_may_access_target(p, &st.targets["ping"]) && !p.full_access));
+                    .all(|p| peer_may_access_target(p, &st.targets["ping"].execution)
+                        && !p.full_access()));
                 network(st).unwrap().signed.clone()
             })
             .await;
@@ -1346,7 +1929,7 @@ mod tests {
             .read(|st| {
                 assert!(!peer_may_access_target(
                     &st.peers[last],
-                    &st.targets["ping"]
+                    &st.targets["ping"].execution
                 ));
                 network(st).unwrap().signed.clone()
             })
@@ -1360,6 +1943,22 @@ mod tests {
     }
 
     #[test]
+    fn installer_links_keep_invites_private() {
+        let ticket = "loopnet1_example";
+        let url = installer_link("https://example.org/install/", ticket).unwrap();
+        assert_eq!(url, "https://example.org/install/#network/loopnet1_example");
+        assert_eq!(invite_ticket(&url), ticket);
+        for site in [
+            "http://example.org",
+            "https://user@example.org",
+            "https://example.org/#x",
+            "https://example.org/?q=x",
+        ] {
+            assert!(installer_link(site, ticket).is_none());
+        }
+    }
+
+    #[test]
     fn oversized_directory_is_rejected_before_a_state_change() {
         let key = SecretKey::from_bytes(&[1; 32]);
         let owner = key.public().to_string();
@@ -1370,6 +1969,7 @@ mod tests {
                 addrs: vec![],
                 relay: None,
             },
+            external: false,
         };
         let mut roster = Roster {
             generation: "fixture".into(),
@@ -1377,6 +1977,7 @@ mod tests {
             owner: owner.clone(),
             revision: 1,
             members: BTreeMap::from([(owner.clone(), device.clone())]),
+            bindings: Bindings::new(),
             departed: BTreeSet::new(),
         };
         install(&mut st, &owner, roster.clone().sign(&key).unwrap()).unwrap();
@@ -1393,6 +1994,35 @@ mod tests {
     }
 
     #[test]
+    fn loop_identity_follows_signed_transfers_only() {
+        let first = SecretKey::from_bytes(&[7; 32]);
+        let next = SecretKey::from_bytes(&[8; 32]);
+        let owner = first.public().to_string();
+        let new_owner = next.public().to_string();
+        let mut roster = Roster {
+            generation: "demo".into(),
+            transfers: vec![],
+            owner: owner.clone(),
+            revision: 1,
+            members: BTreeMap::new(),
+            bindings: Bindings::new(),
+            departed: BTreeSet::new(),
+        };
+        let id = roster.clone().sign(&first).unwrap().home_id().unwrap();
+        roster.owner = new_owner.clone();
+        roster.revision = 2;
+        roster.transfers.push(Transfer {
+            signature: first.sign(&delegation("demo", &owner, &new_owner, 2).unwrap()),
+            from: owner,
+            to: new_owner,
+            revision: 2,
+        });
+        assert_eq!(roster.clone().sign(&next).unwrap().home_id().unwrap(), id);
+        roster.generation = "replacement".into();
+        assert!(roster.sign(&next).unwrap().home_id().is_err());
+    }
+
+    #[test]
     fn a_member_cannot_forge_membership_or_restore_a_removed_device() {
         let key = SecretKey::from_bytes(&[1; 32]);
         let owner = key.public().to_string();
@@ -1405,6 +2035,7 @@ mod tests {
                 addrs: vec![],
                 relay: None,
             },
+            external: false,
         };
         let mut r = Roster {
             generation: "fixture".into(),
@@ -1416,6 +2047,7 @@ mod tests {
                 (me.clone(), device("tv")),
                 (agent.clone(), device("agent")),
             ]),
+            bindings: Bindings::new(),
             departed: BTreeSet::new(),
         };
         let original = r.clone().sign(&key).unwrap();

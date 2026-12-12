@@ -26,15 +26,19 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
 pub const UNKNOWN_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TUNNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(125);
 
+type CancellationMap = HashMap<EndpointId, HashMap<String, watch::Sender<bool>>>;
+
 pub struct PeerTransport {
+    pub(crate) owner: Option<crate::owner::Certificate>,
+    pub(crate) signer: Option<iroh::SecretKey>,
     endpoint: Endpoint,
     /// Unified live connection table (both inbound and outbound) per peer EndpointId.
     /// Reusing live connections works across asymmetric NATs and ensures `revoke` closes 100% of them.
     conns: Mutex<HashMap<EndpointId, Vec<iroh::endpoint::Connection>>>,
     /// Per-peer single-flight dial lock preventing parallel cold-dial connection leaks.
     dial_locks: Mutex<HashMap<EndpointId, Arc<Mutex<()>>>>,
-    /// Per-peer cancellation broadcast fired immediately on `loop revoke`.
-    peer_cancels: Mutex<HashMap<EndpointId, watch::Sender<bool>>>,
+    /// A grant can end while other work continues over the same connection.
+    peer_cancels: Mutex<CancellationMap>,
     /// Monotonic per-peer revocation counter preventing an in-flight dial from registering
     /// a socket if `loop revoke` ran while `endpoint.connect` was awaiting.
     revoke_epochs: Mutex<HashMap<EndpointId, u64>>,
@@ -50,6 +54,8 @@ impl PeerTransport {
     pub fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
+            owner: None,
+            signer: None,
             conns: Mutex::new(HashMap::new()),
             dial_locks: Mutex::new(HashMap::new()),
             peer_cancels: Mutex::new(HashMap::new()),
@@ -69,6 +75,14 @@ impl PeerTransport {
 
     pub fn endpoint_id(&self) -> String {
         self.endpoint.id().to_string()
+    }
+
+    pub(crate) fn sign(&self, message: &[u8]) -> Result<iroh::Signature> {
+        let key = self
+            .signer
+            .as_ref()
+            .context("Daemon signing key unavailable")?;
+        Ok(key.sign(message))
     }
 
     pub fn try_acquire_inbound_conn(&self) -> Option<OwnedSemaphorePermit> {
@@ -190,6 +204,9 @@ impl PeerTransport {
         addrs: &[String],
         relay_url: Option<&str>,
     ) -> Result<(iroh::endpoint::Connection, bool)> {
+        if let Some(cert) = &self.owner {
+            cert.admit(endpoint_id)?;
+        }
         let target_id = EndpointId::from_str(endpoint_id).context("Invalid peer EndpointId")?;
         if let Some(existing) = self.find_live_conn(target_id).await {
             return Ok((existing, false));
@@ -209,6 +226,21 @@ impl PeerTransport {
             return Ok((existing, false));
         }
 
+        Ok((self.dial_peer(endpoint_id, addrs, relay_url).await?, true))
+    }
+
+    // A cached QUIC connection can still accept streams after its remote
+    // process crashed. Redial for read-only status without closing other work.
+    pub(crate) async fn dial_peer(
+        &self,
+        endpoint_id: &str,
+        addrs: &[String],
+        relay_url: Option<&str>,
+    ) -> Result<iroh::endpoint::Connection> {
+        if let Some(cert) = &self.owner {
+            cert.admit(endpoint_id)?;
+        }
+        let target_id = EndpointId::from_str(endpoint_id)?;
         let epoch_before = self.peer_revoke_epoch(target_id).await;
 
         let addr = build_peer_endpoint_addr(endpoint_id, addrs, relay_url)?;
@@ -224,7 +256,7 @@ impl PeerTransport {
         }
 
         self.register_conn(&conn).await;
-        Ok((conn, true))
+        Ok(conn)
     }
 
     async fn find_live_conn(&self, target_id: EndpointId) -> Option<iroh::endpoint::Connection> {
@@ -273,14 +305,36 @@ impl PeerTransport {
 
     /// Returns a watch receiver that fires `true` immediately if `remote_ep` is revoked.
     pub async fn subscribe_peer_cancel(&self, remote_ep: EndpointId) -> watch::Receiver<bool> {
+        self.subscribe_action(remote_ep, "").await
+    }
+
+    pub(crate) async fn subscribe_action(
+        &self,
+        peer: EndpointId,
+        target: &str,
+    ) -> watch::Receiver<bool> {
         let mut map = self.peer_cancels.lock().await;
-        let tx = map
-            .entry(remote_ep)
-            .or_insert_with(|| watch::channel(false).0);
-        if *tx.borrow() {
-            *tx = watch::channel(false).0;
+        let calls = map.entry(peer).or_default();
+        calls.retain(|_, tx| tx.receiver_count() != 0);
+        calls
+            .entry(target.to_owned())
+            .or_insert_with(|| watch::channel(false).0)
+            .subscribe()
+    }
+
+    pub(crate) async fn cancel_action(&self, endpoint: &str, target: &str) {
+        let Ok(peer) = EndpointId::from_str(endpoint) else {
+            return;
+        };
+        let mut map = self.peer_cancels.lock().await;
+        if let Some(calls) = map.get_mut(&peer) {
+            if let Some(tx) = calls.remove(target) {
+                let _ = tx.send(true);
+            }
+            if calls.is_empty() {
+                map.remove(&peer);
+            }
         }
-        tx.subscribe()
     }
 
     /// Closes all inbound and outbound QUIC connections for `endpoint_id` AND signals all
@@ -294,8 +348,10 @@ impl PeerTransport {
             let entry = epochs.entry(id).or_insert(0);
             *entry = entry.wrapping_add(1);
         }
-        if let Some(tx) = self.peer_cancels.lock().await.remove(&id) {
-            let _ = tx.send(true);
+        if let Some(calls) = self.peer_cancels.lock().await.remove(&id) {
+            for tx in calls.into_values() {
+                let _ = tx.send(true);
+            }
         }
         if let Some(conns) = self.conns.lock().await.remove(&id) {
             for c in conns {
@@ -311,7 +367,7 @@ impl PeerTransport {
             .lock()
             .await
             .drain()
-            .map(|(_, tx)| tx)
+            .flat_map(|(_, calls)| calls.into_values())
             .collect();
         for tx in all_cancels {
             let _ = tx.send(true);

@@ -1,0 +1,20 @@
+(version 1)
+(deny default)
+; This worker gets no fork, outbound connections, Mach lookups or filesystem writes.
+; All paths are parameters supplied by the provider, never profile source.
+(allow process-exec (literal (param "BIN")))
+(allow sysctl-read)
+(allow process-info* (target self))
+; dyld reads the root directory to locate the shared cache.
+(allow file-read-data (literal "/"))
+(allow file-read-metadata (subpath (param "BREW")) (subpath "/usr")
+    (subpath "/System") (subpath "/dev"))
+(allow file-read* file-map-executable
+    (literal (param "BIN"))
+    (subpath "/usr/lib") (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library")
+    (subpath (param "LLAMA")) (subpath (param "GGML"))
+    (subpath (param "BACKENDS")) (subpath (param "SSL")) (subpath (param "OMP")))
+(allow file-read* (literal (param "MODEL")) (literal "/dev/null")
+    (literal "/dev/urandom") (literal "/dev/stdin") (literal "/dev/fd/0"))

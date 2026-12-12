@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "name": "tunnels",
+  "version": "1.0.0",
+  "targets": [
+    {
+      "kind": "cmd",
+      "name": "ports",
+      "description": "List configured tunnel examples, independent of grants",
+      "program": "python3",
+      "fixedArgs": [
+        "-I",
+        "./adapter.py"
+      ],
+      "timeoutSecs": 20,
+      "noArgs": true,
+      "capability": {
+        "effect": "readOnly",
+        "safeToRetry": true,
+        "inputs": {
+          "type": "array",
+          "maxItems": 0
+        }
+      }
+    },
+    {
+      "kind": "tcp",
+      "name": "supabase-api",
+      "description": "Full Supabase API tunnel, service authentication applies",
+      "address": "127.0.0.1:54321"
+    },
+    {
+      "kind": "tcp",
+      "name": "letta",
+      "description": "Full Letta Code tunnel, service authentication applies",
+      "address": "127.0.0.1:4500"
+    }
+  ]
+}

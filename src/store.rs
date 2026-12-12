@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
 // Transactional state store: serializes mutations, persists atomically on a blocking thread
-// before committing to memory, and ensures locks are never held across network or disk I/O.
+// before publishing to memory. Readers remain available during disk I/O.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +10,37 @@ use anyhow::{Context, Result};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::state::NodeState;
+
+/// Once the save is submitted, the worker owns the writer lock through
+/// publication. Cancelling the caller cannot expose a stale snapshot to the
+/// next writer, even if it happens while the file is being replaced.
+pub(crate) async fn update_snapshot<S: Clone + Send + Sync + 'static, T>(
+    write_tx: &Arc<Mutex<()>>,
+    current: &Arc<RwLock<S>>,
+    epoch: Option<Arc<AtomicU64>>,
+    update: impl FnOnce(&mut S) -> Result<(bool, T)>,
+    save: impl FnOnce(&S) -> Result<()> + Send + 'static,
+) -> Result<T> {
+    let tx = write_tx.clone().lock_owned().await;
+    let mut staged = current.read().await.clone();
+    let (changed, out) = update(&mut staged)?;
+    if changed {
+        let current = current.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _tx = tx;
+            save(&staged)?;
+            let mut guard = current.blocking_write();
+            *guard = staged;
+            if let Some(epoch) = epoch {
+                epoch.fetch_add(1, Ordering::Release);
+            }
+            Ok(())
+        })
+        .await
+        .context("Snapshot save worker panicked")??;
+    }
+    Ok(out)
+}
 
 #[derive(Clone)]
 pub struct StateStore {
@@ -59,35 +90,108 @@ impl StateStore {
         &self,
         f: impl FnOnce(&mut NodeState) -> Result<(bool, T)>,
     ) -> Result<T> {
-        let _tx = self.write_tx.lock().await;
-        let mut staged = {
-            let guard = self.state.read().await;
-            guard.clone()
-        };
-        let (changed, out) = f(&mut staged)?;
-        if !changed {
-            return Ok(out);
-        }
-
         let dir = self.data_dir.clone();
-        // Return the persisted snapshot instead of cloning all peers and receipts twice.
-        let staged = tokio::task::spawn_blocking(move || -> Result<NodeState> {
-            staged.save(&dir)?;
-            Ok(staged)
+        update_snapshot(
+            &self.write_tx,
+            &self.state,
+            Some(self.epoch.clone()),
+            |st| {
+                let result = f(st)?;
+                if result.0 {
+                    crate::requests::maintain(st, false);
+                    crate::outbox::maintain(st);
+                }
+                Ok(result)
+            },
+            move |st| st.save(&dir),
+        )
+        .await
+    }
+
+    /// Persists runtime-only counters (such as remaining finite-grant uses) atomically
+    /// without bumping the policy `epoch`, so concurrent executions do not invalidate
+    /// unrelated owner reviews or approvals.
+    pub async fn update_runtime_if<T>(
+        &self,
+        f: impl FnOnce(&mut NodeState) -> Result<(bool, T)>,
+    ) -> Result<T> {
+        let dir = self.data_dir.clone();
+        update_snapshot(&self.write_tx, &self.state, None, f, move |st| {
+            st.save(&dir)
         })
         .await
-        .context("State save worker panicked")??;
-
-        let mut guard = self.state.write().await;
-        *guard = staged;
-        self.epoch.fetch_add(1, Ordering::Release);
-        Ok(out)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) async fn wait_for_save(path: &Path) {
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("snapshot was never persisted");
+    }
+
+    #[tokio::test]
+    async fn cancelled_writer_still_publishes_state() {
+        let dir = std::env::temp_dir().join(crate::operations::new_id().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let store = StateStore::new(dir.clone(), NodeState::new(Some("original".into())));
+        // A reader delays publication until after we cancel the caller.
+        let reader = store.state.read().await;
+        let writer = store.clone();
+        let task = tokio::spawn(async move {
+            writer
+                .update(|st| {
+                    st.name = "first".into();
+                    Ok(())
+                })
+                .await
+        });
+        wait_for_save(&NodeState::state_path(&dir)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let next = store.clone();
+        let second = tokio::spawn(async move {
+            next.update(|st| {
+                st.name.push_str("-second");
+                Ok(())
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        drop(reader);
+        second.await.unwrap().unwrap();
+        let disk = NodeState::load_or_create(&dir, None).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(disk.name, "first-second");
+        assert_eq!(store.read(|st| st.name.clone()).await, disk.name);
+        assert_eq!(store.epoch(), 2);
+    }
+
+    #[tokio::test]
+    async fn unchanged_state_skips_publication() {
+        let store = StateStore::new(
+            std::env::temp_dir().join(crate::operations::new_id().unwrap()),
+            NodeState::new(Some("original".into())),
+        );
+        store
+            .update_if(|st| {
+                st.name = "unused".into();
+                Ok((false, ()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.read(|st| st.name.clone()).await, "original");
+        assert_eq!(store.epoch(), 0);
+        assert!(!store.data_dir().exists());
+    }
 
     #[tokio::test]
     async fn failed_disk_save_does_not_mutate_memory() {
