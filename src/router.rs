@@ -347,6 +347,7 @@ where
             }
             let trust_tier = crate::capability::trust_tier_for(&t.kind, t.allow_args);
             entries.push(MapTargetEntry {
+                share_mode: t.share_mode,
                 resource: bindings
                     .get_key_value(crate::binding::namespace(&t.name))
                     .map(|(n, _)| n.clone()),
@@ -444,6 +445,7 @@ where
                         }
                         let trust_tier = crate::capability::trust_tier_for(&t.kind, t.allow_args);
                         entries.push(MapTargetEntry {
+                            share_mode: t.share_mode,
                             resource: bindings
                                 .get_key_value(crate::binding::namespace(&t.name))
                                 .map(|(n, _)| n.clone()),

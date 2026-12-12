@@ -89,6 +89,10 @@ jobs:
           name: Loop Core ${{ github.ref_name }}
           fail_on_unmatched_files: true
           body: |
+            **Before upgrading from 4.1:** Stop the daemon and back up its entire data directory. The migrated ledger is not backward compatible. Review `loop access` after upgrading.
+
+            **Local MCP access:** Plain `loop mcp` grants owner access by default. Use `loop mcp --review` for local review of changes or `--agent NAME` for a separate identity.
+
             **Install and open Loop** in Terminal on macOS or 64-bit Linux.
 
             ```sh

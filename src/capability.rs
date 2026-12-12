@@ -114,9 +114,17 @@ impl Capability {
         self.metadata.class.is_none() && !self.execution.requires_full_access()
     }
 
-    /// Safe fixed commands start as personal; open commands, pipes, tunnels, shells,
-    /// and versioned actions start as manual.
+    /// New eligible targets join the personal Loop unless explicitly limited.
     pub fn default_share_mode(execution: &Execution, metadata: &Metadata) -> ShareMode {
+        if metadata.class.is_none() && !execution.requires_full_access() {
+            ShareMode::Personal
+        } else {
+            ShareMode::Manual
+        }
+    }
+
+    // Missing modes in older stores predate the personal default.
+    fn legacy_share_mode(execution: &Execution, metadata: &Metadata) -> ShareMode {
         if metadata.class.is_none()
             && matches!(
                 execution,
@@ -137,7 +145,7 @@ impl Capability {
             return ShareMode::Manual;
         }
         self.share_mode
-            .unwrap_or_else(|| Self::default_share_mode(&self.execution, &self.metadata))
+            .unwrap_or_else(|| Self::legacy_share_mode(&self.execution, &self.metadata))
     }
 
     pub fn with_share_mode(mut self, mode: Option<ShareMode>) -> Result<Self> {

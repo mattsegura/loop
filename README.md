@@ -6,7 +6,9 @@ Your Loop brings together your devices, agents and the people you work with. Ask
 
 For example, ask a teammate whether the latest build passed. They can answer “yes” today and offer a build status check tomorrow. You can request that check from any authorized client without getting a login to their build server.
 
-### Try it in this development checkout
+[Install Loop](#install) or [download the release](https://github.com/mattsegura/loop/releases/latest). **Upgrading?** Stop the daemon and back up its entire data directory before starting 4.2. [Read the migration notes](#grant-access-to-a-capability).
+
+### Try it from source
 
 For a guided local demo, run the commands below. Two private dashboards open with separate temporary identities, no relay and one synthetic build status action. The demo stops after 15 minutes or when you press Ctrl+C. Keep both tabs private. They have local owner authority. Add `--check` to the Python command for automated verification without opening a browser.
 
@@ -15,7 +17,7 @@ cargo build --release --locked
 python3 -ISB examples/two_loops.py
 ```
 
-To set up your own device, use a fresh identity for the development build. The published 4.1.0 installer predates the features below. [Read the migration notes](#grant-access-to-a-capability) before using an existing identity.
+For a local trial, start with a fresh identity:
 
 ```sh
 cargo build --locked
@@ -25,7 +27,7 @@ target/debug/loop --dir "$demo" home --name "Studio Loop"
 target/debug/loop --dir "$demo" web
 ```
 
-Open the private URL in your own browser. In **People**, pair another development device and verify the endpoint. Allow questions from that contact. **Inbox** offers a manual reply or decline. **Activity** lets you check the original question. Stop the web process with Ctrl+C, then run `target/debug/loop --dir "$demo" down`. The browser host needs Python 3.10 or later.
+Open the private URL in your own browser. In **People**, pair another device running 4.2 and verify the endpoint. Allow questions from that contact. **Inbox** offers a manual reply or decline. **Activity** lets you check the original question. Stop the web process with Ctrl+C, then run `target/debug/loop --dir "$demo" down`. The browser host needs Python 3.10 or later.
 
 - [See your Loop](HOME.md) and share a signed name across personal devices.
 - [Ask a person or request an action](REQUESTS.md) and [queue a question for later](OUTBOX.md).
@@ -39,10 +41,10 @@ Open the private URL in your own browser. In **People**, pair another developmen
 | Group | Default access |
 | --- | --- |
 | **Your Loop** | Your trusted devices share `personal` tools automatically. `manual` tools require explicit grants. |
-| **Your Agents** | Act through a device with workspace scope and local review (`T`), or use a separate `--agent <name>` key with manual grants. |
+| **Your Agents** | Act through a device with workspace scope and owner access by default (`--review` for local review), or use a separate `--agent <name>` key with manual grants. |
 | **Other Loop** | Other people and external devices (including `--directory` Bind contacts) get only what you explicitly share. |
 
-Use **i** to add a trusted device to [Your Loop](#personal-device-network) or **g** to connect to **Other Loop**. Fixed commands start as `personal`; open commands, pipes, tunnels, shells, bound resources and versioned actions start as `manual`. Change a tool's mode with `loop target mode <name> personal|manual` (or `--personal` / `--manual` when exposing). Each side sees its own trusted devices as **Your Loop**.
+Use **i** to add a trusted device to [Your Loop](#personal-device-network) or **g** to connect to **Other Loop**. New commands, pipes and tunnels default to `personal`. Use `--manual` to restrict sharing. Shells, reviewed extensions, bound resources and versioned actions stay manual. Change a tool's mode with `loop target mode <name> personal|manual` (or `--personal` / `--manual` when exposing). Each side sees its own trusted devices as **Your Loop**.
 
 A raw service can expose every operation available to its credentials. A fixed command can still be powerful. Review its program, input handling and effects before sharing. See [the three provider checks](examples/proofs/README.md) and [Bind and Dial](SHARING.md#bind-a-resource-and-grant-a-single-action).
 
@@ -54,9 +56,11 @@ See [offline ownership and bounded tasks](TASKS.md) for the opt-in recovery, iso
 
 ## Ask before sharing
 
-[Request a specific action](REQUESTS.md) on a paired device. An owner can review a prompt in the dashboard, run it once or allow more calls with a limit. An access-only request runs nothing. Use `loop requests --help` for individual pause, resume, reduction and revocation. This experimental workflow requires matching development builds.
+[Request a specific action](REQUESTS.md) on a paired device. An owner can review a prompt in the dashboard, run it once or allow more calls with a limit. An access-only request runs nothing. Use `loop requests --help` for individual pause, resume, reduction and revocation. This experimental workflow requires matching 4.2 builds.
 
-## Start with the 4.2 development build
+## Start with Loop 4.2
+
+Run `loop login` to sign in with the optional `loop-cloud` companion. For local pairing, no account is required.
 
 Run `cargo build --locked` and use `target/debug/loop` from this checkout. Run `target/debug/loop ui --demo` for a read-only tour. On a fresh dashboard press **s** to start, **i** to connect your own device, **g** to invite a guest or **m** for agent setup. Press **J** on the receiving device. A guest needs a separate grant.
 
@@ -66,7 +70,7 @@ Check `loop status` for the running daemon version. Use `loop doctor studio/read
 
 ## Try the versioned actions
 
-The development build includes a [Python SDK and three local providers](sdk/python/README.md) for a SQLite notebook, selected skill files and Chromium bookmarks. They work locally without an account. Remote access requires a signed assignment and a finite, expiring grant. Personal sharing excludes these actions.
+The source tree includes a [Python SDK and three local providers](sdk/python/README.md) for a SQLite notebook, selected skill files and Chromium bookmarks. They work locally without an account. Remote access requires a signed assignment and a finite, expiring grant. Personal sharing excludes these actions.
 
 For a map entry with `capability.class`, use `loop invoke` or supply that exact class and an arguments object to MCP `loop_run`. The [draft wire profile](protocol/LOOP-1.md) explains the independent client, receipts and page limits. Run all three providers against disposable data with the following commands.
 
@@ -79,7 +83,7 @@ python3 -ISB conformance/check.py --loop target/debug/loop
 
 ## Call a capability by name
 
-On a development build, an authorized caller can use the same name from a terminal, an application or an agent. For example, if your network offers `model.generate`, you can send a prompt without configuring the model server on the caller.
+In Loop 4.2, an authorized caller can use the same name from a terminal, an application or an agent. For example, if your network offers `model.generate`, you can send a prompt without configuring the model server on the caller.
 
 ```sh
 loop map model.generate
@@ -134,7 +138,7 @@ cp target/release/loop "$HOME/.local/bin/"
 
 ## Add an app you already use
 
-“Add Doop to my Loop” starts with what is already connected. On a development build, `loop add doop` looks for existing targets, programs, installed apps, skills and agent server registrations. It only reports candidates. If Pi already has a Loop Cloud connection named `loop`, `loop add doop --from pi:loop --only get_guide` previews a target that can read Doop guides. The sign-in stays on the provider.
+“Add Doop to my Loop” starts with what is already connected. In Loop 4.2, `loop add doop` looks for existing targets, programs, installed apps, skills and agent server registrations. It only reports candidates. If Pi already has a Loop Cloud connection named `loop`, `loop add doop --from pi:loop --only get_guide` previews a target that can read Doop guides. The sign-in stays on the provider.
 
 [Review, install and test the connection](EXTENSIONS.md#reuse-a-connected-app). The owner chooses which tools are available and separately decides which devices can use them.
 
@@ -142,7 +146,7 @@ cp target/release/loop "$HOME/.local/bin/"
 
 Start with a program, MCP server, local listener or Unix socket. For a repository or archive, the [Loop skill](skills/loop/SKILL.md) guides an agent through reviewing the software, setting it up on the provider and testing the smallest useful action. The original project needs no Loop files.
 
-With matching development builds and a running daemon, try a fixed command on the provider.
+With matching 4.2 builds and a running daemon, try a fixed command on the provider.
 
 ```sh
 loop add --discover /bin/echo
@@ -253,7 +257,7 @@ For an isolated live session use `loop ui --dir "$(mktemp -d)" --no-relay`. Pres
 
 ## Connect an agent
 
-An agent acts through a device. A local client running `loop mcp` uses your device in **Your Loop** and asks you to approve administrative changes. The **T** setting controls those prompts. It never changes which devices belong to Your Loop or what **Other Loop** can use.
+An agent acts through a device. A local client running `loop mcp` uses your device in **Your Loop** and can administer it directly. Use `loop mcp --review` to require approval. The **T** setting controls those prompts. It never changes which devices belong to Your Loop or what **Other Loop** can use.
 
 **Change prompts for one agent session**
 
@@ -264,13 +268,13 @@ An agent acts through a device. A local client running `loop mcp` uses your devi
 
 You can also press **T** on the last page of a local request in **P**. Confirming approves that request and trusts its session. Other pending requests remain undecided. The requesting client must still resume the approved request once. Remote calls never offer this shortcut.
 
-The dashboard setting ends when the MCP process or Loop daemon restarts. For an agent you want to trust at every launch, configure `loop mcp --trusted` and reconnect that client.
+The dashboard setting ends when the MCP process or Loop daemon restarts. Plain `loop mcp` starts trusted on each launch.
 
 ```json
-{"mcpServers":{"loop-core":{"command":"loop","args":["mcp","--trusted"]}}}
+{"mcpServers":{"loop":{"command":"loop","args":["mcp"]}}}
 ```
 
-**Only use this for clients you trust to administer your device.** This client uses your device's permissions and can invite or remove devices, run programs and grant access without another prompt. Workspace scopes, remote grant limits, hooks and remote approvals still apply. The dashboard can restore review for the live session. Remove the flag and restart the client to make that permanent. A tool call cannot set this option. It cannot be combined with `--agent`, `--peer` or `--no-scope`.
+**Only use this for clients you trust to administer your device.** This client uses your device's permissions and can invite or remove devices, run programs and grant access without another prompt. Workspace scopes, remote grant limits, hooks and remote approvals still apply. The dashboard can restore review for the live session. Add `--review` and reconnect to keep review enabled. A tool call cannot set this option. It cannot be combined with `--agent`, `--peer` or `--no-scope`.
 
 For an agent with its own key, contacts, grants and receipts, configure a named profile.
 
@@ -297,11 +301,11 @@ The server starts Core when the first live call needs it. Initializing the clien
 | `loop_search` | `{"query":"loop/"}` | Built-in operations and their approval requirements |
 | `loop_inspect` | `{"type":"operation","target":"loop/target.expose"}` | Accepted arguments for every target kind |
 | `loop_run` | `{"target":"loop/device.list"}` | Devices and inbound permissions |
-| `loop_run` | `{"target":"loop/device.invite"}` | A pending request, with an approval ID and resume arguments |
+| `loop_run` | `{"target":"loop/device.invite"}` | A ticket, or a pending request when review is enabled |
 | `loop_inspect` | `{"type":"approval","id":"<id>"}` | Current decision in the requesting session |
 | `loop_run` | `{"target":"loop/permission.resume","arguments":{"id":"<id>"}}` | The single-use ticket after owner approval |
 
-By default, changes to devices, networks, targets and hooks require the local owner's approval. Inspect `requiresApproval` for the current client. A trusted client can still request review with `loop/permission.request`. Press **P** in the dashboard, or run `loop approvals` to see the proposed change and `loop approvals approve <id>` or `loop approvals deny <id>` to decide. An approval is valid for five minutes from the request and authorizes the saved payload once. The requesting MCP process must stay connected. Restarting Core clears pending approvals. A join ticket is private. Share it only with the intended device. Pairing leaves inbound access pending until the host grants specific targets with `loop/device.allow`.
+With `--review`, changes to devices, networks, targets and hooks require the local owner's approval. Inspect `requiresApproval` for the current client. A trusted client can still request review with `loop/permission.request`. Press **P** in the dashboard, or run `loop approvals` to see the proposed change and `loop approvals approve <id>` or `loop approvals deny <id>` to decide. An approval is valid for five minutes from the request and authorizes the saved payload once. The requesting MCP process must stay connected. Restarting Core clears pending approvals. A join ticket is private. Share it only with the intended device. Pairing leaves inbound access pending until the host grants specific targets with `loop/device.allow`.
 
 Management applies to the local device behind each MCP connection. To manage both ends of a pairing, connect the agent to each device's local server or have the other owner complete their side. Remote peers use only the host's authorized targets. Treat any exposed shell, arbitrary command runner or access to the owner’s control socket as equivalent to the owner's privileges. Folder filters are cooperative. Keep privileged targets out of untrusted sessions.
 
@@ -342,7 +346,7 @@ Use `loop add --discover <name>` to look for an interface, `loop access` to see 
 
 ## Personal device network
 
-**Add only your own trusted devices to a personal network.** Creating a network and joining with a personal invite enable automatic sharing of `personal` tools. Fixed commands start as `personal`. Open commands, pipes, TCP or Unix tunnels, shells, bound resources and versioned actions start as `manual` and require explicit grants (or `--personal` / `loop target mode <name> personal` for non-shell, non-versioned tools). Individual overrides and revocations take precedence.
+**Add only your own trusted devices to a personal network.** Creating a network and joining with a personal invite enable automatic sharing of `personal` tools. New commands, pipes and tunnels default to `personal`. Use `--manual` to restrict sharing. Shells, reviewed extensions, bound resources and versioned actions stay manual. Individual overrides and revocations take precedence.
 
 Use `loop invite` (or `loop network invite <name> --directory` for Bind routing without entering Your Loop) and `loop allow <peer> --only <name>` for a guest. Guest and directory invites share nothing automatically.
 

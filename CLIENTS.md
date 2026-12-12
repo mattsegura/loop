@@ -4,7 +4,7 @@ Install or expose a capability once on its provider. Each client starts the same
 
 Use one Core entry per client. Its three tools are `loop_search`, `loop_inspect` and `loop_run`. The Core provider can reuse an existing authenticated MCP connection. A client using that action never needs the upstream account credentials or a second MCP entry for the app.
 
-Prefer `loop-core` for the local stdio server. Preserve any existing `loop` entry, especially an HTTPS Cloud connection. If configured separately, use distinct names for Cloud and Connect. Check transport and destination before changing any name. These services have independent permissions. [The Doop check](examples/proofs/README.md) exercises the Core path through a provider's existing Cloud connection.
+Use one `loop` entry. Check the existing transport and scope before replacing it.
 
 ## Try a release without a checkout
 
@@ -27,12 +27,12 @@ The first check pairs two temporary identities, grants one weather reading and v
 
 ## Connect a client
 
-For a trusted client on an already paired machine, choose the command for your client. Replace `workstation` with a provider from `loop map`. Check for an existing `loop-core` entry before adding it. These commands change the client's settings.
+For a trusted client on an already paired machine, choose the command for your client. Replace `workstation` with a provider from `loop map`. Check for an existing `loop` entry before adding it. These commands change the client's settings.
 
 ```sh
-pi mcp add loop-core --exposure direct -- loop mcp --peer workstation
-codex mcp add loop-core -- loop mcp --peer workstation
-claude mcp add loop-core -- loop mcp --peer workstation
+pi mcp add loop --exposure direct -- loop mcp --peer workstation
+codex mcp add loop -- loop mcp --peer workstation
+claude mcp add loop -- loop mcp --peer workstation
 ```
 
 Keep Loop Cloud under a separate name if you use it. The local server discovers the Core network. `--peer` limits discovery and invocation to that provider and disables local management through this MCP session. Set `--cwd /absolute/workspace` if the client launches servers from a different directory and you want that workspace’s `.loop.json` filters. For a separate key and grants, [pair a named agent profile](README.md#connect-an-agent). An agent with unrestricted shell access to your account can still use your other identities.

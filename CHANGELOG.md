@@ -2,6 +2,17 @@
 
 Every release of Loop Core.
 
+## v4.2.0 · Network requests, bounded sharing and account sign-in
+
+_2026-12-12_
+
+Ask a person or device for help, queue a request while offline and share a tool with limits on time and use.
+
+- Browse devices, requests, shares and activity. Use the browser console with Python 3.10 or later.
+- Run `loop login` with the optional `loop-cloud` companion. Local pairing still works without an account.
+- Plain `loop mcp` now gives a trusted local client owner access, including running programs and granting access. Use `loop mcp --review` to require local review for changes, or `--agent NAME` for a separate identity with explicit grants.
+- Stop the daemon and back up its full data directory first. The new ledger format is not backward compatible. Check `loop access` after upgrading.
+
 ## v4.1.0 · Terminal dashboard, built-in MCP and device networks
 
 _2026-12-12_

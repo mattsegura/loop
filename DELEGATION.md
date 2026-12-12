@@ -1,6 +1,6 @@
 # Delegating a capability
 
-Use matching builds from this checkout for the controller, providers and agent. The published v4.1.0 build predates the bounded grant and delegation commands below. A controller is the machine running the Loop daemon where you submit work. A provider runs the requested command. They can be the same device.
+Use matching Loop 4.2 builds for the controller, providers and agent. Loop 4.1.0 predates the bounded grant and delegation commands below. A controller is the machine running the Loop daemon where you submit work. A provider runs the requested command. They can be the same device.
 
 ## Add and test an action
 

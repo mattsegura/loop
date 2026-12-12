@@ -76,7 +76,7 @@ struct McpClientProc {
 
 impl McpClientProc {
     fn spawn(data_dir: &Path, cwd: &Path) -> Self {
-        Self::spawn_options(data_dir, cwd, &[])
+        Self::spawn_options(data_dir, cwd, &["--review"])
     }
     fn spawn_options(data_dir: &Path, cwd: &Path, flags: &[&str]) -> Self {
         let mut child = Command::new(loop_bin())
@@ -623,8 +623,8 @@ fn dashboard_trust_is_isolated_revocable_and_bound_to_the_reviewed_request() {
         )["requiresApproval"]
             == true
     };
-    let (mut one, id1) = session(&[]);
-    let (mut two, id2) = session(&[]);
+    let (mut one, id1) = session(&["--review"]);
+    let (mut two, id2) = session(&["--review"]);
     assert_ne!(id1, id2);
     assert!(requires_review(&mut one) && requires_review(&mut two));
     for target in [
@@ -669,7 +669,7 @@ fn dashboard_trust_is_isolated_revocable_and_bound_to_the_reviewed_request() {
     trust(&id1, true, None).unwrap();
     drop(one);
     assert!(trust(&id1, true, None).is_err());
-    let (mut fresh, new_id) = session(&[]);
+    let (mut fresh, new_id) = session(&["--review"]);
     assert_ne!(new_id, id1);
     assert!(requires_review(&mut fresh));
     let (mut launched, flag_id) = session(&["--trusted"]);
@@ -693,7 +693,34 @@ fn trusted_launch_handles_enrollment_and_removal_without_promoting_other_session
     let peer = TempDir::new("mine");
     let cwd = TempDir::new("scope");
     let d = owner.path();
-    let mut agent = McpClientProc::spawn_options(d, cwd.path(), &["--trusted"]);
+    let mut agent = McpClientProc::spawn_options(d, cwd.path(), &[]);
+    let exposed = agent.op(
+        "loop/target.expose",
+        json!({"name":"example","kind":"cmd","program":"/bin/echo"}),
+    );
+    assert!(exposed.get("approvalId").is_none(), "{exposed}");
+    agent.op(
+        "loop/target.expose",
+        json!({"name":"bridge","kind":"pipe","program":"/bin/cat"}),
+    );
+    agent.op(
+        "loop/target.expose",
+        json!({"name":"private","kind":"pipe","program":"/bin/cat","shareMode":"manual"}),
+    );
+    let map = agent.body("loop_search", json!({}));
+    for (name, expected) in [
+        ("example", "personal"),
+        ("bridge", "personal"),
+        ("private", "manual"),
+    ] {
+        let row = map["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap();
+        assert_eq!(row["shareMode"], expected);
+    }
     let mut ordinary = McpClientProc::spawn(d, cwd.path());
     let mut member = McpClientProc::spawn_options(peer.path(), peer.path(), &["--trusted"]);
     for (client, expected) in [(&mut agent, false), (&mut ordinary, true)] {

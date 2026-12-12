@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "loop-pipe"
-version = "4.2.0-dev"
+version = "4.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

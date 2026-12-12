@@ -882,7 +882,7 @@ fn popup(f: &mut Frame, a: Rect, p: Theme, overlay: &Overlay, app: &App) {
                 };
                 lines.push(Line::from(cwd.fg(p.muted)));
                 lines.push(Line::from(if agent.trusted_at_launch {
-                    "Started with --trusted".fg(p.warn)
+                    "Starts trusted".fg(p.warn)
                 } else {
                     "Match the ID with loop_search".fg(p.muted)
                 }));

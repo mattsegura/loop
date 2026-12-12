@@ -63,13 +63,14 @@ fn help_text() -> &'static str {
 loop mcp — Built-in Loop MCP server over stdio
 
 Usage:
-  loop mcp [--agent <name> | --owner | --trusted] [--dir <dir>] [--cwd <dir>] [--peer <name-or-id>] [--no-scope]
+  loop mcp [--agent <name> | --owner | --trusted | --review] [--dir <dir>] [--cwd <dir>] [--peer <name-or-id>] [--no-scope]
 
 Options:
   --agent <name>    Use a separate device key and daemon in <dir>/agents/<name>
-  --owner           Use the owner profile with normal local review (default).
+  --owner           Use the owner profile with direct administration (default).
                     Press T in Loop to trust this session or restore review.
-  --trusted         Use the owner profile with direct local administration.
+  --review          Require local review for changes.
+  --trusted         Explicitly select direct administration.
                     Only for trusted clients. Can run programs and grant access.
   --dir <dir>       Loop daemon data directory (defaults to ~/.loop/pipe)
   --cwd <dir>       Working directory used for .loop.json folder scopes (defaults to current dir)
@@ -92,6 +93,7 @@ fn parse_args(mut data_dir: PathBuf, raw: &[String]) -> Result<Option<Config>> {
     let mut agent = None;
     let mut owner = false;
     let mut trusted = false;
+    let mut review = false;
     let mut no_relay = false;
     let mut cwd = std::env::current_dir()
         .ok()
@@ -109,6 +111,10 @@ fn parse_args(mut data_dir: PathBuf, raw: &[String]) -> Result<Option<Config>> {
             "-v" | "--version" | "version" => {
                 println!("loop-mcp {VERSION}");
                 return Ok(None);
+            }
+            "--review" => {
+                review = true;
+                i += 1;
             }
             "--trusted" => {
                 trusted = true;
@@ -178,6 +184,11 @@ fn parse_args(mut data_dir: PathBuf, raw: &[String]) -> Result<Option<Config>> {
         "--trusted requires the owner profile with workspace scopes enabled and no --peer restriction"
     );
     let dashboard_trust = agent.is_none() && peer.is_none() && !no_scope;
+    anyhow::ensure!(
+        !review || (!trusted && dashboard_trust),
+        "--review requires an owner session without --trusted, --peer or --no-scope"
+    );
+    let trusted = dashboard_trust && !review;
     if let Some(name) = agent {
         anyhow::ensure!(!owner, "Choose either --owner or --agent");
         let profiles = data_dir.join("agents");

@@ -129,7 +129,7 @@ fn build_registry() -> Vec<Operation> {
         ("loop/network.unshare","Stop sharing targets with the network",true,""),
         ("loop/network.remove","Remove a network member",true,"peer"),
         ("loop/target.list","List this device's exposed capabilities",false,""),
-        ("loop/target.expose","Register a local target. Fixed commands start as personal; open commands, pipes, tunnels, and shells start as manual.",true,""),
+        ("loop/target.expose","Register a local target. Commands, pipes and tunnels default to personal. Set shareMode to manual for explicit grants.",true,""),
         ("loop/target.mode","Set a local target share mode to personal or manual",true,"name shareMode:mode"),
         ("loop/target.inventory","List active and disabled local targets in this workspace",false,""),
         ("loop/target.disable","Disable a direct target and withdraw its grants",true,"name"),

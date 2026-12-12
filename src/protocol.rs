@@ -787,6 +787,9 @@ pub struct MapMachine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapTargetEntry {
+    /// Missing on legacy providers. Never infer personal sharing from the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_mode: Option<crate::capability::ShareMode>,
     /// Provided by our verified directory, never by a remote target description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,

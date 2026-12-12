@@ -821,7 +821,7 @@ impl App {
     fn confirm_trust(&mut self, agent: &Agent, approval: Option<String>) {
         let label = format!("{:.18} · {:.8}", agent.label, agent.id);
         let prompt = if agent.trusted && agent.trusted_at_launch {
-            format!("Restore review for {label}? The --trusted launch flag restores trust after reconnect or daemon restart.")
+            format!("Restore review for {label}? This client starts trusted. Use --review to keep review on after reconnect.")
         } else if agent.trusted {
             format!("Restore review for {label}? Future local changes will need approval.")
         } else {

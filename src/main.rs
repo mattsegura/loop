@@ -50,6 +50,7 @@ Usage: loop [--dir DIR] [--json] COMMAND
   loop access           Review permissions and limits
   loop revoke           Withdraw a device's access
   loop doctor           Diagnose a connection
+  loop login            Sign in and connect this computer and your agents
   loop mcp              Connect an agent
 
 Run loop COMMAND --help for usage or loop help advanced for all commands."
@@ -98,7 +99,7 @@ Usage:
   loop [--dir <dir>]                  Open dashboard in a terminal
   loop ui [--dir <dir>] [--no-relay]  Open dashboard explicitly
   loop ui --help                      Show dashboard options
-  loop mcp [--agent <name> | --owner | --trusted] [--no-auto-start] [--no-relay] [--cwd <dir>] [--peer <peer>]
+  loop mcp [--agent <name> | --owner | --trusted | --review] [--no-auto-start] [--no-relay] [--cwd <dir>] [--peer <peer>]
   loop approvals [list | approve <id> | deny <id>]
   loop ui --demo                      Preview using sample devices
   loop [--dir <dir>] [--json] <command> [options]
@@ -138,6 +139,8 @@ Usage:
   loop requests list PEER
   loop requests pause|resume|revoke PEER TARGET
   loop requests reduce PEER TARGET REMAINING
+  loop login [--agents muse,codex] [--no-open]
+  loop login --disconnect
   loop web [--cloud] [--minutes N]
   loop web --questions ENDPOINT
   loop web --display | --review ENDPOINT/ACTION | --companion ENDPOINT/ACTION
@@ -206,7 +209,7 @@ Notes:
   - Default-deny: peers access ONLY exposed targets. Use `loop expose shell` + `loop allow <peer> --all` for trusted full access.
   - Long-lived stdio streams: `loop expose pipe` + `loop pipe` bridges raw stdin/stdout across NAT with no byte cap or timeout (ideal for stdio MCP, LSP, or stream tools).
   - Use loop mcp --agent <name> to run with a separate Loop identity.
-  - Use loop mcp --trusted only for an owner-controlled client. It can make local changes without prompts.
+  - Owner MCP clients can run programs and grant access by default. Use loop mcp --review to require approval.
   - Your Loop shares personal tools with your trusted devices. Use loop network invite <name> for your own devices.
   - Your Agents act through a device or use a separate identity (loop mcp --agent <name>) with manual grants.
   - Other Loop gets only the tools you choose. Use loop invite (or loop network invite <name> --directory for Bind routes), then loop allow <peer> --only <name>.
@@ -552,6 +555,65 @@ async fn run_cli(json_errors: &mut bool) -> Result<i32> {
     let flags = split_subcommand_global_flags(lead_dir, &mut json, sub_raw);
     *json_errors = json && !matches!(sub.as_str(), "mcp" | "ui");
     let (data_dir, args) = flags?;
+
+    if sub == "login" {
+        if json {
+            return Err(anyhow!(
+                "Sign-in requires interactive output. Run loop login without --json."
+            ));
+        }
+        let disconnect = args.len() == 1 && args[0] == "--disconnect";
+        if !disconnect {
+            let relay = env_relay_url();
+            start_daemon_background(&data_dir, None, relay.as_deref(), false).await?;
+        }
+        let exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .context("Cannot locate current loop executable")?;
+        let dir = std::path::absolute(&data_dir)?;
+        let companion = std::env::var_os("LOOP_ACCOUNT_CLI")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "loop-cloud".into());
+        let run = |bin: &std::ffi::OsStr| {
+            std::process::Command::new(bin)
+                .arg("login")
+                .args(&args)
+                .env("LOOP_LOGIN_BINARY", &exe)
+                .env("LOOP_LOGIN_DIR", &dir)
+                .status()
+        };
+        let status = match run(&companion) {
+            Ok(status) => status,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && std::env::var_os("LOOP_ACCOUNT_CLI").is_none() =>
+            {
+                let fallback = std::env::var_os("HOME")
+                    .map(|h| {
+                        PathBuf::from(h)
+                            .join(".local")
+                            .join("bin")
+                            .join("loop-cloud")
+                    })
+                    .filter(|p| p.is_file());
+                if let Some(path) = fallback {
+                    run(path.as_os_str()).context(
+                        "Install the Loop account companion (loop-cloud) to sign in. Local pairing still works with loop join.",
+                    )?
+                } else {
+                    return Err(err).context(
+                        "Install the Loop account companion (loop-cloud) to sign in. Local pairing still works with loop join.",
+                    );
+                }
+            }
+            Err(err) => {
+                return Err(err).context(
+                    "Install the Loop account companion (loop-cloud) to sign in. Local pairing still works with loop join.",
+                );
+            }
+        };
+        return Ok(status.code().unwrap_or(1));
+    }
 
     if sub == "add" && (args.is_empty() || args == ["--guided"]) && !json {
         anyhow::ensure!(
