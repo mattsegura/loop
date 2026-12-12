@@ -6,17 +6,18 @@ Loop runs on your devices. The CLI, terminal dashboard and local MCP server shar
 
 ## Install
 
-Open Terminal on a Mac or 64-bit Linux machine and paste this command to install Loop and open the dashboard.
+Open Terminal on a Mac or 64-bit Linux machine and paste this command to install Loop (including the `loop-cloud` sign-in companion when Node.js 22.13+ is installed).
 
 ```sh
-curl -fsSL https://github.com/mattsegura/loop/releases/latest/download/install.sh | sh && "$HOME/.local/bin/loop"
+curl -fsSL https://useloop.sh/install | sh
 ```
 
-The [installer](install.sh) selects the current ARM64 or x64 release, checks its SHA-256 digest and installs into `~/.local/bin`. It needs no account or administrator password. To open Loop again, run `loop` or `"$HOME/.local/bin/loop"` if that folder is outside your PATH.
+The [installer](install.sh) selects the current ARM64 or x64 release, checks its SHA-256 digest and installs into `~/.local/bin`. It needs no administrator password.
 
-- **Explore on one device.** Run `"$HOME/.local/bin/loop" ui --demo` for a sample network. Press `q` to quit.
-- **Pair two devices.** On the first, press `s` to start, `i` to invite and `c` to copy. Send the ticket privately. On the other device, press `J`, paste and press Enter. The host chooses what to share. See the [quick start](#quick-start) for individual grants.
-- **Connect an agent.** Use [the local MCP server](#connect-an-agent) by running `loop mcp`.
+- **Sign in and connect your agents.** Run `loop login` to connect this computer, its personal Loop tools (`cmd`, `pipe`, `tcp`, `unix`) and your local agents to your Loop account (`https://useloop.sh/mcp`). Any personal agent signed in to your account on another computer can then call those tools while `shell` and `--manual` tools stay private.
+- **Open the terminal dashboard.** Run `loop` (or `"$HOME/.local/bin/loop"` if `~/.local/bin` is outside your PATH). Run `loop ui --demo` to explore offline.
+- **Pair devices directly (no account).** On the host, press `s` to start, `i` to invite and `c` to copy. On the other device, press `J`, paste and press Enter. See the [quick start](#quick-start) for individual grants.
+- **Connect an agent locally.** Use [the local MCP server](#connect-an-agent) by running `loop mcp`.
 
 You can also [download a binary](https://github.com/mattsegura/loop/releases/latest) or use Homebrew on macOS and Linux.
 
@@ -75,6 +76,12 @@ The graphs show receive and send rates across active peer connections and the hi
 For an isolated live session use `loop ui --dir "$(mktemp -d)" --no-relay`. Press `D` before leaving to stop that temporary daemon. Regular commands including `loop status`, `loop --json peers` and `loop --help` still work. With redirected input or output, bare `loop` prints help.
 
 ## Connect an agent
+
+### Sign in once (recommended)
+
+Run `loop login` on the computer that exposes tools and approve the browser prompt. Then sign in to `https://useloop.sh/mcp` from Muse, Claude Code, Codex, or another MCP client on any computer to see and call your Loop tools. Run `loop login --disconnect` to stop relaying local device tools.
+
+### Local stdio MCP (no account)
 
 Use the same local build for the CLI, dashboard and MCP server. In an MCP client that supports stdio, add one server entry. If the client cannot find `loop` on its PATH, use the absolute path to the executable.
 
