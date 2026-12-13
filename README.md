@@ -57,32 +57,39 @@ cp target/release/loop "$HOME/.local/bin/"
 
 ## Use as an agent plugin
 
-Once `loop` is installed, load this repo directly as a native plugin in Codex or Claude Code (no separate package or build step needed):
+Installing the plugin connects straight to Loop via one-click OAuth (`https://useloop.sh/mcp`) — no local binary or manual setup required to sign in:
+
+```sh
+# Claude Code
+claude mcp add --transport http loop https://useloop.sh/mcp
+
+# Codex
+codex mcp add loop --url https://useloop.sh/mcp
+codex mcp login loop
+```
+
+Or load this repo directly as a plugin in Codex or Claude Code (it uses [`.mcp.json`](.mcp.json) to sign you in via OAuth automatically):
 
 ```sh
 # Codex
-codex plugin marketplace add "$PWD"
+codex plugin marketplace add https://github.com/mattsegura/loop
 codex plugin add loop@loop
 
 # Claude Code
 claude --plugin-dir "$PWD"
 ```
 
-Expose what you want to share, sign in with Loop OAuth, and grant an agent only the exact tools you choose:
+<details>
+<summary>Local-only stdio MCP (no account / offline P2P)</summary>
+
+If you want your agent to talk directly to your local `loop` daemon over stdio without an account, expose what you want, grant the agent exact tools, and point your MCP client at `loop mcp`:
 
 ```sh
 loop up --name studio
 loop expose cmd git --allow-subcmds status,diff,log -- git
 loop expose pipe fs --mcp -- npx -y @modelcontextprotocol/server-filesystem /data
-
-# Pure-Rust OAuth 2.1 sign-in (or --device on headless machines) + scoped agent grants
-loop login
-
-# Or grant tools directly without an account
 loop agents add assistant --only git,studio/fs --ttl 1h
 ```
-
-Any other MCP client can connect directly via stdio:
 
 ```json
 {
@@ -94,6 +101,8 @@ Any other MCP client can connect directly via stdio:
   }
 }
 ```
+
+</details>
 
 ## Connect machines
 
