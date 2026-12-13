@@ -243,8 +243,14 @@ fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
     for name in ["mute", "private"] {
         call(&tv, &["expose", "cmd", name, "--no-args", "--", "/bin/echo", name]);
     }
-    denied(&laptop, &["run", "tv/mute"]);
     call(&tv, &["expose", "shell"]);
+    // Devices inside Your Loop get full access (commands + shell) automatically without `network share`.
+    assert_eq!(call(&laptop, &["run", "tv/mute"])["stdout"], "mute\n");
+    assert_eq!(
+        call(&laptop, &["run", "tv/shell", "--", "/bin/echo", "full"])["stdout"],
+        "full\n"
+    );
+    // Optional restriction: narrow to specific targets only (blocks `private` and `shell`).
     denied(&tv, &["network", "share", "shell"]);
     denied(&tv, &["network", "share", "*"]);
     call(&tv, &["network", "share", "mute"]);
@@ -260,23 +266,32 @@ fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
     assert_eq!(targets[0]["target"], "tv/mute");
     assert_eq!(call(&agent, &["run", "tv/mute"])["stdout"], "mute\n");
     denied(&agent, &["run", "tv/private"]);
+    denied(&agent, &["run", "tv/shell", "--", "/bin/echo", "nope"]);
+    // Re-exposing a target in restricted mode clears its share until re-shared.
     call(&tv, &["expose", "cmd", "mute", "--no-args", "--", "/bin/echo", "mute"]);
     denied(&agent, &["run", "tv/mute"]);
     call(&tv, &["network", "share", "mute"]);
     call(&tv, &["network", "unshare"]);
     denied(&agent, &["run", "tv/mute"]);
-    call(&tv, &["network", "share", "mute"]);
+    // Restoring full access via `network share --all` re-enables all targets including shell.
+    call(&tv, &["network", "share", "--all"]);
+    assert_eq!(call(&agent, &["run", "tv/mute"])["stdout"], "mute\n");
+    assert_eq!(call(&agent, &["run", "tv/private"])["stdout"], "private\n");
+    assert_eq!(
+        call(&agent, &["run", "tv/shell", "--", "/bin/echo", "back"])["stdout"],
+        "back\n"
+    );
     // Restart without the owner. The returning peer
     // announces its address directly to the other member.
     call(&tv, &["down"]);
     call(&tv, &["up", "--no-relay"]);
-    assert_eq!(call(&tv, &["network", "status"])["shared"], json!(["mute"]));
+    assert_eq!(call(&tv, &["network", "status"])["fullAccess"], json!(true));
     std::thread::sleep(Duration::from_millis(450));
     assert_eq!(call(&agent, &["run", "tv/mute"])["stdout"], "mute\n");
     call(&laptop, &["up", "--no-relay"]);
     call(&laptop, &["network", "remove", "agent"]);
     wait_member_count(&tv, 2);
     denied(&agent, &["run", "tv/mute"]);
-    call(&tv, &["network", "share", "mute"]);
+    call(&tv, &["network", "share", "--all"]);
     denied(&agent, &["run", "tv/mute"]);
 }

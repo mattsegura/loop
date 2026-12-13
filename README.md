@@ -6,8 +6,9 @@ Loop Core is a single standalone pure-Rust binary powered by [`iroh`](https://ir
 
 Connect laptops, workstations, GPU servers, and containers across any NAT with:
 - **Cryptographic peer identity & directional trust:** local `0600` Ed25519 keypair (`device.key`), single-use `loop1_` invite tickets, directional trust (`loop join` enables outbound calls without exposing your local targets back), and instant peer revocation (closing sockets and cancelling running commands).
-- **Personal device networks (`loop network`):** owner-signed device rosters so your own machines discover each other directly and share tools without pairwise pairing.
-- **Default-deny whitelists (and optional open mode):** expose specific commands (`loop expose cmd`), long-lived stdio streams (`loop expose pipe`), local TCP/Unix ports (`loop expose tcp|unix`), or open command execution (`loop expose shell` for peers granted `loop allow <peer> --all`).
+- **Personal device networks (`loop network`):** Add only your own trusted devices into one Loop — they discover each other directly and get full access to every exposed target automatically.
+- **Walled 1-to-1 pairing (`loop invite` / `loop join`):** Connect to someone else or an untrusted peer behind a default-deny wall — they can't use anything until you explicitly `expose` and `allow` it.
+- **Five exposure primitives:** expose specific commands (`loop expose cmd`), long-lived stdio streams (`loop expose pipe`), local TCP/Unix ports (`loop expose tcp|unix`), or open command execution (`loop expose shell`).
 
 > Looking for the managed web dashboard, OAuth 2.1 MCP gateway, encrypted Vault, Guard PIN approvals, Profiles, Skills, or hosted Memory? Those live separately in **Loop Cloud** ([useloop.sh](https://useloop.sh)).
 
@@ -40,9 +41,9 @@ cp target/release/loop "$HOME/.local/bin/"
 
 </details>
 
-## Personal device network
+## Personal device network (Your Loop)
 
-Use one invitation per device to let your own devices find each other. The owner signs the device list and controls enrollment. Once enrolled, members can discover each other's shared targets and call them directly even while the owner is offline.
+Add only your own trusted devices. The owner signs the device list and controls enrollment. Once enrolled, members discover each other directly and get **full access** to all exposed targets (even while the owner is offline).
 
 ```sh
 # Laptop (owner)
@@ -55,19 +56,17 @@ loop network invite agent
 loop up --name tv
 loop network join <private-tv-ticket>
 loop expose cmd mute --no-args -- /bin/echo muted
-loop network share mute
 
 # Independent agent machine
 loop up --name agent
 loop network join <private-agent-ticket>
-loop network status
 loop map
 loop run tv/mute
 ```
 
-- Each private ticket works once for one hour. Give it only to the intended device.
-- New network peers start with an empty target list. `loop network share mute,volume` replaces the list for current and future network-managed peers. Replacing or removing a target clears its shared entry. Shell access always requires explicit individual approval.
-- `loop network unshare` clears network grants while keeping separate individual `loop allow` overrides. Inspect peers and grants with `loop peers`.
+- Each private ticket works once for one hour. Give it only to your own devices.
+- Network members get full access to every exposed target on each device by default. To narrow a device to specific targets, run `loop network share mute,volume` (or `loop network unshare` to stop sharing from that device); run `loop network share --all` to restore full access.
+- Separate individual `loop allow` overrides stay independent of network policy. Inspect peers and grants with `loop peers`.
 - Run `loop network remove <peer>` on the owner to revoke that device across the network, including individual grants.
 
 ## Quick Start (1-to-1 pairing)

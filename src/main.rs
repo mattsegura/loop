@@ -31,7 +31,7 @@ Usage:
   loop doctor [peer[/target]]
 
   loop network create | status | invite <name> | join <loopnet1_ticket> [--no-relay]
-  loop network share <target1,target2> | unshare | remove <peer> | transfer <peer> | leave | recover
+  loop network share --all|<target1,target2> | unshare | remove <peer> | transfer <peer> | leave | recover
 
   loop invite [--auto-allow] [--ttl-hours 24] [--max-uses 1]
   loop join <loop1_ticket> [--name <label>] [--relay-url <url>] [--no-relay]
@@ -441,6 +441,7 @@ async fn run_cli() -> Result<i32> {
                     start_daemon_background(&data_dir, None, env_relay_url().as_deref(), words.len() == 3).await?;
                     Action::Join { ticket: ticket.to_string() }
                 }
+                ["share", "--all"] => Action::ShareAll,
                 ["share", targets] => Action::Share {
                     targets: targets.split(',').map(|t| t.trim().to_owned()).collect(),
                 },
@@ -449,7 +450,7 @@ async fn run_cli() -> Result<i32> {
                 ["leave"]=>Action::Leave,
                 ["recover"]=>Action::Recover,
                 ["remove", peer] => Action::Remove { peer: peer.to_string() },
-                _ => return Err(anyhow!("Usage: loop network create | status | invite <name> | join <ticket> [--no-relay] | share <targets> | unshare | remove <peer> | transfer <peer> | leave | recover")),
+                _ => return Err(anyhow!("Usage: loop network create | status | invite <name> | join <ticket> [--no-relay] | share --all|<targets> | unshare | remove <peer> | transfer <peer> | leave | recover")),
             };
             match rpc_call(&data_dir, &DaemonRequest::Network { action }).await? {
                 DaemonData::Report { report } if json => print_json(&report),
@@ -459,9 +460,11 @@ async fn run_cli() -> Result<i32> {
                 DaemonData::Network(n) if json => print_json(&n),
                 DaemonData::Network(n) => {
                     println!(
-                        "Network revision {}. Network-wide targets: {}",
+                        "Network revision {}. Network-wide access: {}",
                         n.revision,
-                        if n.shared.is_empty() {
+                        if n.full_access {
+                            "all (full access)".to_string()
+                        } else if n.shared.is_empty() {
                             "nothing".to_string()
                         } else {
                             n.shared.join(", ")

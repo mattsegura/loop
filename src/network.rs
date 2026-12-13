@@ -36,6 +36,7 @@ pub enum Action {
     Invite { name: String },
     Join { ticket: String },
     Share { targets: Vec<String> },
+    ShareAll,
     Remove { peer: String },
     Transfer { peer: String },
     Leave,
@@ -50,6 +51,7 @@ pub struct Status {
     pub owner: String,
     pub revision: u64,
     pub members: BTreeMap<String, String>,
+    pub full_access: bool,
     pub shared: Vec<String>,
     #[serde(default)]
     pub pending: Vec<String>,
@@ -235,8 +237,11 @@ impl SignedRoster {
 pub struct Network {
     signed: SignedRoster,
     pub(crate) sockets: Vec<std::net::SocketAddr>,
-    // These fields are local only. Explicit grants always take precedence.
+    // These fields are local only. Explicit per-peer grants always take precedence.
     pub(crate) managed: BTreeSet<String>,
+    // By default (restricted = false), devices in Your Loop get full access to all exposed targets.
+    #[serde(default)]
+    restricted: bool,
     shared: Vec<String>,
     invites: BTreeMap<String, (String, u64)>,
     #[serde(default)]
@@ -245,13 +250,26 @@ pub struct Network {
     removals: BTreeMap<String, (u64, u64)>,
 }
 
-// Replacing the command behind an advertised name requires a fresh opt-in.
+fn apply_network_policy(net: &Network, peer: &mut PeerRecord) {
+    if net.restricted {
+        peer.allow_targets = Some(net.shared.clone());
+        peer.full_access = false;
+    } else {
+        peer.allow_targets = None;
+        peer.full_access = true;
+    }
+}
+
+// When this device restricts network access to an explicit target list, replacing a target
+// requires re-sharing it. In full-access mode, all exposed targets remain accessible.
 pub(crate) fn forget_target(st: &mut NodeState, name: &str) {
     if let Some(net) = &mut st.network {
-        net.shared.retain(|target| target != name);
-        for id in &net.managed {
-            if let Some(targets) = st.peers.get_mut(id).and_then(|p| p.allow_targets.as_mut()) {
-                targets.retain(|target| target != name);
+        if net.restricted {
+            net.shared.retain(|target| target != name);
+            for id in &net.managed {
+                if let Some(targets) = st.peers.get_mut(id).and_then(|p| p.allow_targets.as_mut()) {
+                    targets.retain(|target| target != name);
+                }
             }
         }
     }
@@ -303,8 +321,7 @@ fn refresh_roster_contacts(st: &NodeState, r: &mut Roster, me: &str, my_contact:
     }
 }
 
-// Apply only verified, newer membership. Preserve pinned names and local overrides.
-// No automatically discovered peer can ever inherit full access.
+// Apply only verified, newer membership. Preserve pinned names and explicit individual overrides.
 fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<String>> {
     // Fail the transaction before consuming an invite or publishing an update
     // that a peer could not receive over the control protocol.
@@ -323,6 +340,7 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             signed: signed.clone(),
             sockets: Vec::new(),
             managed: BTreeSet::new(),
+            restricted: false,
             shared: vec![],
             invites: BTreeMap::new(),
             confirmed: BTreeSet::new(),
@@ -378,8 +396,7 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
                 if enrolling {
                     net.managed.insert(id.clone());
                     p.status = PeerStatus::Allowed;
-                    p.allow_targets = Some(net.shared.clone());
-                    p.full_access = false;
+                    apply_network_policy(&net, p);
                     p.updated_at = now_unix_secs();
                 }
             }
@@ -393,20 +410,19 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             fallback
         };
         net.managed.insert(id.clone());
-        st.peers.insert(
-            id.clone(),
-            PeerRecord {
-                name,
-                endpoint_id: id.clone(),
-                status: PeerStatus::Allowed,
-                outbound: true,
-                allow_targets: Some(net.shared.clone()),
-                full_access: false,
-                addrs: d.contact.addrs.clone(),
-                relay_url: d.contact.relay.clone(),
-                updated_at: now_unix_secs(),
-            },
-        );
+        let mut peer = PeerRecord {
+            name,
+            endpoint_id: id.clone(),
+            status: PeerStatus::Allowed,
+            outbound: true,
+            allow_targets: None,
+            full_access: true,
+            addrs: d.contact.addrs.clone(),
+            relay_url: d.contact.relay.clone(),
+            updated_at: now_unix_secs(),
+        };
+        apply_network_policy(&net, &mut peer);
+        st.peers.insert(id.clone(), peer);
     }
     net.confirmed.clear();
     if net.signed.roster.owner != signed.roster.owner {
@@ -1150,17 +1166,19 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                         let target = st.targets.get(name).context("Expose the target first")?;
                         ensure!(
                             !target.requires_full_access(),
-                            "Shell access requires an explicit per-peer grant"
+                            "Use `loop network share --all` for full access including shell"
                         );
                     }
                     let net = st.network.as_mut().context("Not in a network")?;
-                    let narrowing = net.shared.iter().any(|n| !targets.contains(n));
+                    let narrowing = !net.restricted || net.shared.iter().any(|n| !targets.contains(n));
+                    net.restricted = true;
                     net.shared = targets.clone();
                     let mut changed = vec![];
                     for id in &net.managed {
                         if let Some(p) = st.peers.get_mut(id) {
                             if p.status == PeerStatus::Allowed {
                                 p.allow_targets = Some(targets.clone());
+                                p.full_access = false;
                                 if narrowing {
                                     changed.push(id.clone());
                                 }
@@ -1171,6 +1189,24 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 })
                 .await?;
             disconnect(s, changed).await;
+        }
+        Action::ShareAll => {
+            s.store
+                .update(|st| {
+                    let net = st.network.as_mut().context("Not in a network")?;
+                    net.restricted = false;
+                    net.shared.clear();
+                    for id in &net.managed {
+                        if let Some(p) = st.peers.get_mut(id) {
+                            if p.status == PeerStatus::Allowed {
+                                p.allow_targets = None;
+                                p.full_access = true;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         Action::Remove { peer } => {
             let ids = remove_member(s, &peer, None).await?;
@@ -1191,6 +1227,7 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     .iter()
                     .map(|(id, d)| (short_device_id(id), d.name.clone()))
                     .collect(),
+                full_access: !n.restricted,
                 shared: n.shared.clone(),
                 pending: r
                     .members
@@ -1295,10 +1332,13 @@ mod tests {
         assert!(enroll(&s, last, code.clone(), contact).await.is_err());
         let saved = NodeState::load_or_create(&dir, None).unwrap();
         assert_eq!(network(&saved).unwrap().signed.roster.members.len(), 41);
-        assert!(!peer_may_access_target(
+        // Devices inside Your Loop get full access automatically by default.
+        assert!(peer_may_access_target(
             &saved.peers[last],
             &saved.targets["ping"]
         ));
+        assert!(saved.peers[last].full_access);
+        // Narrowing to an explicit target list restricts access and drops full_access.
         handle(
             &s,
             Action::Share {
@@ -1315,6 +1355,16 @@ mod tests {
                     .values()
                     .all(|p| peer_may_access_target(p, &st.targets["ping"]) && !p.full_access));
                 network(st).unwrap().signed.clone()
+            })
+            .await;
+        // Restoring full access via ShareAll re-enables full_access across managed members.
+        handle(&s, Action::ShareAll).await.unwrap();
+        s.store
+            .read(|st| {
+                assert!(st
+                    .peers
+                    .values()
+                    .all(|p| peer_may_access_target(p, &st.targets["ping"]) && p.full_access));
             })
             .await;
         let mut replica = NodeState::new(Some("member-1".into()));
