@@ -19,9 +19,10 @@ use crate::exec::{bridge_pipe_child, run_whitelisted_cmd, spawn_pipe_target};
 use crate::identity::{load_or_create_secret_key, now_unix_secs, sha256_hex, short_device_id};
 use crate::protocol::{
     read_json_line, write_json_line, DaemonData, DaemonReply, DaemonRequest, PeerRequest,
-    PeerResponse, RunClientMsg, RunServerMsg, ShutdownReply, TargetSummary, TunnelReadyReply,
-    LOOP_PIPE_ALPN,
+    PeerResponse, PtySize, RunClientMsg, RunServerMsg, ShutdownReply, TargetSummary,
+    TunnelReadyReply, LOOP_PIPE_ALPN,
 };
+use crate::pty::run_whitelisted_pty;
 use crate::router::{resolve_route, target_to_summary, ResolvedRoute};
 use crate::rpc::handle_local_rpc;
 use crate::state::{sanitize_peer_name, ExposedTarget, NodeState, PeerRecord, PeerStatus};
@@ -31,7 +32,7 @@ use crate::transport::{
     bridge_buffered, PeerTransport, HANDSHAKE_TIMEOUT, HEADER_READ_TIMEOUT, TUNNEL_SETUP_TIMEOUT,
     UNKNOWN_PEER_IDLE_TIMEOUT,
 };
-use crate::whitelist::peer_may_access_target;
+use crate::whitelist::{peer_may_access_target, validate_pipe_invocation};
 
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -165,6 +166,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     });
 
     let network_task = tokio::spawn(crate::network::maintain(shared.clone()));
+    let reaper_task = tokio::spawn(run_expiry_reaper(shared.clone()));
 
     // Accept local Unix control socket requests (shut down cleanly on SIGINT or SIGTERM).
     loop {
@@ -191,11 +193,54 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         }
     }
 
+    reaper_task.abort();
     network_task.abort();
     accept_task.abort();
     let _ = std::fs::remove_file(&sock_path);
     shared.transport.close().await;
     Ok(())
+}
+
+async fn run_expiry_reaper(shared: SharedDaemon) {
+    let mut shutdown_rx = shared.shutdown_tx.subscribe();
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = wait_true(&mut shutdown_rx) => break,
+            _ = interval.tick() => {
+                let now = now_unix_secs();
+                let has_expired = shared
+                    .store
+                    .read(|st| {
+                        st.targets.values().any(|t| t.is_expired(now))
+                            || st
+                                .peers
+                                .values()
+                                .any(|p| p.status == PeerStatus::Allowed && p.is_inbound_expired(now))
+                    })
+                    .await;
+                if !has_expired {
+                    continue;
+                }
+                if let Ok(expired_peers) = shared
+                    .store
+                    .update_if(|st| Ok(st.prune_expired()))
+                    .await
+                {
+                    for id in expired_peers {
+                        let outbound = shared
+                            .store
+                            .read(|st| st.peers.get(&id).is_some_and(|p| p.outbound))
+                            .await;
+                        if !outbound {
+                            shared.transport.disconnect_peer_immediately(&id).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn wait_shutdown_signal() {
@@ -433,7 +478,24 @@ async fn handle_incoming_peer_stream(
         return Ok(());
     };
 
+    let checked = matches!(
+        &req,
+        PeerRequest::RunCommand { .. } | PeerRequest::OpenMcp { .. }
+    );
+    let req = match req {
+        PeerRequest::RunCommand { target, args } => PeerRequest::Run {
+            target,
+            args,
+            pty: None,
+        },
+        PeerRequest::OpenMcp { target } => PeerRequest::Tunnel {
+            target,
+            args: vec![],
+        },
+        other => other,
+    };
     match req {
+        PeerRequest::RunCommand { .. } | PeerRequest::OpenMcp { .. } => unreachable!(),
         notice @ (PeerRequest::NetworkRemoved { .. } | PeerRequest::NetworkDeparture { .. }) => {
             let ids = match notice {
                 PeerRequest::NetworkRemoved {
@@ -543,8 +605,17 @@ async fn handle_incoming_peer_stream(
                         }
                     }
 
-                    let auto_allow = match st.consume_invite(&code) {
-                        Ok(a) => a,
+                    // A device has one grant. Combining two clocks can silently extend
+                    // a temporary share to the lifetime of an existing grant.
+                    if st.peers.get(&remote_id).is_some_and(|p|p.allows_inbound())
+                        && st.invites.get(&code_hash).is_some_and(|i|i.grant_ttl_secs.is_some() || i.allow_targets.is_some()) {
+                        return Ok((false,PeerResponse::JoinReply{
+                            ok:false,status:"rejected".into(),host_name,
+                            error:Some("Already connected. Ask the owner to update the existing grant.".into())
+                        }));
+                    }
+                    let consumed = match st.consume_invite(&code) {
+                        Ok(c) => c,
                         Err(err) => {
                             return Ok((
                                 false,
@@ -558,15 +629,25 @@ async fn handle_incoming_peer_stream(
                         }
                     };
 
+                    let now = now_unix_secs();
                     let existing = st.peers.get(&remote_id).cloned();
-                    let was_allowed = existing
-                        .as_ref()
-                        .is_some_and(|p| p.status == PeerStatus::Allowed);
-                    let status = if was_allowed || auto_allow {
+                    let was_allowed = existing.as_ref().is_some_and(|p| p.allows_inbound());
+                    let status = if was_allowed || consumed.auto_allow {
                         PeerStatus::Allowed
                     } else {
                         PeerStatus::Pending
                     };
+                    let invite_expires = consumed
+                        .grant_ttl_secs
+                        .map(|ttl| now.saturating_add(ttl));
+
+                    let (allow_targets, full_access, expires_at) = if was_allowed {
+                        let prev = existing.as_ref().unwrap();
+                        (prev.allow_targets.clone(), prev.full_access, prev.expires_at)
+                    } else {
+                        (consumed.allow_targets, false, invite_expires)
+                    };
+
                     // Keep our existing locally pinned label if already enrolled so a remote peer
                     // cannot rename itself to collide with another peer.
                     let final_name = existing
@@ -581,16 +662,12 @@ async fn handle_incoming_peer_stream(
                             name: final_name,
                             status,
                             outbound: existing.as_ref().is_some_and(|p| p.outbound),
-                            allow_targets: if was_allowed {
-                                existing.as_ref().and_then(|p| p.allow_targets.clone())
-                            } else {
-                                None
-                            },
-                            full_access: was_allowed
-                                && existing.as_ref().is_some_and(|p| p.full_access),
+                            allow_targets,
+                            full_access,
+                            expires_at,
                             addrs,
                             relay_url,
-                            updated_at: now_unix_secs(),
+                            updated_at: now,
                         },
                     );
 
@@ -635,14 +712,15 @@ async fn handle_incoming_peer_stream(
                         };
                     };
                     if !peer.allows_inbound() {
+                        let eff = peer.effective_status(now_unix_secs());
                         return PeerResponse::MapReply {
                             ok: false,
                             machine,
                             targets: vec![],
-                            access: Some(peer.status),
+                            access: Some(eff),
                             error: Some(format!(
                                 "Peer inbound status is \"{}\"; host must run `loop allow {}`.",
-                                peer.status.as_str(),
+                                eff.as_str(),
                                 short_device_id(&remote_id)
                             )),
                         };
@@ -667,7 +745,7 @@ async fn handle_incoming_peer_stream(
             let _ = send.finish();
         }
 
-        PeerRequest::Run { target, args } => {
+        PeerRequest::Run { target, args, pty } => {
             let Some(_run_permit) = shared.transport.try_acquire_run() else {
                 write_json_line(
                     &mut send,
@@ -688,6 +766,7 @@ async fn handle_incoming_peer_stream(
             let auth_res = shared
                 .store
                 .read(|st| {
+                    let now = now_unix_secs();
                     let Some(peer) = st.peers.get(&remote_id) else {
                         return Err((126, "Peer is not enrolled on this host.".to_string()));
                     };
@@ -696,16 +775,22 @@ async fn handle_incoming_peer_stream(
                             126,
                             format!(
                                 "Peer inbound status is \"{}\", not allowed.",
-                                peer.status.as_str()
+                                peer.effective_status(now).as_str()
                             ),
                         ));
                     }
-                    let Some(exposed) = st.targets.get(&target).cloned() else {
+                    let Some(exposed) = st
+                        .targets
+                        .get(&target)
+                        .filter(|t| !t.is_expired(now))
+                        .cloned()
+                    else {
                         return Err((
                             127,
                             format!("Target \"{target}\" is not exposed on this host."),
                         ));
                     };
+                    if checked && exposed.kind_str()!="cmd" {return Err((126,"Command has changed. Refresh tools.".into()));}
                     if !peer_may_access_target(peer, &exposed) {
                         let msg = if exposed.requires_full_access() && !peer.full_access {
                             format!(
@@ -717,11 +802,12 @@ async fn handle_incoming_peer_stream(
                         };
                         return Err((126, msg));
                     }
-                    Ok(exposed)
+                    let deadline = min_expiry(peer.expires_at, exposed.expires_at());
+                    Ok((exposed, deadline))
                 })
                 .await;
 
-            let exposed = match auth_res {
+            let (exposed, deadline) = match auth_res {
                 Ok(v) => v,
                 Err((code, msg)) => {
                     write_json_line(
@@ -739,49 +825,72 @@ async fn handle_incoming_peer_stream(
                 }
             };
 
-            let (cancel_rx, cancel_monitor) =
-                spawn_peer_cancel_monitor(&shared, &conn, remote_ep).await;
+            let (cancel_rx, _cancel_guard) =
+                spawn_peer_cancel_monitor(&shared, &conn, remote_ep, deadline).await;
 
             let writer = Arc::new(Mutex::new(send));
-            let exec_res = run_whitelisted_cmd(
-                &exposed,
-                &args,
-                &mut reader,
-                writer.clone(),
-                cancel_rx,
-                false,
-            )
-            .await;
-            cancel_monitor.abort();
+            let exec_res = if let Some(size) = pty {
+                run_whitelisted_pty(
+                    &exposed,
+                    &args,
+                    size,
+                    &mut reader,
+                    writer.clone(),
+                    cancel_rx,
+                    false,
+                )
+                .await
+            } else {
+                run_whitelisted_cmd(
+                    &exposed,
+                    &args,
+                    &mut reader,
+                    writer.clone(),
+                    cancel_rx,
+                    false,
+                )
+                .await
+            };
             exec_res?;
             let mut guard = writer.lock().await;
             let _ = guard.finish();
         }
 
-        PeerRequest::Tunnel { target } => {
+        PeerRequest::Tunnel { target, args } => {
             let auth_res = shared
                 .store
                 .read(|st| {
+                    let now = now_unix_secs();
                     let Some(peer) = st.peers.get(&remote_id) else {
                         return Err("Peer is not enrolled on this host.".to_string());
                     };
                     if !peer.allows_inbound() {
                         return Err(format!(
                             "Access denied for tunnel target \"{target}\" (peer status: {}).",
-                            peer.status.as_str()
+                            peer.effective_status(now).as_str()
                         ));
                     }
-                    let Some(exposed) = st.targets.get(&target).cloned() else {
+                    let Some(exposed) = st
+                        .targets
+                        .get(&target)
+                        .filter(|t| !t.is_expired(now))
+                        .cloned()
+                    else {
                         return Err(format!("Target \"{target}\" is not exposed on this host."));
                     };
                     if !peer_may_access_target(peer, &exposed) {
                         return Err(format!("Access denied for tunnel target \"{target}\"."));
                     }
-                    Ok(exposed)
+                    if checked && exposed.kind_str() != "mcp" {
+                        return Err("This is not a shared MCP server.".into());
+                    }
+                    validate_pipe_invocation(&exposed, &args).map_err(|e| e.to_string())?;
+                    let deadline = min_expiry(peer.expires_at, exposed.expires_at());
+                    Ok((exposed, deadline))
                 })
                 .await;
 
-            let exposed = match auth_res {
+            let (exposed, deadline) = match auth_res {
                 Ok(v) => v,
                 Err(msg) => {
                     write_json_line(
@@ -797,11 +906,10 @@ async fn handle_incoming_peer_stream(
                 }
             };
 
-            let (mut cancel_rx, cancel_monitor) =
-                spawn_peer_cancel_monitor(&shared, &conn, remote_ep).await;
+            let (mut cancel_rx, _cancel_guard) =
+                spawn_peer_cancel_monitor(&shared, &conn, remote_ep, deadline).await;
 
             if *cancel_rx.borrow() {
-                cancel_monitor.abort();
                 let _ = send.finish();
                 return Ok(());
             }
@@ -815,7 +923,6 @@ async fn handle_incoming_peer_stream(
                     match conn_res {
                         Some(Ok(Ok(tcp))) => {
                             if *cancel_rx.borrow() {
-                                cancel_monitor.abort();
                                 let _ = send.finish();
                                 return Ok(());
                             }
@@ -853,7 +960,6 @@ async fn handle_incoming_peer_stream(
                             let _ = send.finish();
                         }
                         None => {
-                            cancel_monitor.abort();
                             let _ = send.finish();
                             return Ok(());
                         }
@@ -867,7 +973,6 @@ async fn handle_incoming_peer_stream(
                     match conn_res {
                         Some(Ok(Ok(unix))) => {
                             if *cancel_rx.borrow() {
-                                cancel_monitor.abort();
                                 let _ = send.finish();
                                 return Ok(());
                             }
@@ -905,7 +1010,6 @@ async fn handle_incoming_peer_stream(
                             let _ = send.finish();
                         }
                         None => {
-                            cancel_monitor.abort();
                             let _ = send.finish();
                             return Ok(());
                         }
@@ -928,10 +1032,15 @@ async fn handle_incoming_peer_stream(
                         )
                         .await?;
                         let _ = send.finish();
-                        cancel_monitor.abort();
                         return Ok(());
                     };
-                    match spawn_pipe_target(&program, &fixed_args, cwd.as_deref(), &env_allow) {
+                    match spawn_pipe_target(
+                        &program,
+                        &fixed_args,
+                        &args,
+                        cwd.as_deref(),
+                        &env_allow,
+                    ) {
                         Ok(spawned) => {
                             write_json_line(
                                 &mut send,
@@ -970,19 +1079,48 @@ async fn handle_incoming_peer_stream(
                     let _ = send.finish();
                 }
             }
-            cancel_monitor.abort();
         }
     }
 
     Ok(())
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn min_expiry(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+async fn wait_expiry(expires_at: Option<u64>) {
+    let Some(exp) = expires_at else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let now = now_unix_secs();
+    if exp <= now {
+        return;
+    }
+    tokio::time::sleep(Duration::from_secs(exp - now)).await;
+}
+
 async fn spawn_peer_cancel_monitor(
     shared: &SharedDaemon,
     conn: &iroh::endpoint::Connection,
     remote_ep: EndpointId,
-) -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
-    let already_closed = conn.close_reason().is_some();
+    expires_at: Option<u64>,
+) -> (watch::Receiver<bool>, AbortOnDrop) {
+    let already_expired = expires_at.is_some_and(|exp| exp <= now_unix_secs());
+    let already_closed = conn.close_reason().is_some() || already_expired;
     let (cancel_tx, cancel_rx) = watch::channel(already_closed);
     let mut peer_cancel = shared.transport.subscribe_peer_cancel(remote_ep).await;
     let mut shutdown_rx = shared.shutdown_tx.subscribe();
@@ -995,10 +1133,31 @@ async fn spawn_peer_cancel_monitor(
             _ = conn_watch.closed() => {}
             _ = wait_true(&mut peer_cancel) => {}
             _ = wait_true(&mut shutdown_rx) => {}
+            _ = wait_expiry(expires_at) => {}
         }
         let _ = cancel_tx.send(true);
     });
-    (cancel_rx, handle)
+    (cancel_rx, AbortOnDrop(handle))
+}
+
+fn spawn_local_cancel_monitor(
+    shared: &SharedDaemon,
+    expires_at: Option<u64>,
+) -> (watch::Receiver<bool>, AbortOnDrop) {
+    let mut shutdown_rx = shared.shutdown_tx.subscribe();
+    let already_done = *shutdown_rx.borrow() || expires_at.is_some_and(|exp| exp <= now_unix_secs());
+    let (cancel_tx, cancel_rx) = watch::channel(already_done);
+    let handle = tokio::spawn(async move {
+        if already_done {
+            return;
+        }
+        tokio::select! {
+            _ = wait_true(&mut shutdown_rx) => {}
+            _ = wait_expiry(expires_at) => {}
+        }
+        let _ = cancel_tx.send(true);
+    });
+    (cancel_rx, AbortOnDrop(handle))
 }
 
 async fn wait_true(rx: &mut watch::Receiver<bool>) {
@@ -1029,12 +1188,18 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
     };
 
     match req {
-        DaemonRequest::Run { target, args } => {
-            handle_local_run(shared, target, args, reader, w).await?;
+        DaemonRequest::RunCommand { target, args } => {
+            return handle_local_run(shared, target, args, None, reader, w, true).await;
+        }
+        DaemonRequest::OpenMcp { target } => {
+            return handle_local_tunnel(shared, target, vec![], reader, w, true).await;
+        }
+        DaemonRequest::Run { target, args, pty } => {
+            handle_local_run(shared, target, args, pty, reader, w,false).await?;
             return Ok(());
         }
-        DaemonRequest::Tunnel { target } => {
-            handle_local_tunnel(shared, target, reader, w).await?;
+        DaemonRequest::Tunnel { target, args } => {
+            handle_local_tunnel(shared, target, args, reader, w,false).await?;
             return Ok(());
         }
         DaemonRequest::Shutdown => {
@@ -1061,8 +1226,10 @@ async fn handle_local_run<R, W>(
     shared: SharedDaemon,
     raw_target: String,
     args: Vec<String>,
+    pty: Option<PtySize>,
     mut client_reader: BufReader<R>,
     mut client_writer: W,
+    checked: bool,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -1088,6 +1255,18 @@ where
 
     match route {
         ResolvedRoute::Local { target } => {
+            if checked && target.kind_str() != "cmd" {
+                return write_json_line(
+                    &mut client_writer,
+                    &RunServerMsg::Exit {
+                        code: 126,
+                        timed_out: false,
+                        truncated: false,
+                        error: Some("Command has changed. Refresh tools.".into()),
+                    },
+                )
+                .await;
+            }
             let Some(_run_permit) = shared.transport.try_acquire_run() else {
                 write_json_line(
                     &mut client_writer,
@@ -1102,9 +1281,23 @@ where
                 return Ok(());
             };
             let writer = Arc::new(Mutex::new(client_writer));
-            let cancel_rx = shared.shutdown_tx.subscribe();
-            run_whitelisted_cmd(&target, &args, &mut client_reader, writer, cancel_rx, true)
+            let (cancel_rx, _cancel_guard) =
+                spawn_local_cancel_monitor(&shared, target.expires_at());
+            if let Some(size) = pty {
+                run_whitelisted_pty(
+                    &target,
+                    &args,
+                    size,
+                    &mut client_reader,
+                    writer,
+                    cancel_rx,
+                    true,
+                )
                 .await?;
+            } else {
+                run_whitelisted_cmd(&target, &args, &mut client_reader, writer, cancel_rx, true)
+                    .await?;
+            }
         }
         ResolvedRoute::Remote { peer, target_name } => {
             let (conn, mut quic_send, quic_recv, is_new) = match shared
@@ -1133,9 +1326,17 @@ where
 
             write_json_line(
                 &mut quic_send,
-                &PeerRequest::Run {
-                    target: target_name,
-                    args,
+                &if checked {
+                    PeerRequest::RunCommand {
+                        target: target_name,
+                        args,
+                    }
+                } else {
+                    PeerRequest::Run {
+                        target: target_name,
+                        args,
+                        pty,
+                    }
                 },
             )
             .await?;
@@ -1222,8 +1423,10 @@ where
 async fn handle_local_tunnel(
     shared: SharedDaemon,
     raw_target: String,
+    args: Vec<String>,
     client_reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut client_writer: tokio::net::unix::OwnedWriteHalf,
+    checked: bool,
 ) -> Result<()> {
     let ep_id = shared.transport.endpoint_id();
     let route = match resolve_route(&shared.store, &ep_id, &raw_target).await {
@@ -1236,11 +1439,23 @@ async fn handle_local_tunnel(
 
     match route {
         ResolvedRoute::Local { target } => {
-            let mut shutdown_rx = shared.shutdown_tx.subscribe();
+            if checked && target.kind_str() != "mcp" {
+                return write_json_line(
+                    &mut client_writer,
+                    &DaemonReply::err("This is not a shared MCP server."),
+                )
+                .await;
+            }
+            if let Err(err) = validate_pipe_invocation(&target, &args) {
+                write_json_line(&mut client_writer, &DaemonReply::err(err.to_string())).await?;
+                return Ok(());
+            }
+            let (mut shutdown_rx, _cancel_guard) =
+                spawn_local_cancel_monitor(&shared, target.expires_at());
             if *shutdown_rx.borrow() {
                 let _ = write_json_line(
                     &mut client_writer,
-                    &DaemonReply::err("Daemon is shutting down."),
+                    &DaemonReply::err("Daemon is shutting down or target expired."),
                 )
                 .await;
                 return Ok(());
@@ -1374,7 +1589,13 @@ async fn handle_local_tunnel(
                         .await?;
                         return Ok(());
                     };
-                    match spawn_pipe_target(&program, &fixed_args, cwd.as_deref(), &env_allow) {
+                    match spawn_pipe_target(
+                        &program,
+                        &fixed_args,
+                        &args,
+                        cwd.as_deref(),
+                        &env_allow,
+                    ) {
                         Ok(spawned) => {
                             write_json_line(
                                 &mut client_writer,
@@ -1429,8 +1650,15 @@ async fn handle_local_tunnel(
 
             write_json_line(
                 &mut quic_send,
-                &PeerRequest::Tunnel {
-                    target: target_name,
+                &if checked {
+                    PeerRequest::OpenMcp {
+                        target: target_name,
+                    }
+                } else {
+                    PeerRequest::Tunnel {
+                        target: target_name,
+                        args,
+                    }
                 },
             )
             .await?;

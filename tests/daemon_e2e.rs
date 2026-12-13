@@ -295,3 +295,40 @@ fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
     call(&tv, &["network", "share", "--all"]);
     denied(&agent, &["run", "tv/mute"]);
 }
+
+#[test]
+fn agent_discovery_and_run() {
+    let tmp = TempDir::new("agent");
+    let call = |args: &[&str]| run_loop_json(tmp.path(), None, args);
+    let (ok, schema) = call(&["schema"]);
+    assert!(ok);
+    assert_eq!(schema["version"], env!("CARGO_PKG_VERSION"));
+    for entry in schema["commands"].as_array().unwrap() {
+        let mut args: Vec<_> = entry["name"].as_str().unwrap().split_whitespace().collect();
+        args.push("--help");
+        assert!(call(&args).0, "{args:?}");
+    }
+    assert_eq!(call(&["run"]).1["code"], "invalid_arguments");
+    assert_eq!(call(&["run", "--timeout", "0", "agent/demo"]).1["code"], "invalid_arguments");
+    let (ok, preview) = call(&["run", "--dry-run", "--operation-id", "one", "agent/demo", "--", "--help", "--json"]);
+    assert!(ok);
+    assert_eq!(preview["args"], json!(["--help", "--json"]));
+    assert!(!tmp.path().join("operations").exists());
+    assert!(call(&["up", "--name", "agent", "--no-relay"]).0);
+    assert!(call(&["expose", "cmd", "demo", "--", "/bin/echo"]).0);
+    for name in ["inventory", "search", "map"] {
+        let (ok, result) = call(&[name, "--peer", "agent"]);
+        assert!(ok);
+        assert_eq!(result["targets"][0]["target"], "agent/demo");
+    }
+    assert_eq!(call(&["inspect", "agent/demo"]).1["target"]["kind"], "cmd");
+    assert_eq!(call(&["inspect", "agent/dem"]).1["code"], "target_unavailable");
+    let run = ["run", "--no-input", "--operation-id", "one", "agent/demo", "--", "hello"];
+    assert_eq!(call(&run).1["stdout"], "hello\n");
+    assert_eq!(call(&run).1["code"], "duplicate_operation");
+    assert!(call(&["expose", "cmd", "wait", "--", "/bin/sleep", "4"]).0);
+    let (ok, result) = call(&["run", "--timeout", "1", "--no-input", "agent/wait"]);
+    assert!(!ok);
+    assert_eq!(result["code"], "timeout");
+    assert_eq!(result["retryable"], false);
+}

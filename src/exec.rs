@@ -21,15 +21,15 @@ use crate::sys::kill_process_group;
 use crate::whitelist::validate_cmd_invocation;
 
 pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB total stdout+stderr cap
-const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const SAFE_BASE_ENV: &[&str] = &[
+pub(crate) const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SAFE_BASE_ENV: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "TMP", "TEMP",
 ];
 
-struct ProcessGroupGuard(Option<u32>);
+pub(crate) struct ProcessGroupGuard(pub(crate) Option<u32>);
 
 impl ProcessGroupGuard {
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -40,7 +40,7 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
@@ -330,6 +330,9 @@ where
                             }
                         }
                     }
+                    Ok(Some(RunClientMsg::Resize { .. })) => {
+                        // Non-PTY commands ignore terminal resize frames.
+                    }
                     Ok(Some(RunClientMsg::Eof)) => {
                         if let Some(mut sin) = child_stdin.take() {
                             let _ = tokio::time::timeout(
@@ -454,7 +457,7 @@ where
     Ok(())
 }
 
-async fn write_server_msg<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_server_msg<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &RunServerMsg,
 ) -> Result<()> {
@@ -463,7 +466,7 @@ async fn write_server_msg<W: AsyncWrite + Unpin>(
         .map_err(|_| anyhow!("Timed out writing stream frame"))?
 }
 
-async fn send_exit_error<W: AsyncWrite + Unpin>(
+pub(crate) async fn send_exit_error<W: AsyncWrite + Unpin>(
     writer: &Arc<Mutex<W>>,
     code: i32,
     error: String,
@@ -496,11 +499,13 @@ pub struct SpawnedPipe {
 pub fn spawn_pipe_target(
     program: &str,
     fixed_args: &[String],
+    caller_args: &[String],
     cwd: Option<&str>,
     env_allow: &[String],
 ) -> Result<SpawnedPipe> {
     let mut cmd = Command::new(program);
     cmd.args(fixed_args)
+        .args(caller_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -627,6 +632,8 @@ mod tests {
             env_allow: vec![],
             timeout_secs,
             description: String::new(),
+            expires_at: None,
+            ephemeral: false,
         }
     }
 

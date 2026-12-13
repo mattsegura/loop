@@ -7,6 +7,7 @@ pub mod exec;
 pub mod identity;
 pub mod network;
 pub mod protocol;
+pub mod pty;
 pub mod router;
 pub mod rpc;
 pub mod state;

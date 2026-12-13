@@ -22,6 +22,7 @@ curl -fsSL https://useloop.sh/install | sh
 
 The [installer](install.sh) selects the current ARM64 or x64 release, checks its SHA-256 digest, installs `loop` into `~/.local/bin`, and installs the `loop` agent skill into `~/.agents/skills/loop/SKILL.md` (linked for detected coding agents; set `LOOP_NO_SKILL=1` to skip).
 
+- **Update anytime:** Run `loop update` to fetch the latest verified release and refresh the agent skill.
 - **Sign in (optional):** Run `loop login` to sign in and connect this computer to your Loop (`loop login --disconnect` to stop). Local pairing and personal networks work without an account.
 
 You can also [download a binary](https://github.com/mattsegura/loop/releases/latest) or use Homebrew on macOS and Linux:
@@ -29,6 +30,28 @@ You can also [download a binary](https://github.com/mattsegura/loop/releases/lat
 ```sh
 brew install mattsegura/tap/loop
 ```
+
+### Update Loop
+
+Run `loop update` to install the latest stable release. Use `loop update --check` to check first, or `loop --json update --check` in automation. Older versions without the command can rerun the installer above once a release with the updater is available. Homebrew users should run `brew upgrade mattsegura/tap/loop`.
+
+The updater checks the GitHub release asset’s SHA-256 digest and replaces the executable in place. It skips downgrades, leaves running daemons alone and only refreshes the bundled skill if it still matches the installed version. Set `LOOP_BIN_DIR` for a custom standalone install. Restart a running daemon with `loop down && loop up` when it’s safe to interrupt connections.
+
+### Use Loop from an agent
+
+For the installable agent plugin (one-click Loop OAuth + local P2P MCP for Codex, Claude Code, and other MCP clients), use the separate **Agent Connect** package. Mark MCP pipes with `--mcp` when exposing them via Loop Core.
+
+```sh
+loop schema                         # JSON command catalog
+loop run --help
+loop --json inventory
+loop --json search git
+loop --json inspect studio/git      # use the exact target from search
+loop --json run --dry-run studio/git -- status
+loop --json run --no-input --timeout 30 --operation-id job-42 studio/git -- status
+```
+
+A dry run previews the parsed arguments offline. It cannot verify permissions or reachability. Put program arguments after `--`. A client timeout stops waiting and leaves the outcome uncertain. An operation ID reserves one attempt in the local Loop data directory, even if the attempt fails. Reusing it blocks another execution without replaying output. Check the original outcome before choosing a new ID.
 
 <details>
 <summary>Build from source with stable Rust</summary>
@@ -78,7 +101,7 @@ loop run tv/mute
 ```sh
 loop up --name workstation
 loop expose cmd git --allow-subcmds status,diff,log -- git
-loop expose pipe fs-mcp -- npx -y @modelcontextprotocol/server-filesystem /data
+loop expose pipe fs-mcp --mcp -- npx -y @modelcontextprotocol/server-filesystem /data
 loop expose tcp ollama :11434
 loop expose list
 loop invite

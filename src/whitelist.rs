@@ -44,9 +44,12 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 /// Checks if a peer may access a target inbound (enforces `status == Allowed`,
-/// `--only` allowlists, and `full_access` for `shell`).
+/// unexpired peer grant and target TTL, `--only` allowlists, and `full_access` for `shell`).
 pub fn peer_may_access_target(peer: &PeerRecord, target: &ExposedTarget) -> bool {
     if !peer.allows_inbound() {
+        return false;
+    }
+    if target.is_expired(crate::identity::now_unix_secs()) {
         return false;
     }
     if target.requires_full_access() && !peer.full_access {
@@ -67,6 +70,49 @@ pub fn peer_may_access_target(peer: &PeerRecord, target: &ExposedTarget) -> bool
     }
 }
 
+fn validate_caller_args(
+    name: &str,
+    allow_args: bool,
+    allowed_subcommands: &[String],
+    caller_args: &[String],
+) -> Result<()> {
+    if caller_args.len() > MAX_CALLER_ARGS {
+        return Err(anyhow!(
+            "Too many arguments for \"{name}\" (max {MAX_CALLER_ARGS})"
+        ));
+    }
+    if !allow_args && !caller_args.is_empty() {
+        return Err(anyhow!(
+            "Target \"{name}\" does not allow caller arguments (locked to fixed args)"
+        ));
+    }
+    for (idx, arg) in caller_args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err(anyhow!("Argument {idx} contains a NUL byte"));
+        }
+        if arg.len() > MAX_ARG_BYTES {
+            return Err(anyhow!(
+                "Argument {idx} exceeds maximum length ({MAX_ARG_BYTES} bytes)"
+            ));
+        }
+    }
+    if !allowed_subcommands.is_empty() {
+        let first = caller_args.first().map(|s| s.as_str()).ok_or_else(|| {
+            anyhow!(
+                "Target \"{name}\" requires one of these subcommands: {}",
+                allowed_subcommands.join(", ")
+            )
+        })?;
+        if !allowed_subcommands.iter().any(|s| s == first) {
+            return Err(anyhow!(
+                "Subcommand \"{first}\" is not whitelisted for \"{name}\" (allowed: {})",
+                allowed_subcommands.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates caller arguments against a whitelisted `Cmd` or trusted `Shell` target (fail-closed).
 pub fn validate_cmd_invocation(target: &ExposedTarget, caller_args: &[String]) -> Result<()> {
     match target {
@@ -75,43 +121,7 @@ pub fn validate_cmd_invocation(target: &ExposedTarget, caller_args: &[String]) -
             allow_args,
             allowed_subcommands,
             ..
-        } => {
-            if caller_args.len() > MAX_CALLER_ARGS {
-                return Err(anyhow!(
-                    "Too many arguments for \"{name}\" (max {MAX_CALLER_ARGS})"
-                ));
-            }
-            if !allow_args && !caller_args.is_empty() {
-                return Err(anyhow!(
-                    "Target \"{name}\" does not allow caller arguments (locked to fixed args)"
-                ));
-            }
-            for (idx, arg) in caller_args.iter().enumerate() {
-                if arg.contains('\0') {
-                    return Err(anyhow!("Argument {idx} contains a NUL byte"));
-                }
-                if arg.len() > MAX_ARG_BYTES {
-                    return Err(anyhow!(
-                        "Argument {idx} exceeds maximum length ({MAX_ARG_BYTES} bytes)"
-                    ));
-                }
-            }
-            if !allowed_subcommands.is_empty() {
-                let first = caller_args.first().map(|s| s.as_str()).ok_or_else(|| {
-                    anyhow!(
-                        "Target \"{name}\" requires one of these subcommands: {}",
-                        allowed_subcommands.join(", ")
-                    )
-                })?;
-                if !allowed_subcommands.iter().any(|s| s == first) {
-                    return Err(anyhow!(
-                        "Subcommand \"{first}\" is not whitelisted for \"{name}\" (allowed: {})",
-                        allowed_subcommands.join(", ")
-                    ));
-                }
-            }
-            Ok(())
-        }
+        } => validate_caller_args(name, *allow_args, allowed_subcommands, caller_args),
         ExposedTarget::Shell { name, .. } => {
             if caller_args.is_empty() {
                 return Err(anyhow!(
@@ -145,6 +155,30 @@ pub fn validate_cmd_invocation(target: &ExposedTarget, caller_args: &[String]) -
             "Target \"{}\" is a {} tunnel target, not a command (use `loop tunnel` or `loop pipe`)",
             target.name(),
             target.kind_str()
+        )),
+    }
+}
+
+/// Validates caller arguments against a `Pipe`, `Tcp`, or `Unix` tunnel target (fail-closed).
+pub fn validate_pipe_invocation(target: &ExposedTarget, caller_args: &[String]) -> Result<()> {
+    match target {
+        ExposedTarget::Pipe {
+            name,
+            allow_args,
+            allowed_subcommands,
+            ..
+        } => validate_caller_args(name, *allow_args, allowed_subcommands, caller_args),
+        ExposedTarget::Tcp { name, .. } | ExposedTarget::Unix { name, .. } => {
+            if !caller_args.is_empty() {
+                return Err(anyhow!(
+                    "Target \"{name}\" is a {} tunnel target and does not accept arguments",
+                    target.kind_str()
+                ));
+            }
+            Ok(())
+        }
+        ExposedTarget::Cmd { name, .. } | ExposedTarget::Shell { name, .. } => Err(anyhow!(
+            "Target \"{name}\" is a command target; use `loop run` instead."
         )),
     }
 }
@@ -210,6 +244,7 @@ mod tests {
             outbound: true,
             allow_targets: None,
             full_access: false,
+            expires_at: None,
             addrs: vec![],
             relay_url: None,
             updated_at: 1,
@@ -224,6 +259,8 @@ mod tests {
             env_allow: vec![],
             timeout_secs: 30,
             description: String::new(),
+            expires_at: None,
+            ephemeral: false,
         };
         assert!(!peer_may_access_target(&peer, &target));
     }
@@ -240,6 +277,8 @@ mod tests {
             env_allow: vec![],
             timeout_secs: 30,
             description: String::new(),
+            expires_at: None,
+            ephemeral: false,
         };
         assert!(validate_cmd_invocation(&target, &["status".into()]).is_ok());
         assert!(validate_cmd_invocation(&target, &["push".into()]).is_err());
@@ -255,6 +294,8 @@ mod tests {
             env_allow: vec![],
             timeout_secs: 10,
             description: String::new(),
+            expires_at: None,
+            ephemeral: false,
         };
         assert!(validate_cmd_invocation(&locked, &[]).is_ok());
         assert!(validate_cmd_invocation(&locked, &["-r".into()]).is_err());

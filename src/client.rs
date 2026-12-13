@@ -200,13 +200,23 @@ pub async fn start_daemon_background(
 }
 
 /// Runs a streaming command through the local daemon and pipes live stdin/stdout/stderr.
-/// Forwards Ctrl+C as `RunClientMsg::Cancel` so remote/local process groups terminate immediately.
+/// Forwards Ctrl+C as `RunClientMsg::Cancel` in non-PTY mode, or enters raw terminal mode and
+/// forwards `SIGWINCH` resizes when `DaemonRequest::Run { pty: Some(_), .. }` is used.
 pub async fn run_streaming(
     data_dir: &Path,
     req: &DaemonRequest,
     pipe_stdin: bool,
     json_mode: bool,
+    timeout_secs: Option<u32>,
 ) -> Result<(i32, Option<serde_json::Value>)> {
+    let pty_mode = matches!(req, DaemonRequest::Run { pty: Some(_), .. });
+    let raw_guard = if pty_mode {
+        crate::pty::RawTerminalGuard::enter()?
+    } else {
+        None
+    };
+    let in_raw_mode = raw_guard.is_some();
+
     let stream = connect_daemon(data_dir).await?;
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -215,6 +225,36 @@ pub async fn run_streaming(
         let mut guard = writer.lock().await;
         write_json_line(&mut *guard, req).await?;
     }
+
+    let resize_task = if in_raw_mode {
+        #[cfg(unix)]
+        {
+            let resize_writer = writer.clone();
+            Some(tokio::spawn(async move {
+                use tokio::signal::unix::{signal, SignalKind};
+                let Ok(mut sigwinch) = signal(SignalKind::window_change()) else {
+                    return;
+                };
+                while sigwinch.recv().await.is_some() {
+                    let size = crate::pty::terminal_size();
+                    let msg = RunClientMsg::Resize {
+                        cols: size.cols,
+                        rows: size.rows,
+                    };
+                    let mut guard = resize_writer.lock().await;
+                    if write_json_line(&mut *guard, &msg).await.is_err() {
+                        break;
+                    }
+                }
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    } else {
+        None
+    };
 
     let stdin_writer = writer.clone();
     let stdin_task = tokio::spawn(async move {
@@ -254,6 +294,13 @@ pub async fn run_streaming(
     let mut final_timed_out = false;
     let mut final_truncated = false;
     let final_error: Option<String>;
+    let deadline = async {
+        match timeout_secs {
+            Some(s) => tokio::time::sleep(std::time::Duration::from_secs(s.into())).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(deadline);
 
     loop {
         tokio::select! {
@@ -299,7 +346,13 @@ pub async fn run_streaming(
                     }
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut deadline => {
+                final_code = 124;
+                final_timed_out = true;
+                final_error = Some("Client timeout. Execution outcome unknown.".into());
+                break;
+            }
+            _ = wait_client_cancel(in_raw_mode) => {
                 let mut guard = writer.lock().await;
                 let _ = write_json_line(&mut *guard, &RunClientMsg::Cancel).await;
                 final_code = 130;
@@ -310,9 +363,13 @@ pub async fn run_streaming(
     }
 
     stdin_task.abort();
+    if let Some(handle) = resize_task {
+        handle.abort();
+    }
+    drop(raw_guard);
 
     if json_mode {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "ok": final_code == 0 && final_error.is_none(),
             "exitCode": final_code,
             "timedOut": final_timed_out,
@@ -321,6 +378,17 @@ pub async fn run_streaming(
             "stderr": String::from_utf8_lossy(&stderr_buf),
             "error": final_error,
         });
+        if final_code != 0 || final_error.is_some() || final_timed_out {
+            payload["ok"] = false.into();
+            payload["retryable"] = false.into();
+            payload["code"] = if final_timed_out {
+                "timeout"
+            } else {
+                "run_failed"
+            }
+            .into();
+            payload["hint"] = "Verify the command outcome before retrying.".into();
+        }
         return Ok((final_code, Some(payload)));
     }
 
@@ -328,6 +396,28 @@ pub async fn run_streaming(
         let _ = err.write_all(format!("Error: {e}\n").as_bytes()).await;
     }
     Ok((final_code, None))
+}
+
+async fn wait_client_cancel(in_raw_mode: bool) {
+    if !in_raw_mode {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut sigterm), Ok(mut sighup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = sighup.recv() => {}
+            }
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 /// Validates `--listen` (loopback-only by default), preflights target routing, and starts
@@ -384,6 +474,7 @@ async fn forward_one_tunnel(
     let mut reader = BufReader::new(stream);
     let req = DaemonRequest::Tunnel {
         target: target.to_string(),
+        args: vec![],
     };
     write_json_line(reader.get_mut(), &req).await?;
     let reply: DaemonReply = read_json_line(&mut reader)
@@ -415,12 +506,39 @@ pub struct RawTunnel {
 /// Opens a raw bidirectional stream to a local or remote `pipe`, `tcp`, or `unix` target
 /// through `loop.sock`, preserving any already-buffered bytes inside `RawTunnel.reader`.
 pub async fn open_raw_tunnel(data_dir: &Path, target: &str) -> Result<RawTunnel> {
+    open_raw_tunnel_with_args(data_dir, target, &[]).await
+}
+
+/// Opens a raw bidirectional stream with optional validated caller arguments for `pipe` targets.
+pub async fn open_raw_tunnel_with_args(
+    data_dir: &Path,
+    target: &str,
+    args: &[String],
+) -> Result<RawTunnel> {
+    open_tunnel_request(
+        data_dir,
+        DaemonRequest::Tunnel {
+            target: target.to_string(),
+            args: args.to_vec(),
+        },
+    )
+    .await
+}
+
+pub async fn open_mcp_tunnel(data_dir: &Path, target: &str) -> Result<RawTunnel> {
+    open_tunnel_request(
+        data_dir,
+        DaemonRequest::OpenMcp {
+            target: target.into(),
+        },
+    )
+    .await
+}
+
+async fn open_tunnel_request(data_dir:&Path,req:DaemonRequest)->Result<RawTunnel>{
     let stream = connect_daemon(data_dir).await?;
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
-    let req = DaemonRequest::Tunnel {
-        target: target.to_string(),
-    };
     write_json_line(&mut w, &req).await?;
     let reply: DaemonReply = read_json_line(&mut reader)
         .await?
@@ -436,11 +554,11 @@ pub async fn open_raw_tunnel(data_dir: &Path, target: &str) -> Result<RawTunnel>
 
 /// Bridges local stdin/stdout directly to a remote or local `pipe`, `tcp`, or `unix` target
 /// through the daemon's raw QUIC tunnel (no byte cap, no execution timeout).
-pub async fn run_stdio_pipe(data_dir: &Path, target: &str) -> Result<()> {
+pub async fn run_stdio_pipe(data_dir: &Path, target: &str, args: &[String]) -> Result<()> {
     let RawTunnel {
         mut reader,
         mut writer,
-    } = open_raw_tunnel(data_dir, target).await?;
+    } = open_raw_tunnel_with_args(data_dir, target, args).await?;
 
     let in2d = tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();

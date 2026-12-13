@@ -96,6 +96,12 @@ where
 
 /* ---------- Peer-to-Peer Wire Messages (over iroh QUIC) ---------- */
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetSummary {
@@ -106,6 +112,10 @@ pub struct TargetSummary {
     pub allowed_subcommands: Vec<String>,
     #[serde(default)]
     pub allow_args: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,13 +147,25 @@ pub enum PeerRequest {
         relay_url: Option<String>,
     },
     Map,
+    // Distinct wire operations fail closed if an older host does not enforce kind.
+    RunCommand {
+        target: String,
+        args: Vec<String>,
+    },
+    OpenMcp {
+        target: String,
+    },
     Run {
         target: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pty: Option<PtySize>,
     },
     Tunnel {
         target: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
     },
 }
 
@@ -186,6 +208,7 @@ pub enum PeerResponse {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunClientMsg {
     Stdin { data: String },
+    Resize { cols: u16, rows: u16 },
     Eof,
     Cancel,
 }
@@ -222,8 +245,14 @@ pub enum DaemonRequest {
     Shutdown,
     Invite {
         ttl_hours: u64,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
         max_uses: u32,
         auto_allow: bool,
+        #[serde(default)]
+        only: Option<Vec<String>>,
+        #[serde(default)]
+        grant_ttl_secs: Option<u64>,
     },
     Join {
         ticket: String,
@@ -237,6 +266,8 @@ pub enum DaemonRequest {
         only: Option<Vec<String>>,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
     },
     Revoke {
         peer: String,
@@ -251,31 +282,57 @@ pub enum DaemonRequest {
         env_allow: Vec<String>,
         timeout_secs: u64,
         description: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        ephemeral: bool,
     },
     ExposeTcp {
         name: String,
         addr: String,
         allow_non_loopback: bool,
         description: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        ephemeral: bool,
     },
     ExposeUnix {
         name: String,
         path: String,
         description: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        ephemeral: bool,
     },
     ExposePipe {
+        #[serde(default)]
+        mcp: bool,
         name: String,
         program: String,
         fixed_args: Vec<String>,
+        #[serde(default)]
+        allow_args: bool,
+        #[serde(default)]
+        allowed_subcommands: Vec<String>,
         cwd: Option<String>,
         env_allow: Vec<String>,
         description: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        ephemeral: bool,
     },
     ExposeShell {
         name: String,
         cwd: Option<String>,
         timeout_secs: u64,
         description: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        ephemeral: bool,
     },
     Unexpose {
         name: String,
@@ -287,16 +344,28 @@ pub enum DaemonRequest {
         #[serde(default)]
         peer: Option<String>,
     },
+    // Distinct wire operations fail closed if an older host does not enforce kind.
+    RunCommand {
+        target: String,
+        args: Vec<String>,
+    },
+    OpenMcp {
+        target: String,
+    },
     Run {
         target: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pty: Option<PtySize>,
     },
     CheckTunnel {
         target: String,
     },
     Tunnel {
         target: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
     },
 }
 
@@ -305,6 +374,8 @@ pub enum DaemonRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusReply {
+    #[serde(default)]
+    pub plugin_ready: bool,
     pub ok: bool,
     pub name: String,
     pub device_id: String,
@@ -339,6 +410,10 @@ pub struct InviteReply {
     pub expires_at: u64,
     pub max_uses: u32,
     pub auto_allow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_targets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_ttl_secs: Option<u64>,
     pub join_command: String,
 }
 
@@ -365,6 +440,8 @@ pub struct PeerSummary {
     pub outbound: bool,
     pub allow_targets: Option<Vec<String>>,
     pub full_access: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     pub updated_at: u64,
 }
 
@@ -415,6 +492,8 @@ pub struct RemovedReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapMachine {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint_id: String,
     pub name: String,
     pub device_id: String,
     pub location: String,
@@ -430,6 +509,8 @@ pub struct MapMachine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapTargetEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_mode: Option<String>,
     pub target: String,
@@ -440,6 +521,10 @@ pub struct MapTargetEntry {
     pub summary: String,
     pub allow_args: bool,
     pub allowed_subcommands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

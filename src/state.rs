@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{
@@ -15,7 +15,70 @@ use crate::identity::{
 pub const STATE_VERSION: u8 = 2;
 pub const DEFAULT_CMD_TIMEOUT_SECS: u64 = 60;
 pub const MAX_CMD_TIMEOUT_SECS: u64 = 3600;
+pub const MAX_TTL_SECS: u64 = 365 * 24 * 3600;
 const MIN_ENDPOINT_PREFIX_LEN: usize = 4;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Parses a positive duration string (`30s`, `15m`, `1h`, `2d`, `1h30m`, or integer seconds).
+pub fn parse_duration_secs(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(anyhow!("Duration cannot be empty"));
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = s
+            .parse()
+            .with_context(|| format!("Invalid duration \"{raw}\""))?;
+        if secs == 0 || secs > MAX_TTL_SECS {
+            return Err(anyhow!("Duration must be between 1s and 365d"));
+        }
+        return Ok(secs);
+    }
+
+    let mut total: u64 = 0;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start || i >= bytes.len() {
+            return Err(anyhow!(
+                "Invalid duration \"{raw}\" (expected e.g. 30s, 15m, 1h, 1h30m, 7d)"
+            ));
+        }
+        let val: u64 = s[start..i]
+            .parse()
+            .with_context(|| format!("Invalid duration \"{raw}\""))?;
+        let unit = bytes[i] as char;
+        i += 1;
+        let mult: u64 = match unit {
+            's' | 'S' => 1,
+            'm' | 'M' => 60,
+            'h' | 'H' => 3600,
+            'd' | 'D' => 86400,
+            _ => {
+                return Err(anyhow!(
+                    "Invalid duration unit '{unit}' in \"{raw}\" (use s, m, h, or d)"
+                ));
+            }
+        };
+        let part = val
+            .checked_mul(mult)
+            .ok_or_else(|| anyhow!("Duration \"{raw}\" is too large"))?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| anyhow!("Duration \"{raw}\" is too large"))?;
+    }
+    if total == 0 || total > MAX_TTL_SECS {
+        return Err(anyhow!("Duration must be between 1s and 365d"));
+    }
+    Ok(total)
+}
 
 /// Inbound authorization status: controls whether a remote peer may call OUR exposed targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +121,9 @@ pub struct PeerRecord {
     /// Explicit trusted-machine flag (`loop allow <peer> --all`): required for `shell` targets.
     #[serde(default)]
     pub full_access: bool,
+    /// Optional Unix timestamp when temporary inbound access expires (fail-closed once reached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     #[serde(default)]
     pub addrs: Vec<String>,
     #[serde(default)]
@@ -66,17 +132,31 @@ pub struct PeerRecord {
 }
 
 impl PeerRecord {
+    /// Returns true if a temporary inbound grant has passed its expiration timestamp.
+    pub fn is_inbound_expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now)
+    }
+
+    /// Returns effective inbound status accounting for temporary grant expiration.
+    pub fn effective_status(&self, now: u64) -> PeerStatus {
+        if self.status == PeerStatus::Allowed && self.is_inbound_expired(now) {
+            PeerStatus::Denied
+        } else {
+            self.status
+        }
+    }
+
     /// Returns true if we may dial this peer for outbound `run`/`tunnel` calls.
     /// Completely decoupled from inbound `status`: `loop revoke` clears `outbound = false` and
     /// sets `status = Revoked`, while a later explicit `loop join` re-enables `outbound = true`
     /// without ever re-enabling revoked inbound access.
     pub fn can_dial_outbound(&self) -> bool {
-        self.outbound || self.status == PeerStatus::Allowed
+        self.outbound || self.allows_inbound()
     }
 
-    /// Returns true if this peer may invoke our exposed targets.
+    /// Returns true if this peer may invoke our exposed targets right now.
     pub fn allows_inbound(&self) -> bool {
-        self.status == PeerStatus::Allowed
+        self.status == PeerStatus::Allowed && !self.is_inbound_expired(now_unix_secs())
     }
 }
 
@@ -89,6 +169,17 @@ pub struct InviteRecord {
     pub max_uses: u32,
     pub uses: u32,
     pub auto_allow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_targets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsumedInvite {
+    pub auto_allow: bool,
+    pub allow_targets: Option<Vec<String>>,
+    pub grant_ttl_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,32 +202,55 @@ pub enum ExposedTarget {
         timeout_secs: u64,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        ephemeral: bool,
     },
     Tcp {
         name: String,
         addr: String,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        ephemeral: bool,
     },
     Unix {
         name: String,
         path: String,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        ephemeral: bool,
     },
     /// Long-lived bidirectional stdio stream target (no 4 MiB output cap, no 60s exec timeout).
-    /// Spawns `<program> [fixed_args...]` directly via OS exec and bridges raw stdin/stdout over QUIC.
+    /// Spawns `<program> [fixed_args...] [caller_args...]` directly via OS exec and bridges raw
+    /// stdin/stdout over QUIC. Caller args are disabled by default unless explicitly opted in.
     Pipe {
+        #[serde(default, skip_serializing_if = "is_false")]
+        mcp: bool,
         name: String,
         program: String,
         #[serde(default)]
         fixed_args: Vec<String>,
+        #[serde(default)]
+        allow_args: bool,
+        #[serde(default)]
+        allowed_subcommands: Vec<String>,
         #[serde(default)]
         cwd: Option<String>,
         #[serde(default)]
         env_allow: Vec<String>,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        ephemeral: bool,
     },
     /// Open command runner for trusted peers (`loop allow <peer> --all`) and local callers.
     /// Executes caller-provided `<program> [args...]` directly via OS exec (no implicit shell).
@@ -148,6 +262,10 @@ pub enum ExposedTarget {
         timeout_secs: u64,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        ephemeral: bool,
     },
 }
 
@@ -186,6 +304,30 @@ impl ExposedTarget {
 
     pub fn requires_full_access(&self) -> bool {
         matches!(self, ExposedTarget::Shell { .. })
+    }
+
+    pub fn expires_at(&self) -> Option<u64> {
+        match self {
+            ExposedTarget::Cmd { expires_at, .. }
+            | ExposedTarget::Tcp { expires_at, .. }
+            | ExposedTarget::Unix { expires_at, .. }
+            | ExposedTarget::Pipe { expires_at, .. }
+            | ExposedTarget::Shell { expires_at, .. } => *expires_at,
+        }
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        match self {
+            ExposedTarget::Cmd { ephemeral, .. }
+            | ExposedTarget::Tcp { ephemeral, .. }
+            | ExposedTarget::Unix { ephemeral, .. }
+            | ExposedTarget::Pipe { ephemeral, .. }
+            | ExposedTarget::Shell { ephemeral, .. } => *ephemeral,
+        }
+    }
+
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.expires_at().is_some_and(|exp| exp <= now)
     }
 
     pub fn summary(&self) -> String {
@@ -231,15 +373,22 @@ impl ExposedTarget {
             ExposedTarget::Pipe {
                 program,
                 fixed_args,
+                allowed_subcommands,
                 description,
                 ..
             } => {
                 if !description.is_empty() {
                     description.clone()
-                } else if fixed_args.is_empty() {
-                    format!("pipe://{program}")
                 } else {
-                    format!("pipe://{program} {}", fixed_args.join(" "))
+                    let mut base = if fixed_args.is_empty() {
+                        format!("pipe://{program}")
+                    } else {
+                        format!("pipe://{program} {}", fixed_args.join(" "))
+                    };
+                    if !allowed_subcommands.is_empty() {
+                        base.push_str(&format!(" [subcmds: {}]", allowed_subcommands.join(",")));
+                    }
+                    base
                 }
             }
             ExposedTarget::Shell {
@@ -293,21 +442,144 @@ impl NodeState {
         data_dir.join("state.json")
     }
 
+    /// Decode without writing. The earlier v3 capability branch deliberately used
+    /// "inbound" to keep v2 readers from treating an empty grant map as all tools.
+    fn decode(raw: &str) -> Result<(Self, bool)> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u8,
+        }
+        let version = serde_json::from_str::<Header>(raw)?.version;
+        if version == 3 {
+            return Self::import_pairings(raw).map(|s| (s, true));
+        }
+        ensure!(
+            (1..=STATE_VERSION).contains(&version),
+            "Unsupported Loop state version {version}. No changes made."
+        );
+        let mut parsed: Self = serde_json::from_str(raw)?;
+        if version == 1 {
+            for peer in parsed.peers.values_mut() {
+                if peer.status == PeerStatus::Allowed {
+                    peer.outbound = true;
+                }
+            }
+            parsed.version = STATE_VERSION;
+        }
+        Ok((parsed, false))
+    }
+
+    fn import_pairings(raw: &str) -> Result<Self> {
+        use serde_json::{json, Value};
+        let mut doc: Value = serde_json::from_str(raw)?;
+        let node = doc
+            .as_object_mut()
+            .context("Expected a saved Loop configuration")?;
+        ensure!(
+            node.keys().all(|k| matches!(
+                k.as_str(),
+                "version"
+                    | "name"
+                    | "peers"
+                    | "network"
+                    | "sockets"
+                    | "invites"
+                    | "targets"
+                    | "hooks"
+            )),
+            "Unsupported v3 features. Use a separate LOOP_DIR. No changes made."
+        );
+        for key in ["hooks", "targets", "invites"] {
+            ensure!(
+                node.get(key)
+                    .is_none_or(|v| v.as_object().is_some_and(|o| o.is_empty())),
+                "Cannot safely import v3 {key}. Use a separate LOOP_DIR. No changes made."
+            );
+        }
+        let peers = node
+            .get_mut("peers")
+            .and_then(Value::as_object_mut)
+            .context("Missing v3 peer map")?;
+        for (id, peer) in peers.iter_mut() {
+            let p = peer.as_object_mut().context("Invalid saved peer")?;
+            ensure!(
+                p.get("endpointId").and_then(Value::as_str) == Some(id.as_str())
+                    && p.keys().all(|k| matches!(
+                        k.as_str(),
+                        "endpointId"
+                            | "name"
+                            | "inbound"
+                            | "outbound"
+                            | "grants"
+                            | "addrs"
+                            | "relayUrl"
+                            | "updatedAt"
+                    )),
+                "Unsupported v3 peer configuration. No changes made."
+            );
+            ensure!(p.remove("grants").is_some_and(|v|v.as_object().is_some_and(|o|o.is_empty())),
+                "Cannot safely convert per-tool v3 permissions. Use a separate LOOP_DIR. No changes made.");
+            let inbound = p.remove("inbound").context("Missing v3 inbound policy")?;
+            p.insert("status".into(), inbound);
+            p.insert("allowTargets".into(), json!([]));
+            p.insert("fullAccess".into(), json!(false));
+        }
+        if let Some(net) = node.get_mut("network").filter(|n| !n.is_null()) {
+            let n = net.as_object_mut().context("Invalid v3 network")?;
+            ensure!(
+                n.keys().all(|k| matches!(
+                    k.as_str(),
+                    "signed"
+                        | "sockets"
+                        | "managed"
+                        | "shared"
+                        | "personal"
+                        | "invites"
+                        | "confirmed"
+                        | "removals"
+                )) && n
+                    .get("shared")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.is_empty()),
+                "Cannot safely convert v3 network shares. No changes made."
+            );
+            // Never turn personal sharing into unrestricted access to a future shell.
+            n.remove("personal");
+            n.insert("restricted".into(), json!(true));
+        }
+        node.insert("version".into(), json!(STATE_VERSION));
+        let parsed: Self = serde_json::from_value(doc.clone())?;
+        if let Some(network) = &parsed.network {
+            ensure!(
+                serde_json::to_value(network)?["signed"] == doc["network"]["signed"],
+                "Unsupported signed network membership. No changes made."
+            );
+            network.validate_import()?;
+        }
+        Ok(parsed)
+    }
+
+    pub fn check_saved_state(dir: &Path) -> Result<bool> {
+        let path = Self::state_path(dir);
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        Ok(Self::decode(&std::fs::read_to_string(path)?)?.1)
+    }
+
     pub fn load_or_create(data_dir: &Path, override_name: Option<String>) -> Result<Self> {
         let path = Self::state_path(data_dir);
-        let mut state = if path.exists() {
+        let mut state = if path.try_exists()? {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read {}", path.display()))?;
-            let mut parsed = serde_json::from_str::<NodeState>(&raw)
+            let (parsed, backup) = Self::decode(&raw)
                 .with_context(|| format!("Failed to parse {}", path.display()))?;
-            // Migrate v1 state (which conflated outbound with status == Allowed) cleanly to v2.
-            if parsed.version < STATE_VERSION {
-                for peer in parsed.peers.values_mut() {
-                    if peer.status == PeerStatus::Allowed {
-                        peer.outbound = true;
-                    }
-                }
-                parsed.version = STATE_VERSION;
+            if backup {
+                let suffix = crate::identity::hex_encode(&crate::identity::random_bytes::<8>()?);
+                let file = data_dir.join(format!("state.v3-{suffix}.backup"));
+                atomic_write_private(&file, raw.as_bytes())
+                    .context("Could not back up v3 state. No changes made.")?;
+                eprintln!("Saved previous configuration to {}. Pairings retained. Select tools with `loop network share` or `loop allow` to share.",file.display());
             }
             parsed
         } else {
@@ -319,14 +591,17 @@ impl NodeState {
                 state.name = clean;
             }
         }
-        state.prune_expired_invites();
+        state.prune_expired();
         state.save(data_dir)?;
         Ok(state)
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let path = Self::state_path(data_dir);
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let mut persisted = self.clone();
+        persisted.prune_expired();
+        persisted.targets.retain(|_, t| !t.is_ephemeral());
+        let bytes = serde_json::to_vec_pretty(&persisted)?;
         atomic_write_private(&path, &bytes)
     }
 
@@ -336,12 +611,50 @@ impl NodeState {
             .retain(|_, inv| inv.expires_at > now && inv.uses < inv.max_uses);
     }
 
+    /// Prunes expired invites, removes expired exposed targets, and revokes expired temporary
+    /// inbound peer grants back to `Denied` (returning affected peer IDs and whether state changed).
+    pub fn prune_expired(&mut self) -> (bool, Vec<String>) {
+        let now = now_unix_secs();
+        let inv_before = self.invites.len();
+        self.invites
+            .retain(|_, inv| inv.expires_at > now && inv.uses < inv.max_uses);
+        let mut changed = self.invites.len() != inv_before;
+
+        let expired_targets: Vec<String> = self
+            .targets
+            .iter()
+            .filter(|(_, t)| t.is_expired(now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for name in expired_targets {
+            crate::network::forget_target(self, &name);
+            self.targets.remove(&name);
+            changed = true;
+        }
+
+        let mut expired_peers = Vec::new();
+        for (id, peer) in &mut self.peers {
+            if peer.status == PeerStatus::Allowed && peer.is_inbound_expired(now) {
+                peer.status = PeerStatus::Denied;
+                peer.allow_targets = None;
+                peer.full_access = false;
+                peer.expires_at = None;
+                peer.updated_at = now;
+                expired_peers.push(id.clone());
+                changed = true;
+            }
+        }
+        (changed, expired_peers)
+    }
+
     pub fn add_invite(
         &mut self,
         code: &str,
         ttl_secs: u64,
         max_uses: u32,
         auto_allow: bool,
+        allow_targets: Option<Vec<String>>,
+        grant_ttl_secs: Option<u64>,
     ) -> InviteRecord {
         self.prune_expired_invites();
         let now = now_unix_secs();
@@ -353,13 +666,15 @@ impl NodeState {
             max_uses: max_uses.max(1),
             uses: 0,
             auto_allow,
+            allow_targets,
+            grant_ttl_secs,
         };
         self.invites.insert(hash, rec.clone());
         rec
     }
 
-    /// Validates and consumes one use of an invite code. Returns `auto_allow` if valid.
-    pub fn consume_invite(&mut self, code: &str) -> Result<bool> {
+    /// Validates and consumes one use of an invite code. Returns its grant policy if valid.
+    pub fn consume_invite(&mut self, code: &str) -> Result<ConsumedInvite> {
         self.prune_expired_invites();
         let hash = sha256_hex(code.trim().as_bytes());
         let inv = self
@@ -372,11 +687,15 @@ impl NodeState {
             return Err(anyhow!("Invite code expired or already used"));
         }
         inv.uses += 1;
-        let auto_allow = inv.auto_allow;
+        let consumed = ConsumedInvite {
+            auto_allow: inv.auto_allow,
+            allow_targets: inv.allow_targets.clone(),
+            grant_ttl_secs: inv.grant_ttl_secs,
+        };
         if inv.uses >= inv.max_uses {
             self.invites.remove(&hash);
         }
-        Ok(auto_allow)
+        Ok(consumed)
     }
 
     /// Resolves a peer with deterministic precedence:
@@ -495,10 +814,51 @@ mod tests {
             outbound,
             allow_targets: None,
             full_access: false,
+            expires_at: None,
             addrs: vec![],
             relay_url: None,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn v3_import_retains_pairings_without_widening_and_backs_up_once() {
+        let data = serde_json::json!({"version":3,"name":"fixture","hooks":{},"targets":{},"invites":{},"sockets":[],
+            "peers":{"demo":{"endpointId":"demo","name":"test","inbound":"allowed","outbound":true,"grants":{},"updatedAt":1}}});
+        let root = std::env::temp_dir().join(crate::identity::hex_encode(
+            &crate::identity::random_bytes::<12>().unwrap(),
+        ));
+        let path = NodeState::state_path(&root);
+        let raw = data.to_string();
+        atomic_write_private(&path, raw.as_bytes()).unwrap();
+        assert!(NodeState::check_saved_state(&root).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let state = NodeState::load_or_create(&root, None).unwrap();
+        assert!(state.peers["demo"].outbound);
+        assert!(!state.peers["demo"].full_access);
+        assert_eq!(state.peers["demo"].allow_targets, Some(vec![]));
+        assert!(!NodeState::check_saved_state(&root).unwrap());
+        NodeState::load_or_create(&root, None).unwrap();
+        let backups: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "backup"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), raw);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v3_import_rejects_lossy_permissions_and_future_formats() {
+        let mut data = serde_json::json!({"version":3,"name":"fixture","peers":{"test":{"endpointId":"test","name":"test","inbound":"allowed","grants":{"files":{"remaining":1}},"updatedAt":1}}});
+        assert!(NodeState::decode(&data.to_string()).is_err());
+        data["peers"] = serde_json::json!({});
+        data["targets"] = serde_json::json!({"files":{}});
+        assert!(NodeState::decode(&data.to_string()).is_err());
+        data["targets"] = serde_json::json!({});
+        data["version"] = serde_json::json!(4);
+        assert!(NodeState::decode(&data.to_string()).is_err());
     }
 
     #[test]
@@ -550,8 +910,8 @@ mod tests {
     #[test]
     fn invite_single_use_and_expiry() {
         let mut st = NodeState::new(Some("host".into()));
-        st.add_invite("LOOP-TEST-1111-2222", 3600, 1, false);
-        assert!(!st.consume_invite("LOOP-TEST-1111-2222").unwrap());
+        st.add_invite("LOOP-TEST-1111-2222", 3600, 1, false, None, None);
+        assert!(!st.consume_invite("LOOP-TEST-1111-2222").unwrap().auto_allow);
         assert!(st.consume_invite("LOOP-TEST-1111-2222").is_err());
     }
 

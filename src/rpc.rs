@@ -23,10 +23,19 @@ use crate::router::{
 };
 use crate::state::{
     is_reserved_peer_name, sanitize_peer_name, validate_target_name, ExposedTarget, PeerRecord,
-    PeerStatus, DEFAULT_CMD_TIMEOUT_SECS, MAX_CMD_TIMEOUT_SECS,
+    PeerStatus, DEFAULT_CMD_TIMEOUT_SECS, MAX_CMD_TIMEOUT_SECS, MAX_TTL_SECS,
 };
 use crate::transport::{parse_endpoint_id, HEADER_READ_TIMEOUT};
 use crate::whitelist::validate_tcp_addr;
+
+fn compute_expires_at(ttl_secs: Option<u64>) -> Result<Option<u64>, String> {
+    match ttl_secs {
+        None => Ok(None),
+        Some(0) => Err("--ttl must be at least 1s.".into()),
+        Some(s) if s > MAX_TTL_SECS => Err("--ttl cannot exceed 365d.".into()),
+        Some(s) => Ok(Some(now_unix_secs().saturating_add(s))),
+    }
+}
 
 pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -> DaemonReply {
     match req {
@@ -40,9 +49,11 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             let sock = control_socket_path(shared.store.data_dir())
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
+            let now = now_unix_secs();
             let reply = shared
                 .store
                 .read(|st| StatusReply {
+                    plugin_ready: true,
                     ok: true,
                     name: st.name.clone(),
                     device_id: short_device_id(&ep_id),
@@ -53,7 +64,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                     socket: sock,
                     peer_count: st.peers.len(),
                     allowed_peers: st.peers.values().filter(|p| p.allows_inbound()).count(),
-                    target_count: st.targets.len(),
+                    target_count: st.targets.values().filter(|t| !t.is_expired(now)).count(),
                     already_running: false,
                 })
                 .await;
@@ -70,22 +81,56 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
 
         DaemonRequest::Invite {
             ttl_hours,
+            ttl_secs,
             max_uses,
             auto_allow,
+            only,
+            grant_ttl_secs,
         } => {
+            let cleaned_only = if let Some(patterns) = only {
+                let clean: Vec<String> = patterns
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if clean.is_empty() {
+                    return DaemonReply::err(
+                        "--only requires at least one non-empty target pattern.",
+                    );
+                }
+                Some(clean)
+            } else {
+                None
+            };
+            if let Some(g) = grant_ttl_secs {
+                if g == 0 || g > MAX_TTL_SECS {
+                    return DaemonReply::err("--grant-ttl must be between 1s and 365d.");
+                }
+            }
             let code = match generate_invite_code() {
                 Ok(c) => c,
                 Err(e) => return DaemonReply::err(e.to_string()),
             };
-            let ttl_secs = ttl_hours.clamp(1, 24 * 30) * 3600;
+            let invite_ttl_secs = match ttl_secs {
+                Some(s) => s.clamp(60, MAX_TTL_SECS),
+                None => ttl_hours.clamp(1, 24 * 30) * 3600,
+            };
             let (addrs, relay_url) = shared.transport.collect_self_addrs();
             let ep_id = shared.transport.endpoint_id();
 
             let code_for_store = code.clone();
+            let only_for_store = cleaned_only.clone();
             let saved = shared
                 .store
                 .update(|st| {
-                    let rec = st.add_invite(&code_for_store, ttl_secs, max_uses, auto_allow);
+                    let rec = st.add_invite(
+                        &code_for_store,
+                        invite_ttl_secs,
+                        max_uses,
+                        auto_allow,
+                        only_for_store,
+                        grant_ttl_secs,
+                    );
                     Ok((rec, st.name.clone()))
                 })
                 .await;
@@ -112,6 +157,8 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                     expires_at: rec.expires_at,
                     max_uses: rec.max_uses,
                     auto_allow: rec.auto_allow,
+                    allow_targets: cleaned_only,
+                    grant_ttl_secs,
                 })),
                 Err(e) => DaemonReply::err(e.to_string()),
             }
@@ -225,16 +272,22 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                         .store
                         .update(|st| {
                             let existing = st.peers.get(&peer_ep).cloned();
-                            let (inbound_status, allow_targets, full_access, final_name) =
-                                match existing {
-                                    Some(prev) => (
-                                        prev.status,
-                                        prev.allow_targets,
-                                        prev.full_access,
-                                        prev.name,
-                                    ),
-                                    None => (PeerStatus::Denied, None, false, preferred_label),
-                                };
+                            let (
+                                inbound_status,
+                                allow_targets,
+                                full_access,
+                                expires_at,
+                                final_name,
+                            ) = match existing {
+                                Some(prev) => (
+                                    prev.status,
+                                    prev.allow_targets,
+                                    prev.full_access,
+                                    prev.expires_at,
+                                    prev.name,
+                                ),
+                                None => (PeerStatus::Denied, None, false, None, preferred_label),
+                            };
                             st.peers.insert(
                                 peer_ep.clone(),
                                 PeerRecord {
@@ -244,6 +297,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                                     outbound: true,
                                     allow_targets,
                                     full_access,
+                                    expires_at,
                                     addrs: parsed.addrs,
                                     relay_url: parsed.relay_url,
                                     updated_at: now_unix_secs(),
@@ -300,10 +354,19 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             }))
         }
 
-        DaemonRequest::Allow { peer, only, all } => {
+        DaemonRequest::Allow {
+            peer,
+            only,
+            all,
+            ttl_secs,
+        } => {
             if all && only.is_some() {
                 return DaemonReply::err("Cannot combine --all and --only on `loop allow`.");
             }
+            let expires_at = match compute_expires_at(ttl_secs) {
+                Ok(v) => v,
+                Err(e) => return DaemonReply::err(e),
+            };
             let cleaned_only = if let Some(patterns) = only {
                 let clean: Vec<String> = patterns
                     .into_iter()
@@ -331,9 +394,10 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                         .is_some_and(|n| n.managed.contains(&ep_id))
                         && !all
                         && cleaned_only.is_none()
+                        && expires_at.is_none()
                     {
                         return Err(anyhow!(
-                            "Peer \"{}\" is network-managed; specify --only <targets> or --all to set an individual override.",
+                            "Peer \"{}\" is network-managed; specify --only <targets>, --all, or --ttl <dur> to set an individual override.",
                             rec.name
                         ));
                     }
@@ -351,6 +415,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                         rec.allow_targets = Some(clean);
                         rec.full_access = false;
                     }
+                    rec.expires_at = expires_at;
                     rec.updated_at = now_unix_secs();
                     Ok(peer_to_summary(rec, false))
                 })
@@ -382,6 +447,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                     rec.outbound = false;
                     rec.allow_targets = None;
                     rec.full_access = false;
+                    rec.expires_at = None;
                     rec.updated_at = now_unix_secs();
                     Ok(())
                 })
@@ -412,7 +478,13 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             env_allow,
             timeout_secs,
             description,
+            ttl_secs,
+            ephemeral,
         } => {
+            let expires_at = match compute_expires_at(ttl_secs) {
+                Ok(v) => v,
+                Err(e) => return DaemonReply::err(e),
+            };
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
                 Err(e) => return DaemonReply::err(e.to_string()),
@@ -447,6 +519,8 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                     timeout_secs.min(MAX_CMD_TIMEOUT_SECS)
                 },
                 description,
+                expires_at,
+                ephemeral,
             };
             let summary = target_to_summary(&target);
             match shared
@@ -471,7 +545,13 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             addr,
             allow_non_loopback,
             description,
+            ttl_secs,
+            ephemeral,
         } => {
+            let expires_at = match compute_expires_at(ttl_secs) {
+                Ok(v) => v,
+                Err(e) => return DaemonReply::err(e),
+            };
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
                 Err(e) => return DaemonReply::err(e.to_string()),
@@ -484,6 +564,8 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 name: clean_name.clone(),
                 addr: valid_addr,
                 description,
+                expires_at,
+                ephemeral,
             };
             let summary = target_to_summary(&target);
             match shared
@@ -507,7 +589,13 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             name,
             path,
             description,
+            ttl_secs,
+            ephemeral,
         } => {
+            let expires_at = match compute_expires_at(ttl_secs) {
+                Ok(v) => v,
+                Err(e) => return DaemonReply::err(e),
+            };
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
                 Err(e) => return DaemonReply::err(e.to_string()),
@@ -520,6 +608,8 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 name: clean_name.clone(),
                 path: p,
                 description,
+                expires_at,
+                ephemeral,
             };
             let summary = target_to_summary(&target);
             match shared
@@ -540,13 +630,22 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
         }
 
         DaemonRequest::ExposePipe {
+            mcp,
             name,
             program,
             fixed_args,
+            allow_args,
+            allowed_subcommands,
             cwd,
             env_allow,
             description,
+            ttl_secs,
+            ephemeral,
         } => {
+            let expires_at = match compute_expires_at(ttl_secs) {
+                Ok(v) => v,
+                Err(e) => return DaemonReply::err(e),
+            };
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
                 Err(e) => return DaemonReply::err(e.to_string()),
@@ -555,7 +654,9 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             if prog.is_empty() || prog.contains('\0') {
                 return DaemonReply::err("Pipe program cannot be empty or contain NUL bytes.");
             }
+            let effective_allow_args = allow_args || !allowed_subcommands.is_empty();
             if fixed_args.iter().any(|a| a.contains('\0'))
+                || allowed_subcommands.iter().any(|s| s.contains('\0'))
                 || env_allow
                     .iter()
                     .any(|k| k.contains('\0') || k.contains('='))
@@ -563,13 +664,21 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             {
                 return DaemonReply::err("Target configuration contains invalid characters.");
             }
+            if mcp && effective_allow_args {
+                return DaemonReply::err("MCP servers use fixed launch arguments. Remove --allow-args and --allow-subcmds.");
+            }
             let target = ExposedTarget::Pipe {
+                mcp,
                 name: clean_name.clone(),
                 program: prog,
                 fixed_args,
+                allow_args: effective_allow_args,
+                allowed_subcommands,
                 cwd,
                 env_allow,
                 description,
+                expires_at,
+                ephemeral,
             };
             let summary = target_to_summary(&target);
             match shared
@@ -594,7 +703,13 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             cwd,
             timeout_secs,
             description,
+            ttl_secs,
+            ephemeral,
         } => {
+            let expires_at = match compute_expires_at(ttl_secs) {
+                Ok(v) => v,
+                Err(e) => return DaemonReply::err(e),
+            };
             let clean_name = match validate_target_name(&name) {
                 Ok(n) => n,
                 Err(e) => return DaemonReply::err(e.to_string()),
@@ -611,6 +726,8 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                     timeout_secs.min(MAX_CMD_TIMEOUT_SECS)
                 },
                 description,
+                expires_at,
+                ephemeral,
             };
             let summary = target_to_summary(&target);
             match shared
@@ -652,9 +769,16 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
         }
 
         DaemonRequest::Targets => {
+            let now = now_unix_secs();
             let list = shared
                 .store
-                .read(|st| st.targets.values().map(target_to_summary).collect())
+                .read(|st| {
+                    st.targets
+                        .values()
+                        .filter(|t| !t.is_expired(now))
+                        .map(target_to_summary)
+                        .collect()
+                })
                 .await;
             DaemonReply::ok(DaemonData::Targets(TargetsReply {
                 ok: true,
@@ -696,8 +820,9 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             }
         }
 
-        DaemonRequest::Run { .. } | DaemonRequest::Tunnel { .. } => {
-            DaemonReply::err("Internal routing error")
-        }
+        DaemonRequest::RunCommand { .. }
+        | DaemonRequest::OpenMcp { .. }
+        | DaemonRequest::Run { .. }
+        | DaemonRequest::Tunnel { .. } => DaemonReply::err("Internal routing error"),
     }
 }

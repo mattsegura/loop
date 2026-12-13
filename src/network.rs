@@ -35,6 +35,7 @@ pub enum Action {
     Create,
     Invite { name: String },
     Join { ticket: String },
+    JoinPrivate { ticket: String },
     Share { targets: Vec<String> },
     ShareAll,
     Remove { peer: String },
@@ -250,6 +251,18 @@ pub struct Network {
     removals: BTreeMap<String, (u64, u64)>,
 }
 
+impl Network {
+    pub(crate) fn validate_import(&self) -> Result<()> {
+        let owner=&self.signed.roster.owner;
+        self.signed.verify(owner,owner,owner)
+    }
+
+    // Membership survives individual grant overrides. Never infer it from a permission.
+    pub(crate) fn contains_member(&self, id: &str) -> bool {
+        self.signed.roster.members.contains_key(id)
+    }
+}
+
 fn apply_network_policy(net: &Network, peer: &mut PeerRecord) {
     if net.restricted {
         peer.allow_targets = Some(net.shared.clone());
@@ -258,6 +271,7 @@ fn apply_network_policy(net: &Network, peer: &mut PeerRecord) {
         peer.allow_targets = None;
         peer.full_access = true;
     }
+    peer.expires_at = None;
 }
 
 // When this device restricts network access to an explicit target list, replacing a target
@@ -293,6 +307,7 @@ fn revoke(st: &mut NodeState, id: &str) {
         p.outbound = false;
         p.allow_targets = None;
         p.full_access = false;
+        p.expires_at = None;
         p.updated_at = now_unix_secs();
     }
 }
@@ -417,6 +432,7 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             outbound: true,
             allow_targets: None,
             full_access: true,
+            expires_at: None,
             addrs: d.contact.addrs.clone(),
             relay_url: d.contact.relay.clone(),
             updated_at: now_unix_secs(),
@@ -873,7 +889,19 @@ pub(crate) async fn maintain(s: SharedDaemon) {
     }
 }
 
-async fn join(s: &SharedDaemon, ticket: String) -> Result<()> {
+fn restrict_new_member(st: &mut NodeState) -> Result<()> {
+    let net = st.network.as_mut().context("Missing network")?;
+    net.restricted = true;
+    net.shared.clear();
+    for id in &net.managed {
+        if let Some(peer) = st.peers.get_mut(id) {
+            apply_network_policy(net, peer);
+        }
+    }
+    Ok(())
+}
+
+async fn join(s: &SharedDaemon, ticket: String, private: bool) -> Result<()> {
     let raw = ticket
         .strip_prefix(PREFIX)
         .context("Expected a loopnet1_ network invite")?;
@@ -911,6 +939,11 @@ async fn join(s: &SharedDaemon, ticket: String) -> Result<()> {
                 "Already enrolled or owner revoked"
             );
             install(st, &me, signed)?;
+            // Apply the wizard's connect-only choice inside the enrollment transaction.
+            // No momentary broad grant between joining and selecting tools.
+            if private {
+                restrict_new_member(st)?;
+            }
             st.network.as_mut().context("Missing network")?.sockets =
                 s.transport.endpoint().bound_sockets();
             Ok(())
@@ -1149,9 +1182,12 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 expires_at,
                 max_uses: 1,
                 auto_allow: false,
+                allow_targets: None,
+                grant_ttl_secs: None,
             }));
         }
-        Action::Join { ticket } => join(s, ticket).await?,
+        Action::Join { ticket } => join(s, ticket, false).await?,
+        Action::JoinPrivate { ticket } => join(s, ticket, true).await?,
         Action::Share { mut targets } => {
             targets.sort();
             targets.dedup();
@@ -1287,6 +1323,8 @@ mod tests {
                 env_allow: vec![],
                 timeout_secs: 5,
                 description: "Health check".into(),
+                expires_at: None,
+                ephemeral: false,
             },
         );
         let s = SharedDaemon {
@@ -1387,6 +1425,38 @@ mod tests {
         assert!(install(&mut replica, me, signed).is_err());
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_join_and_individual_permissions_preserve_membership() {
+        let key = SecretKey::from_bytes(&[1; 32]);
+        let owner = key.public().to_string();
+        let me = SecretKey::from_bytes(&[2; 32]).public().to_string();
+        let device = |name: &str| Device {
+            name: name.into(),
+            contact: Contact {
+                addrs: vec![],
+                relay: None,
+            },
+        };
+        let roster = Roster {
+            generation: "fixture".into(),
+            transfers: vec![],
+            owner: owner.clone(),
+            revision: 1,
+            members: BTreeMap::from([
+                (owner.clone(), device("home")),
+                (me.clone(), device("office")),
+            ]),
+            departed: BTreeSet::new(),
+        };
+        let mut state = NodeState::new(Some("office".into()));
+        install(&mut state, &me, roster.sign(&key).unwrap()).unwrap();
+        restrict_new_member(&mut state).unwrap();
+        assert!(!state.peers[&owner].full_access);
+        assert_eq!(state.peers[&owner].allow_targets, Some(vec![]));
+        state.network.as_mut().unwrap().managed.remove(&owner);
+        assert!(network(&state).unwrap().contains_member(&owner));
     }
 
     #[test]

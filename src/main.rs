@@ -12,9 +12,12 @@ use loop_pipe::client::{
     rpc_call, run_local_tunnel_listener, run_stdio_pipe, run_streaming, start_daemon_background,
 };
 use loop_pipe::daemon::{run_daemon, DaemonOptions};
-use loop_pipe::identity::default_data_dir;
+use loop_pipe::identity::{default_data_dir, now_unix_secs};
 use loop_pipe::protocol::{DaemonData, DaemonRequest};
-use loop_pipe::state::DEFAULT_CMD_TIMEOUT_SECS;
+use loop_pipe::state::{parse_duration_secs, DEFAULT_CMD_TIMEOUT_SECS};
+
+mod agent;
+mod update;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,6 +28,10 @@ loop — Encrypted peer-to-peer capability pipe and default-deny command/port/st
 Usage:
   loop [--dir <dir>] [--json] <command> [options]
 
+  loop help [command] [subcommand]
+  loop schema [command] [subcommand]
+  loop version
+  loop update [--check]
   loop login [--agents muse,codex] [--no-open]
   loop login --disconnect
 
@@ -33,27 +40,41 @@ Usage:
   loop status
   loop doctor [peer[/target]]
 
-  loop network create | status | invite <name> | join <loopnet1_ticket> [--no-relay]
-  loop network share --all|<target1,target2> | unshare | remove <peer> | transfer <peer> | leave | recover
+  loop network create
+  loop network status
+  loop network invite <name>
+  loop network join <loopnet1_ticket> [--no-relay]
+  loop network share --all|<target1,target2>
+  loop network unshare
+  loop network remove <peer>
+  loop network transfer <peer>
+  loop network leave
+  loop network recover
 
-  loop invite [--auto-allow] [--ttl-hours 24] [--max-uses 1]
+  loop invite [--auto-allow] [--only pat1,pat2] [--grant-ttl <dur>] [--ttl <dur> | --ttl-hours 24] [--max-uses 1]
   loop join <loop1_ticket> [--name <label>] [--relay-url <url>] [--no-relay]
   loop peers
-  loop allow <peer> [--only pat1,pat2 | --all]
+  loop allow <peer> [--only pat1,pat2 | --all] [--ttl <dur>]
   loop revoke <peer>
 
-  loop expose cmd <name> [--allow-subcmds a,b] [--no-args] [--cwd <dir>] [--env KEY1,KEY2] [--timeout 60] [--desc <text>] -- <program> [fixed-args...]
-  loop expose pipe <name> [--cwd <dir>] [--env KEY1,KEY2] [--desc <text>] -- <program> [fixed-args...]
-  loop expose tcp <name> <:port|host:port> [--allow-non-loopback] [--desc <text>]
-  loop expose unix <name> </abs/path.sock> [--desc <text>]
-  loop expose shell [name] [--cwd <dir>] [--timeout 300] [--desc <text>]
+  loop expose cmd <name> [--allow-subcmds a,b] [--no-args] [--cwd <dir>] [--env KEY1,KEY2] [--timeout 60] [--ttl <dur>] [--ephemeral] [--desc <text>] -- <program> [fixed-args...]
+  loop expose pipe <name> [--mcp] [--allow-args] [--allow-subcmds a,b] [--cwd <dir>] [--env KEY1,KEY2] [--ttl <dur>] [--ephemeral] [--desc <text>] -- <program> [fixed-args...]
+  loop expose tcp <name> <:port|host:port> [--allow-non-loopback] [--ttl <dur>] [--ephemeral] [--desc <text>]
+  loop expose unix <name> </abs/path.sock> [--ttl <dur>] [--ephemeral] [--desc <text>]
+  loop expose shell [name] [--cwd <dir>] [--timeout 300] [--ttl <dur>] [--ephemeral] [--desc <text>]
   loop expose list
   loop unexpose <name>
 
   loop map [query] [--peer <name-or-id>]
-  loop run <target> [-- <args...>]
-  loop pipe <target>
+  loop inventory [--peer <name-or-id>]
+  loop search [query] [--peer <name-or-id>]
+  loop inspect <machine/name>
+  loop run [--pty|-t] [--dry-run] [--no-input] [--timeout <seconds>] [--operation-id <id>] <target> [-- <args...>]
+  loop pipe <target> [-- <args...>]
   loop tunnel <target> --listen <127.0.0.1:port> [--allow-non-loopback]
+
+Agents: use loop schema for JSON help. Try loop --json inventory, then search, inspect and run.
+Use loop COMMAND --help for details. Put program arguments after --.
 
 Notes:
   - Directional trust: `loop join` enables outbound calls to the host without exposing your local targets back. Run `loop allow <peer>` to grant inbound access.
@@ -146,6 +167,7 @@ struct ParsedRunArgs {
     json: bool,
     target: String,
     cmd_args: Vec<String>,
+    options: agent::RunOptions,
 }
 
 /// Parses `loop run` arguments accurately without stealing target command flags:
@@ -161,6 +183,7 @@ fn parse_run_args(
     let mut data_dir = initial_dir;
     let mut json = initial_json;
     let mut target: Option<String> = None;
+    let mut options = agent::RunOptions::default();
     let mut cmd_args: Vec<String> = Vec::new();
 
     if let Some(sep_idx) = raw.iter().position(|a| a == "--") {
@@ -168,6 +191,9 @@ fn parse_run_args(
         cmd_args = raw[sep_idx + 1..].to_vec();
         let mut i = 0;
         while i < loop_part.len() {
+            if options.parse(loop_part, &mut i)? {
+                continue;
+            }
             match loop_part[i].as_str() {
                 "--dir" => {
                     data_dir = PathBuf::from(next_val(loop_part, &mut i, "--dir")?);
@@ -205,6 +231,9 @@ fn parse_run_args(
                 i += 1;
                 continue;
             }
+            if options.parse(raw, &mut i)? {
+                continue;
+            }
             match a.as_str() {
                 "--dir" => {
                     data_dir = PathBuf::from(next_val(raw, &mut i, "--dir")?);
@@ -239,6 +268,7 @@ fn parse_run_args(
         json,
         target,
         cmd_args,
+        options,
     })
 }
 
@@ -262,6 +292,37 @@ fn print_json<T: Serialize>(val: &T) {
         "{}",
         serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into())
     );
+}
+
+fn format_remaining(expires_at: u64) -> String {
+    let rem = expires_at.saturating_sub(now_unix_secs());
+    if rem == 0 {
+        return "expired".into();
+    }
+    if rem >= 86400 {
+        format!("{}d{}h", rem / 86400, (rem % 86400) / 3600)
+    } else if rem >= 3600 {
+        format!("{}h{}m", rem / 3600, (rem % 3600) / 60)
+    } else if rem >= 60 {
+        format!("{}m{}s", rem / 60, rem % 60)
+    } else {
+        format!("{rem}s")
+    }
+}
+
+fn target_lifetime_suffix(expires_at: Option<u64>, ephemeral: bool) -> String {
+    let mut parts = Vec::new();
+    if ephemeral {
+        parts.push("ephemeral".to_string());
+    }
+    if let Some(exp) = expires_at {
+        parts.push(format!("ttl={}", format_remaining(exp)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
 }
 
 fn env_relay_url() -> Option<String> {
@@ -297,10 +358,7 @@ async fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(err) => {
             if wants_json_from_env_args() {
-                print_json(&serde_json::json!({
-                    "ok": false,
-                    "error": format!("{err:#}"),
-                }));
+                print_json(&agent::error(&err));
             } else {
                 eprintln!("Error: {err:#}");
             }
@@ -312,12 +370,34 @@ async fn main() -> ExitCode {
 async fn run_cli() -> Result<i32> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (lead_dir, lead_json, after_lead) = split_leading_flags(&raw)?;
-    if after_lead.is_empty() || matches!(after_lead[0].as_str(), "help" | "-h" | "--help") {
-        println!("{}", help_text());
+    // Stop at the run target so legacy program arguments remain untouched.
+    let help_args = if after_lead
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("run"))
+    {
+        let (_, _, tail) = split_leading_flags(&after_lead[1..])?;
+        if matches!(tail.first().map(String::as_str), Some("--help" | "-h")) {
+            after_lead
+        } else {
+            &after_lead[..1]
+        }
+    } else {
+        after_lead
+    };
+    let (_, help_json, words) =
+        split_subcommand_global_flags(lead_dir.clone(), lead_json, help_args)?;
+    if agent::help(&words, help_json)? {
         return Ok(0);
     }
-    if matches!(after_lead[0].as_str(), "-v" | "--version" | "version") {
-        println!("loop {VERSION}");
+    if matches!(
+        words.first().map(String::as_str),
+        Some("-v" | "--version" | "version")
+    ) {
+        if help_json {
+            print_json(&serde_json::json!({"version":VERSION}));
+        } else {
+            println!("loop {VERSION}");
+        }
         return Ok(0);
     }
 
@@ -326,15 +406,33 @@ async fn run_cli() -> Result<i32> {
 
     if sub == "run" {
         let parsed = parse_run_args(lead_dir, lead_json, sub_raw)?;
-        let pipe_stdin = !std::io::stdin().is_terminal();
+        let opts = parsed.options;
+        if opts.pty && parsed.json && !opts.dry_run {
+            return Err(anyhow!("Cannot combine --pty with --json"));
+        }
+        if opts.pty && opts.no_input {
+            return Err(anyhow!("Cannot combine --pty with --no-input"));
+        }
+        if opts.dry_run {
+            let preview = serde_json::json!({"ok":true,"dryRun":true,"target":parsed.target,"args":parsed.cmd_args,"pty":opts.pty,"noInput":opts.no_input,"timeoutSeconds":opts.timeout,"operationId":opts.operation_id});
+            print_json(&preview);
+            return Ok(0);
+        }
+        if let Some(id) = &opts.operation_id {
+            agent::reserve(&parsed.data_dir, id)?;
+        }
+        let pipe_stdin = opts.pty || (!opts.no_input && !std::io::stdin().is_terminal());
+        let pty = opts.pty.then(loop_pipe::pty::terminal_size);
         let (code, maybe_json) = run_streaming(
             &parsed.data_dir,
             &DaemonRequest::Run {
                 target: parsed.target,
                 args: parsed.cmd_args,
+                pty,
             },
             pipe_stdin,
             parsed.json,
+            opts.timeout,
         )
         .await?;
 
@@ -347,6 +445,7 @@ async fn run_cli() -> Result<i32> {
     let (data_dir, json, args) = split_subcommand_global_flags(lead_dir, lead_json, sub_raw)?;
 
     match sub.as_str() {
+        "update" => update::run(&args, json),
         "doctor" => handle_doctor(&data_dir, &args, json).await,
         "login" => handle_login(&data_dir, &args, json).await,
         "up" => {
@@ -511,8 +610,12 @@ async fn run_cli() -> Result<i32> {
 
         "invite" => {
             let mut ttl_hours: u64 = 24;
+            let mut saw_ttl_hours = false;
+            let mut ttl_secs: Option<u64> = None;
             let mut max_uses: u32 = 1;
             let mut auto_allow = false;
+            let mut only: Option<Vec<String>> = None;
+            let mut grant_ttl_secs: Option<u64> = None;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
@@ -524,6 +627,20 @@ async fn run_cli() -> Result<i32> {
                         ttl_hours = next_val(&args, &mut i, "--ttl-hours")?
                             .parse()
                             .context("--ttl-hours must be a positive integer")?;
+                        saw_ttl_hours = true;
+                    }
+                    "--ttl" => {
+                        let raw = next_val(&args, &mut i, "--ttl")?;
+                        ttl_secs = Some(parse_duration_secs(raw).context("Invalid --ttl")?);
+                    }
+                    "--only" => {
+                        let raw_list = next_val(&args, &mut i, "--only")?;
+                        only = Some(raw_list.split(',').map(|s| s.to_string()).collect());
+                    }
+                    "--grant-ttl" => {
+                        let raw = next_val(&args, &mut i, "--grant-ttl")?;
+                        grant_ttl_secs =
+                            Some(parse_duration_secs(raw).context("Invalid --grant-ttl")?);
                     }
                     "--max-uses" => {
                         max_uses = next_val(&args, &mut i, "--max-uses")?
@@ -533,12 +650,18 @@ async fn run_cli() -> Result<i32> {
                     other => return Err(anyhow!("Unknown option for `loop invite`: {other}")),
                 }
             }
+            if saw_ttl_hours && ttl_secs.is_some() {
+                return Err(anyhow!("Cannot combine --ttl and --ttl-hours on `loop invite`"));
+            }
             let DaemonData::Invite(inv) = rpc_call(
                 &data_dir,
                 &DaemonRequest::Invite {
                     ttl_hours,
+                    ttl_secs,
                     max_uses,
                     auto_allow,
+                    only,
+                    grant_ttl_secs,
                 },
             )
             .await?
@@ -550,6 +673,15 @@ async fn run_cli() -> Result<i32> {
             } else {
                 println!("Run this on the other computer:");
                 println!("  {}", inv.join_command);
+                if let Some(ref targets) = inv.allow_targets {
+                    println!("Scoped targets: {}", targets.join(", "));
+                }
+                if let Some(grant_ttl) = inv.grant_ttl_secs {
+                    println!(
+                        "Grant expires {} after join.",
+                        format_remaining(now_unix_secs().saturating_add(grant_ttl))
+                    );
+                }
                 if !auto_allow {
                     println!(
                         "\nThen approve it here with `loop peers` and `loop allow <deviceId>`."
@@ -635,14 +767,19 @@ async fn run_cli() -> Result<i32> {
                         .unwrap_or_default();
                     let full = if p.full_access { " [full-access]" } else { "" };
                     let out = if p.outbound { " | outbound" } else { "" };
+                    let exp = p
+                        .expires_at
+                        .map(|ts| format!(" expires={}", format_remaining(ts)))
+                        .unwrap_or_default();
                     println!(
-                        "  {}  {}  [inbound:{}{}]{}{}",
+                        "  {}  {}  [inbound:{}{}]{}{}{}",
                         p.device_id,
                         p.name,
                         p.status.as_str(),
                         out,
                         full,
-                        only
+                        only,
+                        exp
                     );
                 }
             }
@@ -653,6 +790,7 @@ async fn run_cli() -> Result<i32> {
             let mut peer: Option<String> = None;
             let mut only: Option<Vec<String>> = None;
             let mut all = false;
+            let mut ttl_secs: Option<u64> = None;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
@@ -663,6 +801,10 @@ async fn run_cli() -> Result<i32> {
                     "--all" => {
                         all = true;
                         i += 1;
+                    }
+                    "--ttl" => {
+                        let raw = next_val(&args, &mut i, "--ttl")?;
+                        ttl_secs = Some(parse_duration_secs(raw).context("Invalid --ttl")?);
                     }
                     other if other.starts_with('-') => {
                         return Err(anyhow!("Unknown option for `loop allow`: {other}"))
@@ -682,10 +824,19 @@ async fn run_cli() -> Result<i32> {
             if all && only.is_some() {
                 return Err(anyhow!("Cannot combine --all and --only on `loop allow`"));
             }
-            let peer =
-                peer.ok_or_else(|| anyhow!("Usage: loop allow <peer> [--only pat1,pat2 | --all]"))?;
-            let DaemonData::Allow(reply) =
-                rpc_call(&data_dir, &DaemonRequest::Allow { peer, only, all }).await?
+            let peer = peer.ok_or_else(|| {
+                anyhow!("Usage: loop allow <peer> [--only pat1,pat2 | --all] [--ttl <dur>]")
+            })?;
+            let DaemonData::Allow(reply) = rpc_call(
+                &data_dir,
+                &DaemonRequest::Allow {
+                    peer,
+                    only,
+                    all,
+                    ttl_secs,
+                },
+            )
+            .await?
             else {
                 return Err(anyhow!("Unexpected daemon reply for allow"));
             };
@@ -697,9 +848,14 @@ async fn run_cli() -> Result<i32> {
                 } else {
                     ""
                 };
+                let exp = reply
+                    .peer
+                    .expires_at
+                    .map(|ts| format!(" (expires in {})", format_remaining(ts)))
+                    .unwrap_or_default();
                 println!(
-                    "Allowed inbound access for {} ({}){}.",
-                    reply.peer.name, reply.peer.device_id, mode
+                    "Allowed inbound access for {} ({}){}{}.",
+                    reply.peer.name, reply.peer.device_id, mode, exp
                 );
             }
             Ok(0)
@@ -754,7 +910,19 @@ async fn run_cli() -> Result<i32> {
             Ok(0)
         }
 
-        "map" => {
+        "map" | "search" | "inventory" | "inspect" => {
+            let exact = if sub == "inspect" {
+                if args.len() != 1
+                    || !args[0]
+                        .split_once('/')
+                        .is_some_and(|(m, t)| !m.is_empty() && !t.is_empty() && !t.contains('/'))
+                {
+                    return Err(anyhow!("Usage: loop inspect <machine/name>"));
+                }
+                Some(args[0].as_str())
+            } else {
+                None
+            };
             let mut query: Option<String> = None;
             let mut peer: Option<String> = None;
             let mut i = 0;
@@ -767,6 +935,9 @@ async fn run_cli() -> Result<i32> {
                         return Err(anyhow!("Unknown option for `loop map`: {other}"))
                     }
                     pos => {
+                        if sub == "inventory" {
+                            return Err(anyhow!("Usage: loop inventory [--peer <name-or-id>]"));
+                        }
                         if query.is_none() {
                             query = Some(pos.to_string());
                         } else {
@@ -777,12 +948,25 @@ async fn run_cli() -> Result<i32> {
                 }
             }
 
+            if let Some(target) = exact {
+                peer = Some(target.split_once('/').unwrap().0.to_owned());
+                query = None;
+            }
             let DaemonData::Map(map) =
                 rpc_call(&data_dir, &DaemonRequest::Map { query, peer }).await?
             else {
                 return Err(anyhow!("Unexpected daemon reply for map"));
             };
-            if json {
+            if let Some(target) = exact {
+                let mut matches = map.targets.iter().filter(|t| t.target == target);
+                let entry = matches
+                    .next()
+                    .ok_or_else(|| anyhow!("Target not visible: {target}"))?;
+                if matches.next().is_some() {
+                    return Err(anyhow!("Ambiguous target: {target}"));
+                }
+                print_json(&serde_json::json!({"ok":true,"target":entry}));
+            } else if json {
                 print_json(&map);
             } else {
                 println!("Machines ({}):", map.machines.len());
@@ -808,7 +992,13 @@ async fn run_cli() -> Result<i32> {
                 } else {
                     println!("\nTargets ({}):", map.targets.len());
                     for t in &map.targets {
-                        println!("  {}  [{}]  {}", t.target, t.kind, t.summary);
+                        println!(
+                            "  {}  [{}]  {}{}",
+                            t.target,
+                            t.kind,
+                            t.summary,
+                            target_lifetime_suffix(t.expires_at, t.ephemeral)
+                        );
                     }
                 }
             }
@@ -816,10 +1006,16 @@ async fn run_cli() -> Result<i32> {
         }
 
         "pipe" => {
-            if args.len() != 1 || args[0].starts_with('-') {
-                return Err(anyhow!("Usage: loop pipe <peer>/<target>"));
+            let (before_sep, pipe_args) = if let Some(sep_idx) = args.iter().position(|a| a == "--")
+            {
+                (&args[..sep_idx], args[sep_idx + 1..].to_vec())
+            } else {
+                (args.as_slice(), Vec::new())
+            };
+            if before_sep.len() != 1 || before_sep[0].starts_with('-') {
+                return Err(anyhow!("Usage: loop pipe <peer>/<target> [-- <args...>]"));
             }
-            run_stdio_pipe(&data_dir, &args[0]).await?;
+            run_stdio_pipe(&data_dir, &before_sep[0], &pipe_args).await?;
             Ok(0)
         }
 
@@ -886,7 +1082,13 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                 println!("No targets exposed. Expose one with `loop expose cmd|pipe|tcp|unix|shell`.");
             } else {
                 for t in &reply.targets {
-                    println!("  {}  [{}]  {}", t.name, t.kind, t.summary);
+                    println!(
+                        "  {}  [{}]  {}{}",
+                        t.name,
+                        t.kind,
+                        t.summary,
+                        target_lifetime_suffix(t.expires_at, t.ephemeral)
+                    );
                 }
             }
             Ok(0)
@@ -898,6 +1100,8 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
             let mut cwd: Option<String> = None;
             let mut env_allow: Vec<String> = Vec::new();
             let mut timeout_secs: u64 = DEFAULT_CMD_TIMEOUT_SECS;
+            let mut ttl_secs: Option<u64> = None;
+            let mut ephemeral = false;
             let mut description = String::new();
             let mut command_vec: Vec<String> = Vec::new();
             let mut after_sep = false;
@@ -940,6 +1144,14 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                             .parse()
                             .context("--timeout must be seconds")?;
                     }
+                    "--ttl" => {
+                        let raw = next_val(rest, &mut i, "--ttl")?;
+                        ttl_secs = Some(parse_duration_secs(raw).context("Invalid --ttl")?);
+                    }
+                    "--ephemeral" => {
+                        ephemeral = true;
+                        i += 1;
+                    }
                     "--desc" | "--description" => {
                         description = next_val(rest, &mut i, "--desc")?.to_string();
                     }
@@ -978,6 +1190,8 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     env_allow,
                     timeout_secs,
                     description,
+                    ttl_secs,
+                    ephemeral,
                 },
             )
             .await?
@@ -987,15 +1201,25 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
             if json {
                 print_json(&reply);
             } else {
-                println!("Exposed cmd \"{}\" -> {}", reply.target.name, reply.target.summary);
+                println!(
+                    "Exposed cmd \"{}\" -> {}{}",
+                    reply.target.name,
+                    reply.target.summary,
+                    target_lifetime_suffix(reply.target.expires_at, reply.target.ephemeral)
+                );
             }
             Ok(0)
         }
 
         "pipe" => {
             let mut name: Option<String> = None;
+            let mut mcp=false;
+            let mut allow_args = false;
+            let mut allowed_subcommands: Vec<String> = Vec::new();
             let mut cwd: Option<String> = None;
             let mut env_allow: Vec<String> = Vec::new();
+            let mut ttl_secs: Option<u64> = None;
+            let mut ephemeral = false;
             let mut description = String::new();
             let mut command_vec: Vec<String> = Vec::new();
             let mut after_sep = false;
@@ -1012,6 +1236,22 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                         after_sep = true;
                         i += 1;
                     }
+                    "--mcp" => {mcp=true;i+=1;}
+                    "--allow-args" => {
+                        allow_args = true;
+                        i += 1;
+                    }
+                    "--allow-subcmds" => {
+                        let list = next_val(rest, &mut i, "--allow-subcmds")?;
+                        allowed_subcommands = list
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !allowed_subcommands.is_empty() {
+                            allow_args = true;
+                        }
+                    }
                     "--cwd" => cwd = Some(next_val(rest, &mut i, "--cwd")?.to_string()),
                     "--env" => {
                         let list = next_val(rest, &mut i, "--env")?;
@@ -1020,6 +1260,14 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
+                    }
+                    "--ttl" => {
+                        let raw = next_val(rest, &mut i, "--ttl")?;
+                        ttl_secs = Some(parse_duration_secs(raw).context("Invalid --ttl")?);
+                    }
+                    "--ephemeral" => {
+                        ephemeral = true;
+                        i += 1;
                     }
                     "--desc" | "--description" => {
                         description = next_val(rest, &mut i, "--desc")?.to_string();
@@ -1043,19 +1291,24 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
             })?;
             let (program, fixed_args) = command_vec.split_first().ok_or_else(|| {
                 anyhow!(
-                    "Provide the whitelisted program after `--`, e.g.: loop expose pipe fs-mcp -- npx -y @modelcontextprotocol/server-filesystem /data"
+                    "Provide the whitelisted program after `--`, e.g.: loop expose pipe fs-mcp --mcp -- npx -y @modelcontextprotocol/server-filesystem /data"
                 )
             })?;
 
             let DaemonData::Target(reply) = rpc_call(
                 data_dir,
                 &DaemonRequest::ExposePipe {
+                    mcp,
                     name,
                     program: program.clone(),
                     fixed_args: fixed_args.to_vec(),
+                    allow_args,
+                    allowed_subcommands,
                     cwd,
                     env_allow,
                     description,
+                    ttl_secs,
+                    ephemeral,
                 },
             )
             .await?
@@ -1066,8 +1319,10 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                 print_json(&reply);
             } else {
                 println!(
-                    "Exposed pipe \"{}\" -> {}",
-                    reply.target.name, reply.target.summary
+                    "Exposed pipe \"{}\" -> {}{}",
+                    reply.target.name,
+                    reply.target.summary,
+                    target_lifetime_suffix(reply.target.expires_at, reply.target.ephemeral)
                 );
             }
             Ok(0)
@@ -1077,12 +1332,22 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
             let mut name: Option<String> = None;
             let mut addr: Option<String> = None;
             let mut allow_non_loopback = false;
+            let mut ttl_secs: Option<u64> = None;
+            let mut ephemeral = false;
             let mut description = String::new();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--allow-non-loopback" => {
                         allow_non_loopback = true;
+                        i += 1;
+                    }
+                    "--ttl" => {
+                        let raw = next_val(rest, &mut i, "--ttl")?;
+                        ttl_secs = Some(parse_duration_secs(raw).context("Invalid --ttl")?);
+                    }
+                    "--ephemeral" => {
+                        ephemeral = true;
                         i += 1;
                     }
                     "--desc" | "--description" => {
@@ -1116,6 +1381,8 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     addr,
                     allow_non_loopback,
                     description,
+                    ttl_secs,
+                    ephemeral,
                 },
             )
             .await?
@@ -1125,7 +1392,12 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
             if json {
                 print_json(&reply);
             } else {
-                println!("Exposed tcp \"{}\" -> {}", reply.target.name, reply.target.summary);
+                println!(
+                    "Exposed tcp \"{}\" -> {}{}",
+                    reply.target.name,
+                    reply.target.summary,
+                    target_lifetime_suffix(reply.target.expires_at, reply.target.ephemeral)
+                );
             }
             Ok(0)
         }
@@ -1133,10 +1405,20 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
         "unix" => {
             let mut name: Option<String> = None;
             let mut path: Option<String> = None;
+            let mut ttl_secs: Option<u64> = None;
+            let mut ephemeral = false;
             let mut description = String::new();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
+                    "--ttl" => {
+                        let raw = next_val(rest, &mut i, "--ttl")?;
+                        ttl_secs = Some(parse_duration_secs(raw).context("Invalid --ttl")?);
+                    }
+                    "--ephemeral" => {
+                        ephemeral = true;
+                        i += 1;
+                    }
                     "--desc" | "--description" => {
                         description = next_val(rest, &mut i, "--desc")?.to_string();
                     }
@@ -1167,6 +1449,8 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     name,
                     path,
                     description,
+                    ttl_secs,
+                    ephemeral,
                 },
             )
             .await?
@@ -1177,8 +1461,10 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                 print_json(&reply);
             } else {
                 println!(
-                    "Exposed unix \"{}\" -> {}",
-                    reply.target.name, reply.target.summary
+                    "Exposed unix \"{}\" -> {}{}",
+                    reply.target.name,
+                    reply.target.summary,
+                    target_lifetime_suffix(reply.target.expires_at, reply.target.ephemeral)
                 );
             }
             Ok(0)
@@ -1188,6 +1474,8 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
             let mut name: Option<String> = None;
             let mut cwd: Option<String> = None;
             let mut timeout_secs: u64 = 300;
+            let mut ttl_secs: Option<u64> = None;
+            let mut ephemeral = false;
             let mut description = String::new();
             let mut i = 0;
             while i < rest.len() {
@@ -1197,6 +1485,14 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                         timeout_secs = next_val(rest, &mut i, "--timeout")?
                             .parse()
                             .context("--timeout must be seconds")?;
+                    }
+                    "--ttl" => {
+                        let raw = next_val(rest, &mut i, "--ttl")?;
+                        ttl_secs = Some(parse_duration_secs(raw).context("Invalid --ttl")?);
+                    }
+                    "--ephemeral" => {
+                        ephemeral = true;
+                        i += 1;
                     }
                     "--desc" | "--description" => {
                         description = next_val(rest, &mut i, "--desc")?.to_string();
@@ -1224,6 +1520,8 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                     cwd,
                     timeout_secs,
                     description,
+                    ttl_secs,
+                    ephemeral,
                 },
             )
             .await?
@@ -1234,8 +1532,9 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
                 print_json(&reply);
             } else {
                 println!(
-                    "Exposed open target \"{}\" (accessible only locally and to peers allowed with `--all`).",
-                    reply.target.name
+                    "Exposed open target \"{}\"{} (accessible only locally and to peers allowed with `--all`).",
+                    reply.target.name,
+                    target_lifetime_suffix(reply.target.expires_at, reply.target.ephemeral)
                 );
             }
             Ok(0)
@@ -1348,9 +1647,10 @@ fn bootstrap_private_login_helper() -> Result<PathBuf> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://useloop.sh".to_string());
     let is_https = origin.starts_with("https://");
-    let is_loopback_http = origin.starts_with("http://127.0.0.1")
-        || origin.starts_with("http://localhost");
-    if (!is_https && !is_loopback_http) || origin.chars().any(|c| c.is_whitespace() || c.is_control())
+    let is_loopback_http =
+        origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost");
+    if (!is_https && !is_loopback_http)
+        || origin.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(anyhow!(
             "Invalid LOOP_ORIGIN \"{origin}\" (expected https:// or loopback http://)."

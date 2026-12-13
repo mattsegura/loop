@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use tokio::io::BufReader;
 
-use crate::identity::short_device_id;
+use crate::identity::{now_unix_secs, short_device_id};
 use crate::protocol::{
     read_json_line, write_json_line, DaemonData, DaemonReply, MapMachine, MapReplyData,
     MapTargetEntry, PeerRequest, PeerResponse, PeerSummary, TargetSummary,
@@ -28,6 +28,8 @@ pub enum ResolvedRoute {
 }
 
 pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
+    let expires_at = t.expires_at();
+    let ephemeral = t.is_ephemeral();
     match t {
         ExposedTarget::Cmd {
             name,
@@ -40,6 +42,8 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             summary: t.summary(),
             allowed_subcommands: allowed_subcommands.clone(),
             allow_args: *allow_args,
+            expires_at,
+            ephemeral,
         },
         ExposedTarget::Tcp { name, .. } => TargetSummary {
             name: name.clone(),
@@ -47,6 +51,8 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             summary: t.summary(),
             allowed_subcommands: vec![],
             allow_args: false,
+            expires_at,
+            ephemeral,
         },
         ExposedTarget::Unix { name, .. } => TargetSummary {
             name: name.clone(),
@@ -54,13 +60,22 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             summary: t.summary(),
             allowed_subcommands: vec![],
             allow_args: false,
+            expires_at,
+            ephemeral,
         },
-        ExposedTarget::Pipe { name, .. } => TargetSummary {
+        ExposedTarget::Pipe {
+            name,
+            allow_args,
+            allowed_subcommands,
+            ..
+        } => TargetSummary {
             name: name.clone(),
-            kind: "pipe".into(),
+            kind: t.kind_str().into(),
             summary: t.summary(),
-            allowed_subcommands: vec![],
-            allow_args: false,
+            allowed_subcommands: allowed_subcommands.clone(),
+            allow_args: *allow_args,
+            expires_at,
+            ephemeral,
         },
         ExposedTarget::Shell { name, .. } => TargetSummary {
             name: name.clone(),
@@ -68,13 +83,17 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             summary: t.summary(),
             allowed_subcommands: vec![],
             allow_args: true,
+            expires_at,
+            ephemeral,
         },
     }
 }
 
 pub fn peer_to_summary(p: &PeerRecord, managed: bool) -> PeerSummary {
+    let now = now_unix_secs();
+    let active = p.allows_inbound();
     PeerSummary {
-        grant_source: p.allows_inbound().then(|| {
+        grant_source: active.then(|| {
             if managed {
                 "network".into()
             } else {
@@ -84,10 +103,15 @@ pub fn peer_to_summary(p: &PeerRecord, managed: bool) -> PeerSummary {
         name: p.name.clone(),
         device_id: short_device_id(&p.endpoint_id),
         endpoint_id: p.endpoint_id.clone(),
-        status: p.status,
+        status: p.effective_status(now),
         outbound: p.outbound,
-        allow_targets: p.allow_targets.clone(),
-        full_access: p.full_access,
+        allow_targets: if active {
+            p.allow_targets.clone()
+        } else {
+            None
+        },
+        full_access: active && p.full_access,
+        expires_at: if active { p.expires_at } else { None },
         updated_at: p.updated_at,
     }
 }
@@ -123,9 +147,11 @@ pub async fn resolve_route(
                     || pl == short_device_id(my_ep).to_lowercase()
                     || pl == my_ep.to_lowercase();
                 if is_self {
+                    let now = now_unix_secs();
                     let target = st
                         .targets
                         .get(&target_name)
+                        .filter(|t| !t.is_expired(now))
                         .cloned()
                         .ok_or_else(|| anyhow!("Local target \"{target_name}\" is not exposed."))?;
                     return Ok(ResolvedRoute::Local { target });
@@ -144,7 +170,13 @@ pub async fn resolve_route(
             }
 
             // Bare target name without peer prefix: prefer local if exposed.
-            if let Some(target) = st.targets.get(&target_name).cloned() {
+            let now = now_unix_secs();
+            if let Some(target) = st
+                .targets
+                .get(&target_name)
+                .filter(|t| !t.is_expired(now))
+                .cloned()
+            {
                 return Ok(ResolvedRoute::Local { target });
             }
 
@@ -171,8 +203,13 @@ where
     let (my_name, my_ep, local_targets, peers) = store
         .read(|st| {
             let my_ep = transport.endpoint_id();
-            let local_targets: Vec<TargetSummary> =
-                st.targets.values().map(target_to_summary).collect();
+            let now = now_unix_secs();
+            let local_targets: Vec<TargetSummary> = st
+                .targets
+                .values()
+                .filter(|t| !t.is_expired(now))
+                .map(target_to_summary)
+                .collect();
             let peers: Vec<_> = st
                 .peers
                 .values()
@@ -187,7 +224,7 @@ where
                     let discovered = st
                         .network
                         .as_ref()
-                        .is_some_and(|n| n.managed.contains(&p.endpoint_id));
+                        .is_some_and(|n| n.contains_member(&p.endpoint_id));
                     (p.clone(), discovered)
                 })
                 .collect();
@@ -216,6 +253,7 @@ where
 
     if include_local {
         machines.push(MapMachine {
+            endpoint_id: my_ep.clone(),
             name: my_name.clone(),
             device_id: short_device_id(&my_ep),
             location: "local".into(),
@@ -234,6 +272,7 @@ where
                 "personal".into()
             });
             entries.push(MapTargetEntry {
+                endpoint_id: my_ep.clone(),
                 share_mode,
                 target: format!("{}/{}", my_name, t.name),
                 machine: my_name.clone(),
@@ -243,6 +282,8 @@ where
                 summary: t.summary,
                 allow_args: t.allow_args,
                 allowed_subcommands: t.allowed_subcommands,
+                expires_at: t.expires_at,
+                ephemeral: t.ephemeral,
             });
         }
     }
@@ -296,6 +337,7 @@ where
                     // (never trust an unverified remote-reported `machine` string from JSON).
                     let pinned_name = peer.name.clone();
                     machines.push(MapMachine {
+                        endpoint_id: peer.endpoint_id.clone(),
                         name: pinned_name.clone(),
                         device_id: short_device_id(&peer.endpoint_id),
                         location: "remote".into(),
@@ -309,6 +351,7 @@ where
                             continue;
                         }
                         entries.push(MapTargetEntry {
+                            endpoint_id: peer.endpoint_id.clone(),
                             share_mode: None,
                             target: format!("{}/{}", pinned_name, t.name),
                             machine: pinned_name.clone(),
@@ -318,11 +361,14 @@ where
                             summary: t.summary,
                             allow_args: t.allow_args,
                             allowed_subcommands: t.allowed_subcommands,
+                            expires_at: t.expires_at,
+                            ephemeral: t.ephemeral,
                         });
                     }
                 }
                 Err(err) => {
                     machines.push(MapMachine {
+                        endpoint_id: peer.endpoint_id.clone(),
                         name: peer.name,
                         device_id: short_device_id(&peer.endpoint_id),
                         location: "remote".into(),

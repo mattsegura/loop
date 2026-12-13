@@ -1473,6 +1473,8 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
  "iroh",
+ "libc",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
