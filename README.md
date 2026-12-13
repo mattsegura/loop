@@ -14,13 +14,15 @@ Connect laptops, workstations, GPU servers, and containers across any NAT with:
 
 ## Install
 
-Supports **macOS** and **Linux** (`arm64` and `x64`).
+Supports **macOS** and **Linux** (`arm64` and `x64`). Installs Loop (plus the optional `loop-cloud` sign-in companion when Node.js 22.13+ is present):
 
 ```sh
-curl -fsSL https://github.com/mattsegura/loop/releases/latest/download/install.sh | sh
+curl -fsSL https://useloop.sh/install | sh
 ```
 
 The [installer](install.sh) selects the current ARM64 or x64 release, checks its SHA-256 digest and installs into `~/.local/bin`.
+
+- **Sign in (optional):** Run `loop login` to connect this computer and its tools to your Loop Cloud account (`loop login --disconnect` to stop). Local pairing and personal networks work without an account.
 
 You can also [download a binary](https://github.com/mattsegura/loop/releases/latest) or use Homebrew on macOS and Linux:
 

@@ -219,6 +219,7 @@ where
             name: my_name.clone(),
             device_id: short_device_id(&my_ep),
             location: "local".into(),
+            loop_side: Some("yourLoop".into()),
             online: true,
             availability: "online".into(),
             error: None,
@@ -227,7 +228,13 @@ where
             if !matches_query(&query_lower, &my_name, &t) {
                 continue;
             }
+            let share_mode = Some(if t.kind == "shell" {
+                "manual".into()
+            } else {
+                "personal".into()
+            });
             entries.push(MapTargetEntry {
+                share_mode,
                 target: format!("{}/{}", my_name, t.name),
                 machine: my_name.clone(),
                 location: "local".into(),
@@ -272,12 +279,17 @@ where
             } else {
                 fetch.await
             };
-            (p, res)
+            (p, discovered, res)
         }));
     }
 
     for task in tasks {
-        if let Ok((peer, res)) = task.await {
+        if let Ok((peer, discovered, res)) = task.await {
+            let loop_side = Some(if discovered {
+                "yourLoop".into()
+            } else {
+                "otherLoop".into()
+            });
             match res {
                 Ok((remote_targets, access, error)) => {
                     // Always pin display and scope checks to our locally stored `peer.name`
@@ -287,6 +299,7 @@ where
                         name: pinned_name.clone(),
                         device_id: short_device_id(&peer.endpoint_id),
                         location: "remote".into(),
+                        loop_side,
                         online: true,
                         availability: access,
                         error,
@@ -296,6 +309,7 @@ where
                             continue;
                         }
                         entries.push(MapTargetEntry {
+                            share_mode: None,
                             target: format!("{}/{}", pinned_name, t.name),
                             machine: pinned_name.clone(),
                             location: "remote".into(),
@@ -312,6 +326,7 @@ where
                         name: peer.name,
                         device_id: short_device_id(&peer.endpoint_id),
                         location: "remote".into(),
+                        loop_side,
                         online: false,
                         availability: "unreachable".into(),
                         error: Some(err.to_string()),
