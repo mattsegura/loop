@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/loop-infinity-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/loop-infinity-light.svg" />
+    <img alt="Loop" src="assets/loop-infinity-dark.svg" width="160" />
+  </picture>
+</p>
+
 # Loop
 
 Loop is a minimal, extensible agent network that you can make your own.
