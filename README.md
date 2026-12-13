@@ -16,6 +16,34 @@ Loop ships with barebones primitives and intentionally skips pre-built integrati
 
 Use Loop from the CLI, automate it in `--json` mode with `loop schema`, link your own machines in a personal network, share scoped tools 1-to-1 behind a default-deny wall, or sign in with Loop OAuth.
 
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Clients["Your agents & CLI"]
+        A["Claude Code / Codex / MCP"]
+        C["CLI & Scripts"]
+    end
+
+    subgraph Core["Loop (single binary)"]
+        P["Scoped Agent Grants · loop mcp"]
+        Q["Encrypted P2P QUIC · iroh + Ed25519"]
+    end
+
+    subgraph Hosts["Your machines (any NAT)"]
+        T1["cmd · git, scripts, CLIs"]
+        T2["pipe --mcp · MCP, A2A, CUA"]
+        T3["tcp / unix · Ollama, APIs, sockets"]
+    end
+
+    A -->|"stdio MCP"| P
+    P --> Q
+    C -->|"run / pipe / tunnel"| Q
+    Q -->|"default-deny check"| T1
+    Q -->|"default-deny check"| T2
+    Q -->|"default-deny check"| T3
+```
+
 ## Getting started
 
 Install the `loop` binary and agent skill (macOS and Linux, `arm64` and `x64`):
@@ -86,6 +114,20 @@ Any other MCP client can connect directly via stdio:
 ```
 
 ## Connect machines
+
+```mermaid
+flowchart LR
+    subgraph MyLoop["My Loop (your own devices)"]
+        L["Laptop (Owner)"] <-->|"direct P2P"| S["Studio"]
+        S <-->|"direct P2P"| G["GPU Server"]
+        L <-->|"direct P2P"| G
+    end
+
+    subgraph Wall["1-to-1 Pairing (outside peer)"]
+        Guest["Guest"] -->|"loop join (outbound only)"| Gate["Default-Deny Wall"]
+        Gate -->|"only explicit loop allow"| Tool["Approved Tool"]
+    end
+```
 
 ### Personal device network (My Loop)
 
