@@ -226,11 +226,6 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> Result<()> {
     atomic_write_file(path, data, true, &suffix)
 }
 
-pub fn atomic_write_public(path: &Path, data: &[u8]) -> Result<()> {
-    let suffix = hex_encode(&random_bytes::<6>()?);
-    atomic_write_file(path, data, false, &suffix)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

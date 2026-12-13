@@ -1,11 +1,10 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
 // End-to-end tests exercising two real `loop` daemons over loopback iroh QUIC:
-// directional trust, default-deny whitelists, `.loop.json` deny rules, fail-closed hooks
-// (commands + tunnels), and instant revocation + running-command cancellation.
+// directional trust, default-deny whitelists, loopback-only tunnels, personal device networks,
+// and instant revocation + running-command cancellation.
 
 #![cfg(unix)]
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -68,10 +67,9 @@ fn run_loop_json(dir: &Path, cwd: Option<&Path>, args: &[&str]) -> (bool, Value)
 }
 
 #[test]
-fn e2e_directional_trust_hooks_scopes_and_revocation() {
+fn e2e_directional_trust_tunnels_and_revocation() {
     let host_dir = TempDir::new("host");
     let client_dir = TempDir::new("cli");
-    let work_dir = TempDir::new("ws");
 
     // 1. Start two local --no-relay daemons (workstation + laptop).
     let (ok, _) = run_loop_json(host_dir.path(), None, &["up", "--name", "workstation", "--no-relay"]);
@@ -141,74 +139,7 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
     let (ok, _) = run_loop_json(host_dir.path(), None, &["run", "laptop/secret"]);
     assert!(!ok, "host still must not have inbound access on client");
 
-    // 7. `.loop.json` deny rule across aliases (`local/secret` must block on host named `laptop`).
-    std::fs::write(
-        work_dir.path().join(".loop.json"),
-        r#"{ "allow": [], "deny": ["local/secret"] }"#,
-    )
-    .unwrap();
-    let (ok, res) = run_loop_json(client_dir.path(), Some(work_dir.path()), &["run", "local/secret"]);
-    assert!(!ok, "deny local/secret must block local/secret: {res}");
-    let (ok, res) = run_loop_json(client_dir.path(), Some(work_dir.path()), &["run", "laptop/secret"]);
-    assert!(!ok, "deny local/secret must also block laptop/secret: {res}");
-    // `--no-scope` after `<target>` must now work as documented.
-    let (ok, res) = run_loop_json(
-        client_dir.path(),
-        Some(work_dir.path()),
-        &["run", "local/secret", "--no-scope"],
-    );
-    assert!(ok, "--no-scope after target should work: {res}");
-    assert_eq!(res["stdout"].as_str().unwrap().trim(), "client-secret");
-
-    // 8. Fail-closed `after_call` redaction hook + empty-output fail-closed check.
-    let (ok, _) = run_loop_json(
-        host_dir.path(),
-        None,
-        &[
-            "hook",
-            "add",
-            "redact",
-            "--on",
-            "after_call",
-            "--target",
-            "echo",
-            "--",
-            "/bin/sh",
-            "-c",
-            "cat >/dev/null; printf '%s' '{\"stdout\":\"[REDACTED]\\n\"}'",
-        ],
-    );
-    assert!(ok);
-    let (ok, res) = run_loop_json(client_dir.path(), None, &["run", "workstation/echo", "--", "secret"]);
-    assert!(ok, "redacted echo failed: {res}");
-    assert_eq!(res["stdout"].as_str(), Some("[REDACTED]\n"));
-
-    // Replace hook with empty stdout -> must fail closed and NOT leak `secret`.
-    let (ok, _) = run_loop_json(
-        host_dir.path(),
-        None,
-        &[
-            "hook",
-            "add",
-            "redact",
-            "--on",
-            "after_call",
-            "--target",
-            "echo",
-            "--",
-            "/bin/sh",
-            "-c",
-            "cat >/dev/null",
-        ],
-    );
-    assert!(ok);
-    let (ok, res) = run_loop_json(client_dir.path(), None, &["run", "workstation/echo", "--", "secret"]);
-    assert!(!ok, "empty after_call stdout must fail closed: {res}");
-    assert!(!res["stdout"].as_str().unwrap_or("").contains("secret"));
-
-    // 9. `before_call` hook must ALSO enforce on tunnel targets (TCP).
-    //    Start a real loopback TCP listener, expose it, verify `before_call` blocks tunnel streams,
-    //    and verify `--listen 0.0.0.0` is refused by default.
+    // 7. Loopback-only TCP tunnel listener enforcement (`--listen 0.0.0.0` refused by default).
     let upstream_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream_port = upstream_listener.local_addr().unwrap().port();
     let (ok, _) = run_loop_json(
@@ -222,25 +153,6 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
         ],
     );
     assert!(ok);
-    let (ok, _) = run_loop_json(
-        host_dir.path(),
-        None,
-        &[
-            "hook",
-            "add",
-            "block-tunnel",
-            "--on",
-            "before_call",
-            "--target",
-            "demo-tcp",
-            "--",
-            "/bin/sh",
-            "-c",
-            "cat >/dev/null; printf '{\"allow\":false,\"reason\":\"tunnel blocked by hook\"}'",
-        ],
-    );
-    assert!(ok);
-    // `loop tunnel` refuses non-loopback `--listen` by default.
     let out = run_loop(
         host_dir.path(),
         None,
@@ -251,35 +163,7 @@ fn e2e_directional_trust_hooks_scopes_and_revocation() {
         "tunnel --listen 0.0.0.0 must be refused by default"
     );
 
-    // Connect through a real local tunnel listener and confirm the before_call hook blocks it
-    // before upstream_listener ever receives a connection.
-    upstream_listener.set_nonblocking(true).unwrap();
-    let mut tunnel_proc = Command::new(loop_bin())
-        .args([
-            "--dir",
-            host_dir.path().to_str().unwrap(),
-            "tunnel",
-            "local/demo-tcp",
-            "--listen",
-            "127.0.0.1:19997",
-        ])
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(250));
-    if let Ok(mut s) = std::net::TcpStream::connect("127.0.0.1:19997") {
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut buf = [0u8; 16];
-        let n = s.read(&mut buf).unwrap_or(0);
-        assert_eq!(n, 0, "blocked tunnel must close without forwarding data");
-    }
-    assert!(
-        upstream_listener.accept().is_err(),
-        "upstream TCP service must never receive a connection when before_call denies tunnel"
-    );
-    let _ = tunnel_proc.kill();
-    let _ = tunnel_proc.wait();
-
-    // 10. Revocation immediately terminates an active long-running remote command.
+    // 8. Revocation immediately terminates an active long-running remote command.
     let mut running = Command::new(loop_bin())
         .args([
             "--dir",

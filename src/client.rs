@@ -83,10 +83,8 @@ pub async fn rpc_call(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonData
         .data
         .ok_or_else(|| anyhow!("Daemon returned empty success payload"))?;
     // Shutdown is acknowledged before QUIC has drained. Synchronize a subsequent
-    // start with the daemon lock, including shutdown initiated by an MCP approval.
-    if matches!(&data, DaemonData::Shutdown(_))
-        || matches!(&data,DaemonData::Report{report} if report["replyType"]=="shutdown")
-    {
+    // start with the daemon lock.
+    if matches!(&data, DaemonData::Shutdown(_)) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while crate::sys::DaemonLock::acquire(data_dir).is_err() {
             if tokio::time::Instant::now() >= deadline {
@@ -334,25 +332,21 @@ pub async fn run_streaming(
     Ok((final_code, None))
 }
 
-/// Validates `--listen` (loopback-only by default), preflights target route/scope, and starts
+/// Validates `--listen` (loopback-only by default), preflights target routing, and starts
 /// a local TCP listener forwarding every accepted socket through the daemon's QUIC tunnel.
 pub async fn run_local_tunnel_listener(
     data_dir: &Path,
     listen_addr: &str,
     allow_non_loopback: bool,
     target: &str,
-    cwd: Option<String>,
-    no_scope: bool,
 ) -> Result<()> {
     let valid_listen = validate_listen_addr(listen_addr, allow_non_loopback)?;
 
-    // Preflight target resolution & folder scope before binding the local port.
+    // Preflight target resolution before binding the local port.
     let _ = rpc_call(
         data_dir,
         &DaemonRequest::CheckTunnel {
             target: target.to_string(),
-            cwd: cwd.clone(),
-            no_scope,
         },
     )
     .await?;
@@ -369,9 +363,8 @@ pub async fn run_local_tunnel_listener(
                 let (mut tcp, _) = accepted?;
                 let dir = data_dir.to_path_buf();
                 let tgt = target.to_string();
-                let cwd_c = cwd.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = forward_one_tunnel(&dir, &tgt, cwd_c, no_scope, &mut tcp).await {
+                    if let Err(err) = forward_one_tunnel(&dir, &tgt, &mut tcp).await {
                         eprintln!("[loop tunnel] stream error: {err:#}");
                     }
                 });
@@ -387,16 +380,12 @@ pub async fn run_local_tunnel_listener(
 async fn forward_one_tunnel(
     data_dir: &Path,
     target: &str,
-    cwd: Option<String>,
-    no_scope: bool,
     tcp: &mut tokio::net::TcpStream,
 ) -> Result<()> {
     let stream = connect_daemon(data_dir).await?;
     let mut reader = BufReader::new(stream);
     let req = DaemonRequest::Tunnel {
         target: target.to_string(),
-        cwd,
-        no_scope,
     };
     write_json_line(reader.get_mut(), &req).await?;
     let reply: DaemonReply = read_json_line(&mut reader)
@@ -419,97 +408,6 @@ async fn forward_one_tunnel(
     Ok(())
 }
 
-/// Captured result of a single `DaemonRequest::Run` invocation (reusable by thin adapters like `loop-mcp`).
-#[derive(Debug, Clone)]
-pub struct RunCapture {
-    pub exit_code: i32,
-    pub timed_out: bool,
-    pub truncated: bool,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub error: Option<String>,
-}
-
-/// Runs a `DaemonRequest::Run` through the local daemon and captures stdout/stderr/exit status.
-pub async fn run_capture(
-    data_dir: &Path,
-    req: &DaemonRequest,
-    stdin_bytes: Option<&[u8]>,
-) -> Result<RunCapture> {
-    let stream = connect_daemon(data_dir).await?;
-    let (r, mut w) = stream.into_split();
-    let mut reader = BufReader::new(r);
-    write_json_line(&mut w, req).await?;
-
-    let stdin_owned = stdin_bytes.map(|b| b.to_vec());
-    let stdin_task = tokio::spawn(async move {
-        if let Some(bytes) = stdin_owned {
-            for chunk in bytes.chunks(8192) {
-                if write_json_line(
-                    &mut w,
-                    &RunClientMsg::Stdin {
-                        data: b64_encode(chunk),
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    return;
-                }
-            }
-        }
-        let _ = write_json_line(&mut w, &RunClientMsg::Eof).await;
-        // Keep the Unix socket write half alive until Exit so early client exit
-        // is distinguishable from normal stdin EOF.
-        std::future::pending::<()>().await;
-    });
-
-    let mut out = RunCapture {
-        exit_code: 1,
-        timed_out: false,
-        truncated: false,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        error: None,
-    };
-
-    let res = loop {
-        match read_json_line::<_, RunServerMsg>(&mut reader).await {
-            Ok(Some(RunServerMsg::Stdout { data })) => {
-                if let Ok(bytes) = b64_decode(&data) {
-                    out.stdout.extend_from_slice(&bytes);
-                }
-            }
-            Ok(Some(RunServerMsg::Stderr { data })) => {
-                if let Ok(bytes) = b64_decode(&data) {
-                    out.stderr.extend_from_slice(&bytes);
-                }
-            }
-            Ok(Some(RunServerMsg::Exit {
-                code,
-                timed_out,
-                truncated,
-                error,
-            })) => {
-                out.exit_code = code;
-                out.timed_out = timed_out;
-                out.truncated = truncated;
-                out.error = error;
-                break Ok(out);
-            }
-            Ok(None) => {
-                break Err(anyhow!(
-                    "Command stream closed before exit. Outcome unknown. Verify before retrying."
-                ));
-            }
-            Err(err) => break Err(err),
-        }
-    };
-
-    stdin_task.abort();
-    res
-}
-
 /// Live bidirectional raw tunnel stream opened through `loop.sock` (`pipe`, `tcp`, or `unix`).
 pub struct RawTunnel {
     pub reader: BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -518,19 +416,12 @@ pub struct RawTunnel {
 
 /// Opens a raw bidirectional stream to a local or remote `pipe`, `tcp`, or `unix` target
 /// through `loop.sock`, preserving any already-buffered bytes inside `RawTunnel.reader`.
-pub async fn open_raw_tunnel(
-    data_dir: &Path,
-    target: &str,
-    cwd: Option<String>,
-    no_scope: bool,
-) -> Result<RawTunnel> {
+pub async fn open_raw_tunnel(data_dir: &Path, target: &str) -> Result<RawTunnel> {
     let stream = connect_daemon(data_dir).await?;
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     let req = DaemonRequest::Tunnel {
         target: target.to_string(),
-        cwd,
-        no_scope,
     };
     write_json_line(&mut w, &req).await?;
     let reply: DaemonReply = read_json_line(&mut reader)
@@ -547,16 +438,11 @@ pub async fn open_raw_tunnel(
 
 /// Bridges local stdin/stdout directly to a remote or local `pipe`, `tcp`, or `unix` target
 /// through the daemon's raw QUIC tunnel (no byte cap, no execution timeout).
-pub async fn run_stdio_pipe(
-    data_dir: &Path,
-    target: &str,
-    cwd: Option<String>,
-    no_scope: bool,
-) -> Result<()> {
+pub async fn run_stdio_pipe(data_dir: &Path, target: &str) -> Result<()> {
     let RawTunnel {
         mut reader,
         mut writer,
-    } = open_raw_tunnel(data_dir, target, cwd, no_scope).await?;
+    } = open_raw_tunnel(data_dir, target).await?;
 
     let in2d = tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();

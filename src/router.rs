@@ -1,7 +1,6 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
-// Target routing, folder-scope loading, summary projections, and federated `loop map`.
+// Target routing, summary projections, and federated `loop map`.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,9 +15,7 @@ use crate::protocol::{
 use crate::state::{ExposedTarget, PeerRecord};
 use crate::store::StateStore;
 use crate::transport::PeerTransport;
-use crate::whitelist::{
-    glob_match, resolve_folder_scope, scope_allows_target_aliases, ResolvedScope,
-};
+use crate::whitelist::glob_match;
 
 pub enum ResolvedRoute {
     Local {
@@ -95,28 +92,10 @@ pub fn peer_to_summary(p: &PeerRecord, managed: bool) -> PeerSummary {
     }
 }
 
-/// Loads `.loop.json` on a blocking thread so async daemon workers never block on filesystem walks.
-pub async fn load_scope_for_cwd(
-    cwd: Option<&str>,
-    no_scope: bool,
-) -> Result<Option<ResolvedScope>> {
-    if no_scope {
-        return Ok(None);
-    }
-    let Some(dir) = cwd else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(dir);
-    tokio::task::spawn_blocking(move || resolve_folder_scope(&path))
-        .await
-        .context("Scope loader worker panicked")?
-}
-
 pub async fn resolve_route(
     store: &StateStore,
     my_ep: &str,
     raw_target: &str,
-    scope: Option<&ResolvedScope>,
 ) -> Result<ResolvedRoute> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
@@ -125,8 +104,6 @@ pub async fn resolve_route(
 
     let (peer_part, target_name) = if let Some((p, t)) = trimmed.split_once('/') {
         (Some(p.trim().to_string()), t.trim().to_lowercase())
-    } else if let Some(dp) = scope.and_then(|s| s.default_peer.clone()) {
-        (Some(dp), trimmed.to_lowercase())
     } else {
         (None, trimmed.to_lowercase())
     };
@@ -146,14 +123,6 @@ pub async fn resolve_route(
                     || pl == short_device_id(my_ep).to_lowercase()
                     || pl == my_ep.to_lowercase();
                 if is_self {
-                    if let Some(sc) = scope {
-                        if !scope_allows_target_aliases(sc, &[my_name, "local"], &target_name) {
-                            return Err(anyhow!(
-                                "Target \"{my_name}/{target_name}\" is blocked by .loop.json ({})",
-                                sc.file.as_deref().unwrap_or(".loop.json")
-                            ));
-                        }
-                    }
                     let target = st
                         .targets
                         .get(&target_name)
@@ -171,28 +140,11 @@ pub async fn resolve_route(
                         peer.status
                     ));
                 }
-                if let Some(sc) = scope {
-                    if !scope_allows_target_aliases(sc, &[&peer.name], &target_name) {
-                        return Err(anyhow!(
-                            "Target \"{}/{target_name}\" is blocked by .loop.json ({})",
-                            peer.name,
-                            sc.file.as_deref().unwrap_or(".loop.json")
-                        ));
-                    }
-                }
                 return Ok(ResolvedRoute::Remote { peer, target_name });
             }
 
             // Bare target name without peer prefix: prefer local if exposed.
             if let Some(target) = st.targets.get(&target_name).cloned() {
-                if let Some(sc) = scope {
-                    if !scope_allows_target_aliases(sc, &[my_name, "local"], &target_name) {
-                        return Err(anyhow!(
-                            "Target \"{my_name}/{target_name}\" is blocked by .loop.json ({})",
-                            sc.file.as_deref().unwrap_or(".loop.json")
-                        ));
-                    }
-                }
                 return Ok(ResolvedRoute::Local { target });
             }
 
@@ -208,18 +160,11 @@ pub async fn handle_local_map<F>(
     transport: &Arc<PeerTransport>,
     query: Option<String>,
     peer_filter: Option<String>,
-    cwd: Option<String>,
-    no_scope: bool,
     on_new_conn: F,
 ) -> DaemonReply
 where
     F: Fn(iroh::endpoint::Connection) + Send + Sync + Clone + 'static,
 {
-    let scope = match load_scope_for_cwd(cwd.as_deref(), no_scope).await {
-        Ok(s) => s,
-        Err(e) => return DaemonReply::err(e.to_string()),
-    };
-
     let peer_filter_lower = peer_filter.as_deref().map(|s| s.trim().to_lowercase());
     let has_explicit_peer_filter = peer_filter_lower.is_some();
 
@@ -279,11 +224,6 @@ where
             error: None,
         });
         for t in local_targets {
-            if let Some(ref sc) = scope {
-                if !scope_allows_target_aliases(sc, &[&my_name, "local"], &t.name) {
-                    continue;
-                }
-            }
             if !matches_query(&query_lower, &my_name, &t) {
                 continue;
             }
@@ -352,11 +292,6 @@ where
                         error,
                     });
                     for t in remote_targets {
-                        if let Some(ref sc) = scope {
-                            if !scope_allows_target_aliases(sc, &[&pinned_name], &t.name) {
-                                continue;
-                            }
-                        }
                         if !matches_query(&query_lower, &pinned_name, &t) {
                             continue;
                         }
@@ -390,7 +325,6 @@ where
         ok: true,
         machines,
         targets: entries,
-        scope,
     }))
 }
 

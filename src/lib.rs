@@ -1,12 +1,10 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
-// Shared pure-Rust Loop Core library backing the unified `loop` binary (CLI, daemon, dashboard, and built-in MCP server).
+// Shared pure-Rust Loop Core library backing the unified `loop` binary (CLI and daemon).
 
 pub mod client;
 pub mod daemon;
 pub mod exec;
-pub mod hooks;
 pub mod identity;
-pub mod management;
 pub mod network;
 pub mod protocol;
 pub mod router;

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
 // Loop P2P daemon: exclusive lockfile, iroh QUIC acceptor, lock-free inbound P2P dispatch,
-// fail-closed `before_call` hooks for commands & tunnels, and strongly typed local Unix RPC.
+// and strongly typed local Unix RPC.
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -16,18 +16,15 @@ use tokio::sync::{watch, Mutex};
 
 use crate::client::control_socket_path;
 use crate::exec::{bridge_pipe_child, run_whitelisted_cmd, spawn_pipe_target};
-use crate::hooks::{matching_hooks, run_before_call_hooks, HookContext};
 use crate::identity::{load_or_create_secret_key, now_unix_secs, sha256_hex, short_device_id};
 use crate::protocol::{
     read_json_line, write_json_line, DaemonData, DaemonReply, DaemonRequest, PeerRequest,
     PeerResponse, RunClientMsg, RunServerMsg, ShutdownReply, TargetSummary, TunnelReadyReply,
     LOOP_PIPE_ALPN,
 };
-use crate::router::{load_scope_for_cwd, resolve_route, target_to_summary, ResolvedRoute};
+use crate::router::{resolve_route, target_to_summary, ResolvedRoute};
 use crate::rpc::handle_local_rpc;
-use crate::state::{
-    sanitize_peer_name, ExposedTarget, HookStage, NodeState, PeerRecord, PeerStatus,
-};
+use crate::state::{sanitize_peer_name, ExposedTarget, NodeState, PeerRecord, PeerStatus};
 use crate::store::StateStore;
 use crate::sys::{ensure_private_dir, set_private_file_mode, DaemonLock};
 use crate::transport::{
@@ -40,7 +37,6 @@ const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub(crate) struct SharedDaemon {
-    pub(crate) approvals: Arc<crate::management::Inbox>,
     pub(crate) network_changes: watch::Sender<Option<String>>,
     pub(crate) store: StateStore,
     pub(crate) transport: Arc<PeerTransport>,
@@ -126,7 +122,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let shared = SharedDaemon {
-        approvals: Arc::default(),
         network_changes: watch::channel(None).0,
         store: StateStore::new(opts.data_dir.clone(), initial_state),
         transport: Arc::new(PeerTransport::new(endpoint.clone())),
@@ -722,19 +717,11 @@ async fn handle_incoming_peer_stream(
                         };
                         return Err((126, msg));
                     }
-                    let before_hooks = matching_hooks(&st.hooks, HookStage::BeforeCall, &target);
-                    let after_hooks = matching_hooks(&st.hooks, HookStage::AfterCall, &target);
-                    let hook_ctx = HookContext {
-                        peer_name: peer.name.clone(),
-                        peer_id: short_device_id(&remote_id),
-                        remote: true,
-                        target: target.clone(),
-                    };
-                    Ok((exposed, hook_ctx, before_hooks, after_hooks))
+                    Ok(exposed)
                 })
                 .await;
 
-            let (exposed, hook_ctx, before_hooks, after_hooks) = match auth_res {
+            let exposed = match auth_res {
                 Ok(v) => v,
                 Err((code, msg)) => {
                     write_json_line(
@@ -759,9 +746,6 @@ async fn handle_incoming_peer_stream(
             let exec_res = run_whitelisted_cmd(
                 &exposed,
                 &args,
-                &hook_ctx,
-                &before_hooks,
-                &after_hooks,
                 &mut reader,
                 writer.clone(),
                 cancel_rx,
@@ -793,18 +777,11 @@ async fn handle_incoming_peer_stream(
                     if !peer_may_access_target(peer, &exposed) {
                         return Err(format!("Access denied for tunnel target \"{target}\"."));
                     }
-                    let before_hooks = matching_hooks(&st.hooks, HookStage::BeforeCall, &target);
-                    let hook_ctx = HookContext {
-                        peer_name: peer.name.clone(),
-                        peer_id: short_device_id(&remote_id),
-                        remote: true,
-                        target: target.clone(),
-                    };
-                    Ok((exposed, hook_ctx, before_hooks))
+                    Ok(exposed)
                 })
                 .await;
 
-            let (exposed, hook_ctx, before_hooks) = match auth_res {
+            let exposed = match auth_res {
                 Ok(v) => v,
                 Err(msg) => {
                     write_json_line(
@@ -822,37 +799,6 @@ async fn handle_incoming_peer_stream(
 
             let (mut cancel_rx, cancel_monitor) =
                 spawn_peer_cancel_monitor(&shared, &conn, remote_ep).await;
-
-            // Enforce matching before_call hooks on tunnels (cancel-safe & fail-closed).
-            let hook_env = if before_hooks.is_empty() {
-                std::collections::BTreeMap::new()
-            } else {
-                let hook_res = tokio::select! {
-                    res = run_before_call_hooks(&before_hooks, &hook_ctx, &[]) => Some(res),
-                    _ = wait_true(&mut cancel_rx) => None,
-                };
-                match hook_res {
-                    Some(Ok(outcome)) => outcome.extra_env,
-                    Some(Err(err)) => {
-                        cancel_monitor.abort();
-                        write_json_line(
-                            &mut send,
-                            &PeerResponse::TunnelReply {
-                                ok: false,
-                                error: Some(format!("{err:#}")),
-                            },
-                        )
-                        .await?;
-                        let _ = send.finish();
-                        return Ok(());
-                    }
-                    None => {
-                        cancel_monitor.abort();
-                        let _ = send.finish();
-                        return Ok(());
-                    }
-                }
-            };
 
             if *cancel_rx.borrow() {
                 cancel_monitor.abort();
@@ -985,13 +931,7 @@ async fn handle_incoming_peer_stream(
                         cancel_monitor.abort();
                         return Ok(());
                     };
-                    match spawn_pipe_target(
-                        &program,
-                        &fixed_args,
-                        cwd.as_deref(),
-                        &env_allow,
-                        &hook_env,
-                    ) {
+                    match spawn_pipe_target(&program, &fixed_args, cwd.as_deref(), &env_allow) {
                         Ok(spawned) => {
                             write_json_line(
                                 &mut send,
@@ -1089,21 +1029,12 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
     };
 
     match req {
-        DaemonRequest::Run {
-            target,
-            args,
-            cwd,
-            no_scope,
-        } => {
-            handle_local_run(shared, target, args, cwd, no_scope, reader, w).await?;
+        DaemonRequest::Run { target, args } => {
+            handle_local_run(shared, target, args, reader, w).await?;
             return Ok(());
         }
-        DaemonRequest::Tunnel {
-            target,
-            cwd,
-            no_scope,
-        } => {
-            handle_local_tunnel(shared, target, cwd, no_scope, reader, w).await?;
+        DaemonRequest::Tunnel { target } => {
+            handle_local_tunnel(shared, target, reader, w).await?;
             return Ok(());
         }
         DaemonRequest::Shutdown => {
@@ -1130,8 +1061,6 @@ async fn handle_local_run<R, W>(
     shared: SharedDaemon,
     raw_target: String,
     args: Vec<String>,
-    cwd: Option<String>,
-    no_scope: bool,
     mut client_reader: BufReader<R>,
     mut client_writer: W,
 ) -> Result<()>
@@ -1139,25 +1068,8 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let scope = match load_scope_for_cwd(cwd.as_deref(), no_scope).await {
-        Ok(s) => s,
-        Err(e) => {
-            write_json_line(
-                &mut client_writer,
-                &RunServerMsg::Exit {
-                    code: 126,
-                    timed_out: false,
-                    truncated: false,
-                    error: Some(e.to_string()),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-
     let ep_id = shared.transport.endpoint_id();
-    let route = match resolve_route(&shared.store, &ep_id, &raw_target, scope.as_ref()).await {
+    let route = match resolve_route(&shared.store, &ep_id, &raw_target).await {
         Ok(r) => r,
         Err(e) => {
             write_json_line(
@@ -1189,35 +1101,10 @@ where
                 .await?;
                 return Ok(());
             };
-            let (hook_ctx, before_hooks, after_hooks) = shared
-                .store
-                .read(|st| {
-                    let tname = target.name().to_string();
-                    let before_hooks = matching_hooks(&st.hooks, HookStage::BeforeCall, &tname);
-                    let after_hooks = matching_hooks(&st.hooks, HookStage::AfterCall, &tname);
-                    let ctx = HookContext {
-                        peer_name: st.name.clone(),
-                        peer_id: short_device_id(&ep_id),
-                        remote: false,
-                        target: tname,
-                    };
-                    (ctx, before_hooks, after_hooks)
-                })
-                .await;
             let writer = Arc::new(Mutex::new(client_writer));
             let cancel_rx = shared.shutdown_tx.subscribe();
-            run_whitelisted_cmd(
-                &target,
-                &args,
-                &hook_ctx,
-                &before_hooks,
-                &after_hooks,
-                &mut client_reader,
-                writer,
-                cancel_rx,
-                true,
-            )
-            .await?;
+            run_whitelisted_cmd(&target, &args, &mut client_reader, writer, cancel_rx, true)
+                .await?;
         }
         ResolvedRoute::Remote { peer, target_name } => {
             let (conn, mut quic_send, quic_recv, is_new) = match shared
@@ -1335,21 +1222,11 @@ where
 async fn handle_local_tunnel(
     shared: SharedDaemon,
     raw_target: String,
-    cwd: Option<String>,
-    no_scope: bool,
     client_reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut client_writer: tokio::net::unix::OwnedWriteHalf,
 ) -> Result<()> {
-    let scope = match load_scope_for_cwd(cwd.as_deref(), no_scope).await {
-        Ok(s) => s,
-        Err(e) => {
-            write_json_line(&mut client_writer, &DaemonReply::err(e.to_string())).await?;
-            return Ok(());
-        }
-    };
-
     let ep_id = shared.transport.endpoint_id();
-    let route = match resolve_route(&shared.store, &ep_id, &raw_target, scope.as_ref()).await {
+    let route = match resolve_route(&shared.store, &ep_id, &raw_target).await {
         Ok(r) => r,
         Err(e) => {
             write_json_line(&mut client_writer, &DaemonReply::err(e.to_string())).await?;
@@ -1359,46 +1236,7 @@ async fn handle_local_tunnel(
 
     match route {
         ResolvedRoute::Local { target } => {
-            let (hook_ctx, before_hooks) = shared
-                .store
-                .read(|st| {
-                    let tname = target.name().to_string();
-                    let before_hooks = matching_hooks(&st.hooks, HookStage::BeforeCall, &tname);
-                    let ctx = HookContext {
-                        peer_name: st.name.clone(),
-                        peer_id: short_device_id(&ep_id),
-                        remote: false,
-                        target: tname,
-                    };
-                    (ctx, before_hooks)
-                })
-                .await;
             let mut shutdown_rx = shared.shutdown_tx.subscribe();
-            let hook_env = if before_hooks.is_empty() {
-                std::collections::BTreeMap::new()
-            } else {
-                let hook_res = tokio::select! {
-                    res = run_before_call_hooks(&before_hooks, &hook_ctx, &[]) => Some(res),
-                    _ = wait_true(&mut shutdown_rx) => None,
-                };
-                match hook_res {
-                    Some(Ok(outcome)) => outcome.extra_env,
-                    Some(Err(err)) => {
-                        write_json_line(&mut client_writer, &DaemonReply::err(format!("{err:#}")))
-                            .await?;
-                        return Ok(());
-                    }
-                    None => {
-                        let _ = write_json_line(
-                            &mut client_writer,
-                            &DaemonReply::err("Daemon is shutting down."),
-                        )
-                        .await;
-                        return Ok(());
-                    }
-                }
-            };
-
             if *shutdown_rx.borrow() {
                 let _ = write_json_line(
                     &mut client_writer,
@@ -1536,13 +1374,7 @@ async fn handle_local_tunnel(
                         .await?;
                         return Ok(());
                     };
-                    match spawn_pipe_target(
-                        &program,
-                        &fixed_args,
-                        cwd.as_deref(),
-                        &env_allow,
-                        &hook_env,
-                    ) {
+                    match spawn_pipe_target(&program, &fixed_args, cwd.as_deref(), &env_allow) {
                         Ok(spawned) => {
                             write_json_line(
                                 &mut client_writer,

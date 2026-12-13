@@ -1,43 +1,14 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
-// Two-layer default-deny whitelist:
-//   1. Host-side target & command argument validation (no shell interpolation, strict bounds).
-//   2. Folder-side `.loop.json` cooperative workspace filter (`allow` / `deny` glob matching).
+// Host-side default-deny target & command argument validation (no shell interpolation, strict bounds).
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
 
-use crate::identity::atomic_write_public;
 use crate::state::{ExposedTarget, PeerRecord};
 
 pub const MAX_CALLER_ARGS: usize = 64;
 pub const MAX_ARG_BYTES: usize = 16 * 1024;
-pub const PROJECT_SCOPE_FILE: &str = ".loop.json";
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FolderScopeFile {
-    #[serde(default)]
-    pub allow: Vec<String>,
-    #[serde(default)]
-    pub deny: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_peer: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResolvedScope {
-    pub source: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_peer: Option<String>,
-}
 
 /// Simple safe glob matching supporting `*` and `?` (case-insensitive).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
@@ -94,137 +65,6 @@ pub fn peer_may_access_target(peer: &PeerRecord, target: &ExposedTarget) -> bool
             })
         }
     }
-}
-
-/// Walks up from `cwd` to locate `.loop.json`, falling back to no folder restriction.
-/// Refuses world-writable `.loop.json` files on Unix to prevent tampering in shared dirs.
-pub fn resolve_folder_scope(cwd: &Path) -> Result<Option<ResolvedScope>> {
-    let mut cur = Some(cwd.to_path_buf());
-    while let Some(dir) = cur {
-        let candidate = dir.join(PROJECT_SCOPE_FILE);
-        if candidate.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let meta = std::fs::metadata(&candidate)
-                    .with_context(|| format!("Failed to stat {}", candidate.display()))?;
-                if (meta.permissions().mode() & 0o002) != 0 {
-                    return Err(anyhow!(
-                        "Refusing world-writable scope file {}",
-                        candidate.display()
-                    ));
-                }
-            }
-            let raw = std::fs::read_to_string(&candidate)
-                .with_context(|| format!("Failed to read {}", candidate.display()))?;
-            let parsed: FolderScopeFile = serde_json::from_str(&raw)
-                .with_context(|| format!("Invalid JSON in {}", candidate.display()))?;
-            return Ok(Some(ResolvedScope {
-                source: "project".into(),
-                file: Some(candidate.to_string_lossy().to_string()),
-                allow: parsed.allow,
-                deny: parsed.deny,
-                default_peer: parsed.default_peer,
-            }));
-        }
-        cur = dir.parent().map(PathBuf::from);
-    }
-    Ok(None)
-}
-
-fn pattern_matches_target(pat: &str, peer_alias: &str, target_name: &str) -> bool {
-    let trimmed = pat.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if let Some((pat_peer, pat_target)) = trimmed.split_once('/') {
-        glob_match(pat_peer, peer_alias) && glob_match(pat_target, target_name)
-    } else {
-        glob_match(trimmed, target_name)
-    }
-}
-
-/// Checks whether a target passes the active scope across all valid peer aliases
-/// (e.g. `["workstation", "local"]`). Deny ALWAYS wins if ANY alias matches ANY deny pattern.
-pub fn scope_allows_target_aliases(
-    scope: &ResolvedScope,
-    peer_aliases: &[&str],
-    target_name: &str,
-) -> bool {
-    // 1. Deny ALWAYS wins across all aliases.
-    for alias in peer_aliases {
-        if scope
-            .deny
-            .iter()
-            .any(|pat| pattern_matches_target(pat, alias, target_name))
-        {
-            return false;
-        }
-    }
-    // 2. Empty allow list permits everything not denied.
-    if scope.allow.is_empty() {
-        return true;
-    }
-    // 3. Otherwise at least one alias must match an allow pattern.
-    for alias in peer_aliases {
-        if scope
-            .allow
-            .iter()
-            .any(|pat| pattern_matches_target(pat, alias, target_name))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn update_project_scope(
-    cwd: &Path,
-    add_allow: &[String],
-    add_deny: &[String],
-    default_peer: Option<String>,
-    replace: bool,
-    clear: bool,
-) -> Result<(PathBuf, Option<FolderScopeFile>)> {
-    let path = cwd.join(PROJECT_SCOPE_FILE);
-    if clear {
-        if path.exists() {
-            std::fs::remove_file(&path)?;
-        }
-        return Ok((path, None));
-    }
-
-    let mut scope = if !replace && path.is_file() {
-        let raw = std::fs::read_to_string(&path)?;
-        serde_json::from_str::<FolderScopeFile>(&raw)
-            .with_context(|| format!("Invalid JSON in {}", path.display()))?
-    } else {
-        FolderScopeFile::default()
-    };
-
-    for pat in add_allow {
-        let p = pat.trim().to_string();
-        if !p.is_empty() && !scope.allow.contains(&p) {
-            scope.allow.push(p);
-        }
-    }
-    for pat in add_deny {
-        let p = pat.trim().to_string();
-        if !p.is_empty() && !scope.deny.contains(&p) {
-            scope.deny.push(p);
-        }
-    }
-    if let Some(dp) = default_peer {
-        scope.default_peer = if dp.trim().is_empty() {
-            None
-        } else {
-            Some(dp.trim().to_string())
-        };
-    }
-
-    let bytes = serde_json::to_vec_pretty(&scope)?;
-    atomic_write_public(&path, &bytes)?;
-    Ok((path, Some(scope)))
 }
 
 /// Validates caller arguments against a whitelisted `Cmd` or trusted `Shell` target (fail-closed).
@@ -355,80 +195,10 @@ mod tests {
     use crate::state::PeerStatus;
 
     #[test]
-    fn glob_and_scope_rules() {
+    fn glob_matching_rules() {
         assert!(glob_match("workstation/*", "workstation/git"));
         assert!(glob_match("*/git", "workstation/git"));
         assert!(!glob_match("workstation/gh", "workstation/git"));
-
-        let scope = ResolvedScope {
-            source: "project".into(),
-            file: None,
-            allow: vec!["workstation/*".into()],
-            deny: vec!["*/danger*".into()],
-            default_peer: None,
-        };
-        assert!(scope_allows_target_aliases(&scope, &["workstation"], "git"));
-        assert!(!scope_allows_target_aliases(&scope, &["workstation"], "danger-rm"));
-        assert!(!scope_allows_target_aliases(&scope, &["otherbox"], "git"));
-    }
-
-    #[test]
-    fn deny_wins_across_all_aliases() {
-        let scope = ResolvedScope {
-            source: "project".into(),
-            file: None,
-            allow: vec![],
-            deny: vec!["local/shell".into()],
-            default_peer: None,
-        };
-        // Previously bypassed when checking macbook vs local separately with `&&`.
-        assert!(!scope_allows_target_aliases(
-            &scope,
-            &["macbook", "local"],
-            "shell"
-        ));
-        assert!(scope_allows_target_aliases(
-            &scope,
-            &["macbook", "local"],
-            "git"
-        ));
-
-        let scope2 = ResolvedScope {
-            source: "project".into(),
-            file: None,
-            allow: vec!["macbook/*".into()],
-            deny: vec!["local/shell".into()],
-            default_peer: None,
-        };
-        assert!(!scope_allows_target_aliases(
-            &scope2,
-            &["macbook", "local"],
-            "shell"
-        ));
-        assert!(scope_allows_target_aliases(
-            &scope2,
-            &["macbook", "local"],
-            "git"
-        ));
-
-        // Bare pattern without `/` matches only the target name, never accidentally the peer name.
-        let scope3 = ResolvedScope {
-            source: "project".into(),
-            file: None,
-            allow: vec![],
-            deny: vec!["work*".into()],
-            default_peer: None,
-        };
-        assert!(scope_allows_target_aliases(
-            &scope3,
-            &["workstation"],
-            "git"
-        ));
-        assert!(!scope_allows_target_aliases(
-            &scope3,
-            &["workstation"],
-            "work-deploy"
-        ));
     }
 
     #[test]

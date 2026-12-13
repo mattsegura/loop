@@ -127,40 +127,6 @@ impl PeerTransport {
         (addrs, relay_url)
     }
 
-    /// Snapshot known peers only. Never dial a peer just to refresh the dashboard.
-    pub(crate) async fn link_samples(
-        &self,
-        peers: &[crate::protocol::PeerSummary],
-    ) -> Vec<crate::protocol::LinkSample> {
-        let connections: Vec<_> = {
-            let map = self.conns.lock().await;
-            peers
-                .iter()
-                .filter_map(|p| p.endpoint_id.parse::<EndpointId>().ok())
-                .filter_map(|id| map.get(&id))
-                .flatten()
-                .cloned()
-                .collect()
-        };
-        connections
-            .into_iter()
-            .filter(|c| c.close_reason().is_none())
-            .map(|c| {
-                let stats = c.stats();
-                let paths = c.paths();
-                let path = paths.iter().find(|p| p.is_selected());
-                crate::protocol::LinkSample {
-                    endpoint_id: c.remote_id().to_string(),
-                    connection: c.stable_id(),
-                    received: stats.udp_rx.bytes,
-                    sent: stats.udp_tx.bytes,
-                    rtt_us: path.as_ref().map(|p| p.rtt().as_micros() as u64),
-                    relay: path.map(|p| p.is_relay()),
-                }
-            })
-            .collect()
-    }
-
     /// Registers a live connection (inbound or outbound) for reuse and revocation tracking.
     pub async fn register_conn(&self, conn: &iroh::endpoint::Connection) {
         let remote_ep = conn.remote_id();

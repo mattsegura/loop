@@ -80,42 +80,6 @@ impl PeerRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookStage {
-    BeforeCall,
-    AfterCall,
-}
-
-impl HookStage {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HookStage::BeforeCall => "before_call",
-            HookStage::AfterCall => "after_call",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HookRecord {
-    pub name: String,
-    pub stage: HookStage,
-    pub program: String,
-    #[serde(default)]
-    pub fixed_args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_pattern: Option<String>,
-    #[serde(default = "default_hook_timeout")]
-    pub timeout_secs: u64,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-fn default_hook_timeout() -> u64 {
-    15
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InviteRecord {
@@ -306,8 +270,6 @@ pub struct NodeState {
     pub invites: BTreeMap<String, InviteRecord>,
     #[serde(default)]
     pub targets: BTreeMap<String, ExposedTarget>,
-    #[serde(default)]
-    pub hooks: BTreeMap<String, HookRecord>,
 }
 
 impl NodeState {
@@ -324,7 +286,6 @@ impl NodeState {
             network: None,
             invites: BTreeMap::new(),
             targets: BTreeMap::new(),
-            hooks: BTreeMap::new(),
         }
     }
 

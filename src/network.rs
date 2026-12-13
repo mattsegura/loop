@@ -1257,7 +1257,6 @@ mod tests {
             transport: std::sync::Arc::new(PeerTransport::new(endpoint)),
             shutdown_tx: watch::channel(false).0,
             network_changes: watch::channel(None).0,
-            approvals: Default::default(),
         };
         let owner = s.transport.endpoint_id();
         handle(&s, Action::Create).await.unwrap();

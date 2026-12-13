@@ -9,8 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::state::{HookRecord, PeerStatus};
-use crate::whitelist::ResolvedScope;
+use crate::state::PeerStatus;
 
 pub const LOOP_PIPE_ALPN: &[u8] = b"loop-pipe/1";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB per JSON control line
@@ -216,9 +215,6 @@ pub enum RunServerMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonRequest {
-    Management {
-        action: crate::management::Action,
-    },
     Network {
         action: crate::network::Action,
     },
@@ -234,10 +230,7 @@ pub enum DaemonRequest {
         #[serde(default)]
         name: Option<String>,
     },
-    Peers {
-        #[serde(default, skip_serializing_if = "is_false")]
-        metrics: bool,
-    },
+    Peers,
     Allow {
         peer: String,
         #[serde(default)]
@@ -288,54 +281,22 @@ pub enum DaemonRequest {
         name: String,
     },
     Targets,
-    HookAdd {
-        name: String,
-        stage: String,
-        program: String,
-        fixed_args: Vec<String>,
-        target_pattern: Option<String>,
-        timeout_secs: u64,
-    },
-    HookList,
-    HookRemove {
-        name: String,
-    },
-    HookSetEnabled {
-        name: String,
-        enabled: bool,
-    },
     Map {
         #[serde(default)]
         query: Option<String>,
         #[serde(default)]
         peer: Option<String>,
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        no_scope: bool,
     },
     Run {
         target: String,
         #[serde(default)]
         args: Vec<String>,
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        no_scope: bool,
     },
     CheckTunnel {
         target: String,
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        no_scope: bool,
     },
     Tunnel {
         target: String,
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        no_scope: bool,
     },
 }
 
@@ -355,7 +316,6 @@ pub struct StatusReply {
     pub peer_count: usize,
     pub allowed_peers: usize,
     pub target_count: usize,
-    pub hook_count: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub already_running: bool,
 }
@@ -413,20 +373,6 @@ pub struct PeerSummary {
 pub struct PeersReply {
     pub ok: bool,
     pub peers: Vec<PeerSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub links: Option<Vec<LinkSample>>,
-}
-
-/// Local-only transport counters. Each connection has its own counter lifetime.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LinkSample {
-    pub endpoint_id: String,
-    pub connection: usize,
-    pub received: u64,
-    pub sent: u64,
-    pub rtt_us: Option<u64>,
-    pub relay: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,20 +414,6 @@ pub struct RemovedReply {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HookReply {
-    pub ok: bool,
-    pub hook: HookRecord,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HooksReply {
-    pub ok: bool,
-    pub hooks: Vec<HookRecord>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct MapMachine {
     pub name: String,
     pub device_id: String,
@@ -512,7 +444,6 @@ pub struct MapReplyData {
     pub ok: bool,
     pub machines: Vec<MapMachine>,
     pub targets: Vec<MapTargetEntry>,
-    pub scope: Option<ResolvedScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,8 +467,6 @@ pub enum DaemonData {
     Target(TargetReply),
     Targets(TargetsReply),
     Removed(RemovedReply),
-    Hook(HookReply),
-    Hooks(HooksReply),
     Map(MapReplyData),
     TunnelReady(TunnelReadyReply),
 }

@@ -1,44 +1,35 @@
 // Copyright (c) 2026 Matthew Segura — SPDX-License-Identifier: AGPL-3.0-only
 // Local control-socket RPC handlers (`loop.sock`): status, invites, join, peers, allow, revoke,
-// expose/unexpose, hooks, map, and tunnel preflight.
+// expose/unexpose, map, and tunnel preflight.
 
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::anyhow;
 use tokio::io::BufReader;
 
 use crate::client::control_socket_path;
 use crate::daemon::{spawn_outbound_acceptor, SharedDaemon};
-use crate::hooks::{DEFAULT_HOOK_TIMEOUT_SECS, MAX_HOOK_TIMEOUT_SECS};
 use crate::identity::{
     decode_ticket, encode_ticket, generate_invite_code, now_unix_secs, sanitize_label,
     short_device_id, InviteTicket,
 };
 use crate::protocol::{
-    read_json_line, write_json_line, AllowReply, DaemonData, DaemonReply, DaemonRequest, HookReply,
-    HooksReply, InviteReply, JoinReplyData, PeerRequest, PeerResponse, PeersReply, RemovedReply,
-    RevokeReply, ShutdownReply, StatusReply, TargetReply, TargetsReply, TunnelReadyReply,
+    read_json_line, write_json_line, AllowReply, DaemonData, DaemonReply, DaemonRequest,
+    InviteReply, JoinReplyData, PeerRequest, PeerResponse, PeersReply, RemovedReply, RevokeReply,
+    ShutdownReply, StatusReply, TargetReply, TargetsReply, TunnelReadyReply,
 };
 use crate::router::{
-    handle_local_map, load_scope_for_cwd, peer_to_summary, resolve_route, target_to_summary,
-    ResolvedRoute,
+    handle_local_map, peer_to_summary, resolve_route, target_to_summary, ResolvedRoute,
 };
 use crate::state::{
-    is_reserved_peer_name, sanitize_peer_name, validate_target_name, ExposedTarget, HookRecord,
-    HookStage, PeerRecord, PeerStatus, DEFAULT_CMD_TIMEOUT_SECS, MAX_CMD_TIMEOUT_SECS,
+    is_reserved_peer_name, sanitize_peer_name, validate_target_name, ExposedTarget, PeerRecord,
+    PeerStatus, DEFAULT_CMD_TIMEOUT_SECS, MAX_CMD_TIMEOUT_SECS,
 };
 use crate::transport::{parse_endpoint_id, HEADER_READ_TIMEOUT};
 use crate::whitelist::validate_tcp_addr;
 
 pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -> DaemonReply {
     match req {
-        DaemonRequest::Management { action } => {
-            match crate::management::handle(&shared, action).await {
-                Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
-                Err(e) => DaemonReply::err(format!("{e:#}")),
-            }
-        }
         DaemonRequest::Network { action } => match crate::network::handle(&shared, action).await {
             Ok(data) => DaemonReply::ok(data),
             Err(err) => DaemonReply::err(format!("{err:#}")),
@@ -63,7 +54,6 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                     peer_count: st.peers.len(),
                     allowed_peers: st.peers.values().filter(|p| p.allows_inbound()).count(),
                     target_count: st.targets.len(),
-                    hook_count: st.hooks.len(),
                     already_running: false,
                 })
                 .await;
@@ -71,12 +61,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
         }
 
         DaemonRequest::Shutdown => {
-            // Give `loop.sock` a moment to flush the reply when triggered via `management::dispatch`.
-            let tx = shared.shutdown_tx.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                let _ = tx.send(true);
-            });
+            let _ = shared.shutdown_tx.send(true);
             DaemonReply::ok(DaemonData::Shutdown(ShutdownReply {
                 ok: true,
                 stopped: true,
@@ -292,7 +277,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             }
         }
 
-        DaemonRequest::Peers { metrics } => {
+        DaemonRequest::Peers => {
             let list = shared
                 .store
                 .read(|st| {
@@ -311,11 +296,6 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 .await;
             DaemonReply::ok(DaemonData::Peers(PeersReply {
                 ok: true,
-                links: if metrics {
-                    Some(shared.transport.link_samples(&list).await)
-                } else {
-                    None
-                },
                 peers: list,
             }))
         }
@@ -682,145 +662,21 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             }))
         }
 
-        DaemonRequest::HookAdd {
-            name,
-            stage,
-            program,
-            fixed_args,
-            target_pattern,
-            timeout_secs,
-        } => {
-            let clean_name = match validate_target_name(&name) {
-                Ok(n) => n,
-                Err(e) => return DaemonReply::err(e.to_string()),
-            };
-            let parsed_stage = match stage.trim().to_lowercase().as_str() {
-                "before_call" | "before" | "before-call" => HookStage::BeforeCall,
-                "after_call" | "after" | "after-call" => HookStage::AfterCall,
-                other => {
-                    return DaemonReply::err(format!(
-                        "Invalid hook stage \"{other}\" (expected before_call or after_call)"
-                    ))
-                }
-            };
-            let prog = program.trim().to_string();
-            if prog.is_empty() || prog.contains('\0') || fixed_args.iter().any(|a| a.contains('\0'))
-            {
-                return DaemonReply::err("Hook program or args are invalid.");
-            }
-            let rec = HookRecord {
-                name: clean_name.clone(),
-                stage: parsed_stage,
-                program: prog,
-                fixed_args,
-                target_pattern: target_pattern.filter(|s| !s.trim().is_empty()),
-                timeout_secs: if timeout_secs == 0 {
-                    DEFAULT_HOOK_TIMEOUT_SECS
-                } else {
-                    timeout_secs.min(MAX_HOOK_TIMEOUT_SECS)
-                },
-                enabled: true,
-            };
-            let rec_clone = rec.clone();
-            match shared
-                .store
-                .update(|st| {
-                    st.hooks.insert(clean_name, rec_clone);
-                    Ok(())
-                })
-                .await
-            {
-                Ok(()) => DaemonReply::ok(DaemonData::Hook(HookReply {
-                    ok: true,
-                    hook: rec,
-                })),
-                Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
-            }
-        }
-
-        DaemonRequest::HookList => {
-            let list = shared
-                .store
-                .read(|st| st.hooks.values().cloned().collect())
-                .await;
-            DaemonReply::ok(DaemonData::Hooks(HooksReply {
-                ok: true,
-                hooks: list,
-            }))
-        }
-
-        DaemonRequest::HookRemove { name } => {
-            let key = name.trim().to_lowercase();
-            match shared
-                .store
-                .update(|st| {
-                    if st.hooks.remove(&key).is_none() {
-                        return Err(anyhow!("Hook \"{key}\" not found."));
-                    }
-                    Ok(())
-                })
-                .await
-            {
-                Ok(()) => DaemonReply::ok(DaemonData::Removed(RemovedReply {
-                    ok: true,
-                    removed: key,
-                })),
-                Err(e) => DaemonReply::err(e.to_string()),
-            }
-        }
-
-        DaemonRequest::HookSetEnabled { name, enabled } => {
-            let key = name.trim().to_lowercase();
-            match shared
-                .store
-                .update(|st| {
-                    let rec = st
-                        .hooks
-                        .get_mut(&key)
-                        .ok_or_else(|| anyhow!("Hook \"{key}\" not found."))?;
-                    rec.enabled = enabled;
-                    Ok(rec.clone())
-                })
-                .await
-            {
-                Ok(snap) => DaemonReply::ok(DaemonData::Hook(HookReply {
-                    ok: true,
-                    hook: snap,
-                })),
-                Err(e) => DaemonReply::err(e.to_string()),
-            }
-        }
-
-        DaemonRequest::Map {
-            query,
-            peer,
-            cwd,
-            no_scope,
-        } => {
+        DaemonRequest::Map { query, peer } => {
             let s_for_cb = shared.clone();
             handle_local_map(
                 &shared.store,
                 &shared.transport,
                 query,
                 peer,
-                cwd,
-                no_scope,
                 move |conn| spawn_outbound_acceptor(&s_for_cb, conn),
             )
             .await
         }
 
-        DaemonRequest::CheckTunnel {
-            target,
-            cwd,
-            no_scope,
-        } => {
-            let scope = match load_scope_for_cwd(cwd.as_deref(), no_scope).await {
-                Ok(s) => s,
-                Err(e) => return DaemonReply::err(e.to_string()),
-            };
+        DaemonRequest::CheckTunnel { target } => {
             let ep_id = shared.transport.endpoint_id();
-            match resolve_route(&shared.store, &ep_id, &target, scope.as_ref()).await {
+            match resolve_route(&shared.store, &ep_id, &target).await {
                 Ok(ResolvedRoute::Local { target }) => match target {
                     ExposedTarget::Tcp { .. }
                     | ExposedTarget::Unix { .. }

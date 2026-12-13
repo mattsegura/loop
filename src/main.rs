@@ -12,14 +12,9 @@ use loop_pipe::client::{
     rpc_call, run_local_tunnel_listener, run_stdio_pipe, run_streaming, start_daemon_background,
 };
 use loop_pipe::daemon::{run_daemon, DaemonOptions};
-use loop_pipe::hooks::DEFAULT_HOOK_TIMEOUT_SECS;
 use loop_pipe::identity::default_data_dir;
 use loop_pipe::protocol::{DaemonData, DaemonRequest};
 use loop_pipe::state::DEFAULT_CMD_TIMEOUT_SECS;
-use loop_pipe::whitelist::{resolve_folder_scope, update_project_scope};
-
-mod dashboard;
-mod mcp;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,12 +23,6 @@ fn help_text() -> &'static str {
 loop — Encrypted peer-to-peer capability pipe and default-deny command/port/stdio whitelist (Rust + iroh QUIC)
 
 Usage:
-  loop [--dir <dir>]                  Open dashboard in a terminal
-  loop ui [--dir <dir>] [--no-relay]  Open dashboard explicitly
-  loop ui --help                      Show dashboard options
-  loop mcp [--no-auto-start] [--no-relay] [--cwd <dir>] [--peer <peer>]
-  loop approvals [list | approve <id> | deny <id>]
-  loop ui --demo                      Preview using sample devices
   loop [--dir <dir>] [--json] <command> [options]
 
   loop up [--name <label>] [--foreground] [--relay-url <url>] [--no-relay]
@@ -57,22 +46,16 @@ Usage:
   loop expose shell [name] [--cwd <dir>] [--timeout 300] [--desc <text>]
   loop expose list
   loop unexpose <name>
-  loop use [pattern...] [--deny <pat>] [--default-peer <peer>] [--replace] [--clear]
 
-  loop hook add <name> --on before_call|after_call [--target <glob>] [--timeout 15] -- <program> [fixed-args...]
-  loop hook list | remove <name> | enable <name> | disable <name>
-
-  loop map [query] [--peer <name-or-id>] [--no-scope]
-  loop run [--no-scope] <target> [--no-scope] [-- <args...>]
-  loop pipe <target> [--no-scope]
-  loop tunnel <target> --listen <127.0.0.1:port> [--allow-non-loopback] [--no-scope]
+  loop map [query] [--peer <name-or-id>]
+  loop run <target> [-- <args...>]
+  loop pipe <target>
+  loop tunnel <target> --listen <127.0.0.1:port> [--allow-non-loopback]
 
 Notes:
   - Directional trust: `loop join` enables outbound calls to the host without exposing your local targets back. Run `loop allow <peer>` to grant inbound access.
   - Default-deny: peers access ONLY exposed targets. Use `loop expose shell` + `loop allow <peer> --all` for trusted full access.
   - Long-lived stdio streams: `loop expose pipe` + `loop pipe` bridges raw stdin/stdout across NAT with no byte cap or timeout (ideal for stdio MCP, LSP, or stream tools).
-  - Agents use loop mcp. Review pending changes with P in the dashboard or loop approvals.
-  - Portable folder scopes: `.loop.json` filters which peers/targets callers in a folder see and call.
 "
 }
 
@@ -158,13 +141,12 @@ fn split_subcommand_global_flags(
 struct ParsedRunArgs {
     data_dir: PathBuf,
     json: bool,
-    no_scope: bool,
     target: String,
     cmd_args: Vec<String>,
 }
 
 /// Parses `loop run` arguments accurately without stealing target command flags:
-/// - If `--` is present, everything before `--` is Loop options (`--dir`, `--json`, `--no-scope`,
+/// - If `--` is present, everything before `--` is Loop options (`--dir`, `--json`,
 ///   `<target>`), and everything after `--` is forwarded verbatim.
 /// - Without `--`, Loop flags are accepted before `<target>` and immediately after `<target>`
 ///   until the first command argument begins; all remaining args are forwarded verbatim.
@@ -175,7 +157,6 @@ fn parse_run_args(
 ) -> Result<ParsedRunArgs> {
     let mut data_dir = initial_dir;
     let mut json = initial_json;
-    let mut no_scope = false;
     let mut target: Option<String> = None;
     let mut cmd_args: Vec<String> = Vec::new();
 
@@ -194,10 +175,6 @@ fn parse_run_args(
                 }
                 "--json" => {
                     json = true;
-                    i += 1;
-                }
-                "--no-scope" => {
-                    no_scope = true;
                     i += 1;
                 }
                 other if other.starts_with('-') => {
@@ -237,10 +214,6 @@ fn parse_run_args(
                     json = true;
                     i += 1;
                 }
-                "--no-scope" => {
-                    no_scope = true;
-                    i += 1;
-                }
                 other if target.is_none() && other.starts_with('-') => {
                     return Err(anyhow!("Unknown option for `loop run`: {other}"));
                 }
@@ -261,7 +234,6 @@ fn parse_run_args(
     Ok(ParsedRunArgs {
         data_dir,
         json,
-        no_scope,
         target,
         cmd_args,
     })
@@ -287,12 +259,6 @@ fn print_json<T: Serialize>(val: &T) {
         "{}",
         serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into())
     );
-}
-
-fn current_cwd_string() -> Option<String> {
-    std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().to_string())
 }
 
 fn env_relay_url() -> Option<String> {
@@ -341,19 +307,8 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli() -> Result<i32> {
-    let mut argv = std::env::args();
-    let program = argv.next().unwrap_or_default();
-    let mut raw: Vec<String> = argv.collect();
-    match Path::new(&program).file_name().and_then(|n| n.to_str()) {
-        Some("loop-ui") => raw.insert(0, "ui".into()),
-        Some("loop-mcp") => raw.insert(0, "mcp".into()),
-        _ => {}
-    }
+    let raw: Vec<String> = std::env::args().skip(1).collect();
     let (lead_dir, lead_json, after_lead) = split_leading_flags(&raw)?;
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if after_lead.is_empty() && interactive && !lead_json {
-        return dashboard::run(lead_dir, &[], interactive).await;
-    }
     if after_lead.is_empty() || matches!(after_lead[0].as_str(), "help" | "-h" | "--help") {
         println!("{}", help_text());
         return Ok(0);
@@ -366,7 +321,7 @@ async fn run_cli() -> Result<i32> {
     let sub = after_lead[0].to_lowercase();
     let sub_raw = &after_lead[1..];
 
-    if matches!(sub.as_str(), "run" | "call") {
+    if sub == "run" {
         let parsed = parse_run_args(lead_dir, lead_json, sub_raw)?;
         let pipe_stdin = !std::io::stdin().is_terminal();
         let (code, maybe_json) = run_streaming(
@@ -374,8 +329,6 @@ async fn run_cli() -> Result<i32> {
             &DaemonRequest::Run {
                 target: parsed.target,
                 args: parsed.cmd_args,
-                cwd: current_cwd_string(),
-                no_scope: parsed.no_scope,
             },
             pipe_stdin,
             parsed.json,
@@ -392,53 +345,6 @@ async fn run_cli() -> Result<i32> {
 
     match sub.as_str() {
         "doctor" => handle_doctor(&data_dir, &args, json).await,
-        "mcp" if json => Err(anyhow!("MCP uses JSON-RPC over stdio. Omit --json.")),
-        "mcp" => mcp::run(data_dir, &args).await,
-        "approvals" => {
-            use loop_pipe::management::{preview, Action};
-            let action = match args.as_slice() {
-                [] => Action::Pending,
-                [v] if v == "list" => Action::Pending,
-                [v, id] if v == "approve" || v == "deny" => Action::Decide {
-                    id: id.clone(),
-                    allow: v == "approve",
-                },
-                _ => {
-                    return Err(anyhow!(
-                        "Use loop approvals [list | approve <id> | deny <id>]"
-                    ))
-                }
-            };
-            let DaemonData::Report { report } =
-                rpc_call(&data_dir, &DaemonRequest::Management { action }).await?
-            else {
-                return Err(anyhow!("Incompatible daemon. Restart Loop."));
-            };
-            if json {
-                print_json(&report);
-            } else if let Some(items) = report["pending"].as_array() {
-                if items.is_empty() {
-                    println!("No pending MCP requests.");
-                }
-                for item in items {
-                    println!(
-                        "{}  {}",
-                        item["approvalId"].as_str().unwrap_or("?"),
-                        preview(item)
-                    );
-                }
-            } else {
-                println!(
-                    "{}",
-                    report["status"].as_str().unwrap_or("Decision recorded")
-                );
-            }
-            Ok(0)
-        }
-        "ui" if json => Err(anyhow!(
-            "Use loop --json status for machine-readable output."
-        )),
-        "ui" => dashboard::run(data_dir, &args, interactive).await,
         "up" => {
             let mut name: Option<String> = None;
             let mut foreground = false;
@@ -519,7 +425,6 @@ async fn run_cli() -> Result<i32> {
                     status.allowed_peers, status.peer_count
                 );
                 println!("Exposed targets: {}", status.target_count);
-                println!("Hooks: {}", status.hook_count);
                 println!("Socket: {}", status.socket);
             }
             Ok(0)
@@ -707,9 +612,7 @@ async fn run_cli() -> Result<i32> {
 
         "peers" => {
             reject_extra_args(&args, "loop peers")?;
-            let DaemonData::Peers(reply) =
-                rpc_call(&data_dir, &DaemonRequest::Peers { metrics: false }).await?
-            else {
+            let DaemonData::Peers(reply) = rpc_call(&data_dir, &DaemonRequest::Peers).await? else {
                 return Err(anyhow!("Unexpected daemon reply for peers"));
             };
             if json {
@@ -822,8 +725,6 @@ async fn run_cli() -> Result<i32> {
 
         "expose" => handle_expose(&data_dir, json, &args).await,
 
-        "hook" | "hooks" => handle_hook(&data_dir, json, &args).await,
-
         "unexpose" => {
             if args.len() != 1 || args[0].starts_with('-') {
                 return Err(anyhow!("Usage: loop unexpose <name>"));
@@ -846,91 +747,14 @@ async fn run_cli() -> Result<i32> {
             Ok(0)
         }
 
-        "use" => {
-            let cwd = std::env::current_dir()?;
-            let mut allow_pats = Vec::new();
-            let mut deny_pats = Vec::new();
-            let mut default_peer: Option<String> = None;
-            let mut replace = false;
-            let mut clear = false;
-
-            let mut i = 0;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--deny" => deny_pats.push(next_val(&args, &mut i, "--deny")?.to_string()),
-                    "--default-peer" => {
-                        default_peer = Some(next_val(&args, &mut i, "--default-peer")?.to_string())
-                    }
-                    "--replace" => {
-                        replace = true;
-                        i += 1;
-                    }
-                    "--clear" => {
-                        clear = true;
-                        i += 1;
-                    }
-                    other if other.starts_with('-') => {
-                        return Err(anyhow!("Unknown option for `loop use`: {other}"))
-                    }
-                    pat => {
-                        allow_pats.push(pat.to_string());
-                        i += 1;
-                    }
-                }
-            }
-
-            if !clear && allow_pats.is_empty() && deny_pats.is_empty() && default_peer.is_none() {
-                let scope = resolve_folder_scope(&cwd)?;
-                if json {
-                    print_json(&serde_json::json!({ "ok": true, "scope": scope }));
-                } else if let Some(sc) = scope {
-                    println!(
-                        "Active scope ({}):",
-                        sc.file.as_deref().unwrap_or(".loop.json")
-                    );
-                    println!("  allow: {:?}", sc.allow);
-                    if !sc.deny.is_empty() {
-                        println!("  deny:  {:?}", sc.deny);
-                    }
-                    if let Some(dp) = sc.default_peer {
-                        println!("  defaultPeer: {dp}");
-                    }
-                } else {
-                    println!("No .loop.json filter in this folder (all outbound targets visible).");
-                }
-                return Ok(0);
-            }
-
-            let (path, scope) =
-                update_project_scope(&cwd, &allow_pats, &deny_pats, default_peer, replace, clear)?;
-            if json {
-                print_json(&serde_json::json!({
-                    "ok": true,
-                    "file": path.to_string_lossy(),
-                    "cleared": clear,
-                    "scope": scope,
-                }));
-            } else if clear {
-                println!("Cleared {}", path.display());
-            } else {
-                println!("Updated {}", path.display());
-            }
-            Ok(0)
-        }
-
         "map" => {
             let mut query: Option<String> = None;
             let mut peer: Option<String> = None;
-            let mut no_scope = false;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
                     "--peer" | "--device" => {
                         peer = Some(next_val(&args, &mut i, "--peer")?.to_string())
-                    }
-                    "--no-scope" => {
-                        no_scope = true;
-                        i += 1;
                     }
                     other if other.starts_with('-') => {
                         return Err(anyhow!("Unknown option for `loop map`: {other}"))
@@ -946,16 +770,8 @@ async fn run_cli() -> Result<i32> {
                 }
             }
 
-            let DaemonData::Map(map) = rpc_call(
-                &data_dir,
-                &DaemonRequest::Map {
-                    query,
-                    peer,
-                    cwd: current_cwd_string(),
-                    no_scope,
-                },
-            )
-            .await?
+            let DaemonData::Map(map) =
+                rpc_call(&data_dir, &DaemonRequest::Map { query, peer }).await?
             else {
                 return Err(anyhow!("Unexpected daemon reply for map"));
             };
@@ -993,33 +809,10 @@ async fn run_cli() -> Result<i32> {
         }
 
         "pipe" => {
-            let mut target: Option<String> = None;
-            let mut no_scope = false;
-            let mut i = 0;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--no-scope" => {
-                        no_scope = true;
-                        i += 1;
-                    }
-                    other if other.starts_with('-') => {
-                        return Err(anyhow!("Unknown option for `loop pipe`: {other}"))
-                    }
-                    pos => {
-                        if target.is_none() {
-                            target = Some(pos.to_string());
-                        } else {
-                            return Err(anyhow!(
-                                "Unexpected extra argument for `loop pipe`: {pos}"
-                            ));
-                        }
-                        i += 1;
-                    }
-                }
+            if args.len() != 1 || args[0].starts_with('-') {
+                return Err(anyhow!("Usage: loop pipe <peer>/<target>"));
             }
-            let target =
-                target.ok_or_else(|| anyhow!("Usage: loop pipe <peer>/<target> [--no-scope]"))?;
-            run_stdio_pipe(&data_dir, &target, current_cwd_string(), no_scope).await?;
+            run_stdio_pipe(&data_dir, &args[0]).await?;
             Ok(0)
         }
 
@@ -1027,7 +820,6 @@ async fn run_cli() -> Result<i32> {
             let mut target: Option<String> = None;
             let mut listen: Option<String> = None;
             let mut allow_non_loopback = false;
-            let mut no_scope = false;
             let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1036,10 +828,6 @@ async fn run_cli() -> Result<i32> {
                     }
                     "--allow-non-loopback" => {
                         allow_non_loopback = true;
-                        i += 1;
-                    }
-                    "--no-scope" => {
-                        no_scope = true;
                         i += 1;
                     }
                     other if other.starts_with('-') => {
@@ -1061,15 +849,7 @@ async fn run_cli() -> Result<i32> {
                 anyhow!("Usage: loop tunnel <peer>/<target> --listen <127.0.0.1:port>")
             })?;
             let listen = listen.ok_or_else(|| anyhow!("--listen <127.0.0.1:port> is required"))?;
-            run_local_tunnel_listener(
-                &data_dir,
-                &listen,
-                allow_non_loopback,
-                &target,
-                current_cwd_string(),
-                no_scope,
-            )
-            .await?;
+            run_local_tunnel_listener(&data_dir, &listen, allow_non_loopback, &target).await?;
             Ok(0)
         }
 
@@ -1460,178 +1240,6 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
     }
 }
 
-async fn handle_hook(data_dir: &Path, json: bool, args: &[String]) -> Result<i32> {
-    let action = args
-        .first()
-        .map(|s| s.to_lowercase())
-        .unwrap_or_else(|| "list".into());
-    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-
-    match action.as_str() {
-        "add" => {
-            let mut name: Option<String> = None;
-            let mut stage: Option<String> = None;
-            let mut target_pattern: Option<String> = None;
-            let mut timeout_secs: u64 = DEFAULT_HOOK_TIMEOUT_SECS;
-            let mut cmd_vec: Vec<String> = Vec::new();
-            let mut after_sep = false;
-
-            let mut i = 0;
-            while i < rest.len() {
-                if after_sep {
-                    cmd_vec.push(rest[i].clone());
-                    i += 1;
-                    continue;
-                }
-                match rest[i].as_str() {
-                    "--" => {
-                        after_sep = true;
-                        i += 1;
-                    }
-                    "--on" | "--stage" => {
-                        stage = Some(next_val(rest, &mut i, "--on")?.to_string());
-                    }
-                    "--target" => {
-                        target_pattern = Some(next_val(rest, &mut i, "--target")?.to_string());
-                    }
-                    "--timeout" => {
-                        timeout_secs = next_val(rest, &mut i, "--timeout")?
-                            .parse()
-                            .context("--timeout must be seconds")?;
-                    }
-                    other if other.starts_with('-') => {
-                        return Err(anyhow!("Unknown option for `loop hook add`: {other}"))
-                    }
-                    pos => {
-                        if name.is_none() {
-                            name = Some(pos.to_string());
-                        } else {
-                            cmd_vec.push(pos.to_string());
-                        }
-                        i += 1;
-                    }
-                }
-            }
-
-            let name = name.ok_or_else(|| {
-                anyhow!("Usage: loop hook add <name> --on before_call|after_call [--target <glob>] -- <program> [args...]")
-            })?;
-            let stage = stage.ok_or_else(|| anyhow!("--on before_call|after_call is required"))?;
-            let (program, fixed_args) = cmd_vec
-                .split_first()
-                .ok_or_else(|| anyhow!("Provide the hook executable after `--`"))?;
-
-            let DaemonData::Hook(reply) = rpc_call(
-                data_dir,
-                &DaemonRequest::HookAdd {
-                    name,
-                    stage,
-                    program: program.clone(),
-                    fixed_args: fixed_args.to_vec(),
-                    target_pattern,
-                    timeout_secs,
-                },
-            )
-            .await?
-            else {
-                return Err(anyhow!("Unexpected daemon reply for hook add"));
-            };
-            if json {
-                print_json(&reply);
-            } else {
-                println!(
-                    "Added {} hook \"{}\" -> {}",
-                    reply.hook.stage.as_str(),
-                    reply.hook.name,
-                    reply.hook.program
-                );
-            }
-            Ok(0)
-        }
-
-        "list" | "ls" => {
-            reject_extra_args(rest, "loop hook list")?;
-            let DaemonData::Hooks(reply) = rpc_call(data_dir, &DaemonRequest::HookList).await?
-            else {
-                return Err(anyhow!("Unexpected daemon reply for hook list"));
-            };
-            if json {
-                print_json(&reply);
-            } else if reply.hooks.is_empty() {
-                println!("No hooks registered. Add one with `loop hook add <name> --on before_call|after_call -- <program>`.");
-            } else {
-                for h in &reply.hooks {
-                    let enabled = if h.enabled { "on" } else { "off" };
-                    let tgt = h.target_pattern.as_deref().unwrap_or("*");
-                    println!(
-                        "  {}  [{} | {} | target={}]  {}",
-                        h.name,
-                        h.stage.as_str(),
-                        enabled,
-                        tgt,
-                        h.program
-                    );
-                }
-            }
-            Ok(0)
-        }
-
-        "remove" | "rm" => {
-            if rest.len() != 1 || rest[0].starts_with('-') {
-                return Err(anyhow!("Usage: loop hook remove <name>"));
-            }
-            let DaemonData::Removed(reply) = rpc_call(
-                data_dir,
-                &DaemonRequest::HookRemove {
-                    name: rest[0].clone(),
-                },
-            )
-            .await?
-            else {
-                return Err(anyhow!("Unexpected daemon reply for hook remove"));
-            };
-            if json {
-                print_json(&reply);
-            } else {
-                println!("Removed hook \"{}\".", reply.removed);
-            }
-            Ok(0)
-        }
-
-        "enable" | "disable" => {
-            if rest.len() != 1 || rest[0].starts_with('-') {
-                return Err(anyhow!("Usage: loop hook {action} <name>"));
-            }
-            let enabled = action == "enable";
-            let DaemonData::Hook(reply) = rpc_call(
-                data_dir,
-                &DaemonRequest::HookSetEnabled {
-                    name: rest[0].clone(),
-                    enabled,
-                },
-            )
-            .await?
-            else {
-                return Err(anyhow!("Unexpected daemon reply for hook update"));
-            };
-            if json {
-                print_json(&reply);
-            } else {
-                println!(
-                    "Hook \"{}\" is now {}.",
-                    reply.hook.name,
-                    if enabled { "enabled" } else { "disabled" }
-                );
-            }
-            Ok(0)
-        }
-
-        other => Err(anyhow!(
-            "Unknown hook action \"{other}\". Use `add`, `list`, `remove`, `enable`, or `disable`."
-        )),
-    }
-}
-
 async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {
     if args.len() > 1 {
         return Err(anyhow!("Usage: loop doctor [peer[/target]]"));
@@ -1647,16 +1255,8 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
             "nextStep": "Run loop up with the same --dir, then run loop doctor again.",
         })
     } else {
-        let DaemonData::Map(m) = rpc_call(
-            data_dir,
-            &DaemonRequest::Map {
-                query: None,
-                peer,
-                cwd: current_cwd_string(),
-                no_scope: false,
-            },
-        )
-        .await?
+        let DaemonData::Map(m) =
+            rpc_call(data_dir, &DaemonRequest::Map { query: None, peer }).await?
         else {
             return Err(anyhow!("Unexpected daemon reply for map"));
         };
@@ -1693,7 +1293,7 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
                 .any(|t| requested.is_none_or(|n| n == t.name))
         {
             issues.push(
-                "No matching visible target. Check loop use here and loop expose list and loop peers on the provider."
+                "No matching visible target. Check loop expose list and loop peers on the provider."
                     .to_owned(),
             );
         }
@@ -1701,7 +1301,6 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
             "ok": issues.is_empty(),
             "daemon": "online",
             "machines": m.machines,
-            "scope": m.scope,
             "targets": m.targets.iter().map(|t| &t.target).collect::<Vec<_>>(),
             "issues": issues,
         })
@@ -1741,36 +1340,26 @@ mod tests {
     }
 
     #[test]
-    fn parse_run_args_handles_no_scope_and_passthrough() {
-        // `--no-scope` after `<target>` (with `--` separator)
+    fn parse_run_args_handles_flags_and_passthrough() {
+        // `--json` after `<target>` (with `--` separator)
         let p = parse_run_args(
             PathBuf::from("/default"),
             false,
-            &vec_s(&[
-                "workstation/git",
-                "--no-scope",
-                "--json",
-                "--",
-                "status",
-                "--short",
-            ]),
+            &vec_s(&["workstation/git", "--json", "--", "status", "--short"]),
         )
         .unwrap();
         assert_eq!(p.target, "workstation/git");
-        assert!(p.no_scope);
         assert!(p.json);
         assert_eq!(p.cmd_args, vec_s(&["status", "--short"]));
 
-        // `--no-scope` after `<target>` without `--` separator
+        // `--json` after command arg `status` belongs to the command, NOT Loop!
         let p2 = parse_run_args(
             PathBuf::from("/default"),
             false,
-            &vec_s(&["workstation/git", "--no-scope", "status", "--json"]),
+            &vec_s(&["workstation/git", "status", "--json"]),
         )
         .unwrap();
         assert_eq!(p2.target, "workstation/git");
-        assert!(p2.no_scope);
-        // `--json` after command arg `status` belongs to the command, NOT Loop!
         assert!(!p2.json);
         assert_eq!(p2.cmd_args, vec_s(&["status", "--json"]));
 
@@ -1778,21 +1367,10 @@ mod tests {
         let p3 = parse_run_args(
             PathBuf::from("/default"),
             false,
-            &vec_s(&[
-                "workstation/tool",
-                "--",
-                "--no-scope",
-                "--json",
-                "--dir",
-                "/foo",
-            ]),
+            &vec_s(&["workstation/tool", "--", "--json", "--dir", "/foo"]),
         )
         .unwrap();
-        assert!(!p3.no_scope);
         assert!(!p3.json);
-        assert_eq!(
-            p3.cmd_args,
-            vec_s(&["--no-scope", "--json", "--dir", "/foo"])
-        );
+        assert_eq!(p3.cmd_args, vec_s(&["--json", "--dir", "/foo"]));
     }
 }

@@ -116,14 +116,6 @@ main() {
 
   printf 'Installed %s (%s)\n' "${LOOP_BIN_DIR}/loop" "$("${LOOP_BIN_DIR}/loop" --version)"
 
-  # Only add shortcuts supported by this release. Keep existing user commands.
-  for shortcut in ui mcp; do
-    alias_path="$LOOP_BIN_DIR/loop-$shortcut"
-    if [ ! -e "$alias_path" ] && [ ! -L "$alias_path" ] && "$LOOP_BIN_DIR/loop" "$shortcut" --help >/dev/null 2>&1; then
-      ln -s loop "$alias_path"
-    fi
-  done
-
   case ":${PATH}:" in
     *":${LOOP_BIN_DIR}:"*) ;;
     *)
