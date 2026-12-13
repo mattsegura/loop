@@ -425,7 +425,6 @@ pub struct RunCapture {
     pub exit_code: i32,
     pub timed_out: bool,
     pub truncated: bool,
-    pub pre_exec: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub error: Option<String>,
@@ -469,7 +468,6 @@ pub async fn run_capture(
         exit_code: 1,
         timed_out: false,
         truncated: false,
-        pre_exec: false,
         stdout: Vec::new(),
         stderr: Vec::new(),
         error: None,
@@ -491,13 +489,11 @@ pub async fn run_capture(
                 code,
                 timed_out,
                 truncated,
-                pre_exec,
                 error,
             })) => {
                 out.exit_code = code;
                 out.timed_out = timed_out;
                 out.truncated = truncated;
-                out.pre_exec = pre_exec;
                 out.error = error;
                 break Ok(out);
             }

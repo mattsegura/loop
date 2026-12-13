@@ -74,7 +74,6 @@ pub(super) async fn route(
             return Err(invalid("Use the configured peer"));
         }
         if !target.is_empty()
-            && !(tool == "loop_run" && args["queue"] == true)
             && !target
                 .split_once('/')
                 .is_some_and(|(prefix, _)| prefix == peer)

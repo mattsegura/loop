@@ -247,7 +247,6 @@ pub struct Network {
 
 // Replacing the command behind an advertised name requires a fresh opt-in.
 pub(crate) fn forget_target(st: &mut NodeState, name: &str) {
-    st.capabilities.remove(name);
     if let Some(net) = &mut st.network {
         net.shared.retain(|target| target != name);
         for id in &net.managed {
@@ -1228,7 +1227,10 @@ mod tests {
         };
         use iroh::{endpoint::presets, Endpoint, RelayMode};
         use tokio::sync::watch;
-        let dir = std::env::temp_dir().join(crate::operations::new_id().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "loop-net-{}",
+            crate::identity::hex_encode(&crate::identity::random_bytes::<8>().unwrap())
+        ));
         crate::sys::ensure_private_dir(&dir).unwrap();
         let endpoint = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
@@ -1256,7 +1258,6 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             network_changes: watch::channel(None).0,
             approvals: Default::default(),
-            ops: crate::operations::OperationStore::new_in_memory(dir.clone()),
         };
         let owner = s.transport.endpoint_id();
         handle(&s, Action::Create).await.unwrap();
@@ -1303,26 +1304,6 @@ mod tests {
             &s,
             Action::Share {
                 targets: vec!["ping".into()],
-            },
-        )
-        .await
-        .unwrap();
-        let providers = pending
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("member-{}", i + 1))
-            .collect();
-        crate::operations::handle(
-            &s,
-            crate::operations::Action::Submit {
-                id: "all-providers".into(),
-                scope: String::new(),
-                job: crate::operations::Job {
-                    target: "ping".into(),
-                    args: vec![],
-                    providers,
-                    cwd: dir.to_string_lossy().into_owned(),
-                },
             },
         )
         .await

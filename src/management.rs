@@ -83,11 +83,6 @@ fn registry() -> Vec<Operation> {
         ("loop/device.join","Pair this device with an invite",true,"ticket name?"),
         ("loop/device.allow","Replace a device's access with a nonempty list of target names",true,"peer targets:list"),
         ("loop/device.revoke","Revoke a device's access",true,"peer"),
-        ("loop/job.list","List operations and queued jobs in this workspace. Pass nextAfter as after for the next page.",false,"after?"),
-        ("loop/job.cancel","Cancel a waiting command in this workspace",true,"id"),
-        ("loop/permission.list","Show effective per-device access and where grants came from",false,""),
-        ("loop/target.describe","Set public capability metadata on an existing target",true,"name capability:object"),
-        ("loop/target.add","Install a named command and capability metadata from an inline manifest",true,"name description program fixedArgs?:list allowedSubcommands?:list capability?:object"),
         ("loop/network.transfer","Transfer network ownership to an existing member",true,"peer"),
         ("loop/network.leave","Leave locally and notify the network owner to remove this device",true,""),
         ("loop/network.recover","Disconnect from the current owner and create a new network",true,""),
@@ -195,7 +190,7 @@ pub async fn discover(
     Ok(Value::Array(out))
 }
 
-fn compile(target: &str, a: &Value, context: &ContextInfo) -> Result<Req> {
+fn compile(target: &str, a: &Value) -> Result<Req> {
     let opt = |k: &str| a[k].as_str().map(str::to_owned);
     let s = |k: &str| opt(k).unwrap_or_default();
     let list = |k: &str| -> Vec<String> {
@@ -226,21 +221,7 @@ fn compile(target: &str, a: &Value, context: &ContextInfo) -> Result<Req> {
             );
         }
     }
-    let receipt_scope =
-        || crate::operations::digest(&(&context.cwd, Option::<String>::None, context.no_scope));
     Ok(match target {
-        "loop/job.list" => Req::Control {
-            action: crate::operations::Action::ScopedList {
-                scope: receipt_scope()?,
-                after: opt("after"),
-            },
-        },
-        "loop/job.cancel" => Req::Control {
-            action: crate::operations::Action::ScopedCancel {
-                id: s("id"),
-                scope: receipt_scope()?,
-            },
-        },
         "loop/daemon.status" => Req::Status,
         "loop/daemon.stop" => Req::Shutdown,
         "loop/device.list" => Req::Peers { metrics: false },
@@ -259,21 +240,6 @@ fn compile(target: &str, a: &Value, context: &ContextInfo) -> Result<Req> {
             all: false,
         },
         "loop/device.revoke" => Req::Revoke { peer },
-        "loop/permission.list" => Req::Control {
-            action: crate::operations::Action::Access,
-        },
-        "loop/target.describe" => Req::Control {
-            action: crate::operations::Action::Describe {
-                name,
-                capability: serde_json::from_value(a["capability"].clone())?,
-            },
-        },
-        "loop/target.add" => Req::Control {
-            action: crate::operations::Action::Add {
-                manifest: serde_json::from_value(a.clone())?,
-                check: false,
-            },
-        },
         "loop/network.transfer" => Req::Network {
             action: Net::Transfer { peer },
         },
@@ -513,7 +479,7 @@ pub(crate) async fn handle(shared: &SharedDaemon, action: Action) -> Result<Valu
                 arguments = arguments["arguments"].take();
                 validate(&op.schema, &arguments)?;
             }
-            let mut req = compile(&target, &arguments, &context)?;
+            let mut req = compile(&target, &arguments)?;
             if !op.approval {
                 return dispatch(shared, req, scope.as_ref()).await;
             }

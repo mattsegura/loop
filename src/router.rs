@@ -38,10 +38,6 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allowed_subcommands,
             ..
         } => TargetSummary {
-            capability: crate::capability::Capability {
-                id: name.clone(),
-                ..Default::default()
-            },
             name: name.clone(),
             kind: "cmd".into(),
             summary: t.summary(),
@@ -49,10 +45,6 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allow_args: *allow_args,
         },
         ExposedTarget::Tcp { name, .. } => TargetSummary {
-            capability: crate::capability::Capability {
-                id: name.clone(),
-                ..Default::default()
-            },
             name: name.clone(),
             kind: "tcp".into(),
             summary: t.summary(),
@@ -60,10 +52,6 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allow_args: false,
         },
         ExposedTarget::Unix { name, .. } => TargetSummary {
-            capability: crate::capability::Capability {
-                id: name.clone(),
-                ..Default::default()
-            },
             name: name.clone(),
             kind: "unix".into(),
             summary: t.summary(),
@@ -71,10 +59,6 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allow_args: false,
         },
         ExposedTarget::Pipe { name, .. } => TargetSummary {
-            capability: crate::capability::Capability {
-                id: name.clone(),
-                ..Default::default()
-            },
             name: name.clone(),
             kind: "pipe".into(),
             summary: t.summary(),
@@ -82,10 +66,6 @@ pub fn target_to_summary(t: &ExposedTarget) -> TargetSummary {
             allow_args: false,
         },
         ExposedTarget::Shell { name, .. } => TargetSummary {
-            capability: crate::capability::Capability {
-                id: name.clone(),
-                ..Default::default()
-            },
             name: name.clone(),
             kind: "shell".into(),
             summary: t.summary(),
@@ -246,11 +226,8 @@ where
     let (my_name, my_ep, local_targets, peers) = store
         .read(|st| {
             let my_ep = transport.endpoint_id();
-            let local_targets: Vec<TargetSummary> = st
-                .targets
-                .values()
-                .map(|t| crate::capability::summary(st, t))
-                .collect();
+            let local_targets: Vec<TargetSummary> =
+                st.targets.values().map(target_to_summary).collect();
             let peers: Vec<_> = st
                 .peers
                 .values()
@@ -319,7 +296,6 @@ where
                 summary: t.summary,
                 allow_args: t.allow_args,
                 allowed_subcommands: t.allowed_subcommands,
-                capability: t.capability,
             });
         }
     }
@@ -393,7 +369,6 @@ where
                             summary: t.summary,
                             allow_args: t.allow_args,
                             allowed_subcommands: t.allowed_subcommands,
-                            capability: t.capability,
                         });
                     }
                 }
@@ -477,7 +452,6 @@ fn matches_query(query: &Option<String>, machine: &str, t: &TargetSummary) -> bo
     let full = format!("{machine}/{}", t.name).to_lowercase();
     full.contains(q)
         || t.name.to_lowercase().contains(q)
-        || t.capability.id.to_lowercase().contains(q)
         || t.summary.to_lowercase().contains(q)
         || glob_match(q, &full)
 }

@@ -19,11 +19,11 @@ use crate::exec::{bridge_pipe_child, run_whitelisted_cmd, spawn_pipe_target};
 use crate::hooks::{matching_hooks, run_before_call_hooks, HookContext};
 use crate::identity::{load_or_create_secret_key, now_unix_secs, sha256_hex, short_device_id};
 use crate::protocol::{
-    b64_decode, read_json_line, write_json_line, DaemonData, DaemonReply, DaemonRequest,
-    PeerRequest, PeerResponse, RunClientMsg, RunServerMsg, ShutdownReply, TargetSummary,
-    TunnelReadyReply, LOOP_PIPE_ALPN,
+    read_json_line, write_json_line, DaemonData, DaemonReply, DaemonRequest, PeerRequest,
+    PeerResponse, RunClientMsg, RunServerMsg, ShutdownReply, TargetSummary, TunnelReadyReply,
+    LOOP_PIPE_ALPN,
 };
-use crate::router::{load_scope_for_cwd, resolve_route, ResolvedRoute};
+use crate::router::{load_scope_for_cwd, resolve_route, target_to_summary, ResolvedRoute};
 use crate::rpc::handle_local_rpc;
 use crate::state::{
     sanitize_peer_name, ExposedTarget, HookStage, NodeState, PeerRecord, PeerStatus,
@@ -43,7 +43,6 @@ pub(crate) struct SharedDaemon {
     pub(crate) approvals: Arc<crate::management::Inbox>,
     pub(crate) network_changes: watch::Sender<Option<String>>,
     pub(crate) store: StateStore,
-    pub(crate) ops: crate::operations::OperationStore,
     pub(crate) transport: Arc<PeerTransport>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
 }
@@ -61,15 +60,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
 
     let secret_key = load_or_create_secret_key(&opts.data_dir)?;
     let mut initial_state = NodeState::load_or_create(&opts.data_dir, opts.name.clone())?;
-
-    let had_legacy_ops = !initial_state.operations.is_empty();
-    let ops = crate::operations::OperationStore::load_or_create(
-        &opts.data_dir,
-        &mut initial_state.operations,
-    )?;
-    if had_legacy_ops {
-        initial_state.save(&opts.data_dir)?;
-    }
 
     // Use `presets::Minimal` (zero third-party n0 DNS/Pkarr/relay traffic) when `--no-relay` or a
     // custom `--relay-url` is explicitly requested; default mode uses `presets::N0` for zero-config NAT traversal.
@@ -139,7 +129,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         approvals: Arc::default(),
         network_changes: watch::channel(None).0,
         store: StateStore::new(opts.data_dir.clone(), initial_state),
-        ops,
         transport: Arc::new(PeerTransport::new(endpoint.clone())),
         shutdown_tx,
     };
@@ -180,7 +169,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         }
     });
 
-    let jobs_task = tokio::spawn(crate::operations::worker(shared.clone()));
     let network_task = tokio::spawn(crate::network::maintain(shared.clone()));
 
     // Accept local Unix control socket requests (shut down cleanly on SIGINT or SIGTERM).
@@ -208,7 +196,6 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         }
     }
 
-    jobs_task.abort();
     network_task.abort();
     accept_task.abort();
     let _ = std::fs::remove_file(&sock_path);
@@ -669,7 +656,7 @@ async fn handle_incoming_peer_stream(
                         .targets
                         .values()
                         .filter(|t| peer_may_access_target(peer, t))
-                        .map(|t| crate::capability::summary(st, t))
+                        .map(target_to_summary)
                         .collect();
                     PeerResponse::MapReply {
                         access: None,
@@ -693,7 +680,6 @@ async fn handle_incoming_peer_stream(
                         code: 126,
                         timed_out: false,
                         truncated: false,
-                        pre_exec: true,
                         error: Some(
                             "Host command concurrency limit reached; retry shortly.".into(),
                         ),
@@ -757,7 +743,6 @@ async fn handle_incoming_peer_stream(
                             code,
                             timed_out: false,
                             truncated: false,
-                            pre_exec: true,
                             error: Some(msg),
                         },
                     )
@@ -1141,90 +1126,6 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
     Ok(())
 }
 
-pub(crate) async fn run_capture_internal(
-    shared: &SharedDaemon,
-    target: String,
-    args: Vec<String>,
-    cwd: Option<String>,
-    no_scope: bool,
-) -> Result<crate::client::RunCapture> {
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let (client_r, mut client_w) = tokio::io::split(client_io);
-    let (server_r, server_w) = tokio::io::split(server_io);
-
-    let server_shared = shared.clone();
-    let server_task = tokio::spawn(async move {
-        if let Err(err) = handle_local_run(
-            server_shared,
-            target,
-            args,
-            cwd,
-            no_scope,
-            BufReader::new(server_r),
-            server_w,
-        )
-        .await
-        {
-            eprintln!("[loop] internal run error: {err:#}");
-        }
-    });
-
-    // Send stdin EOF and keep `client_w` alive until `Exit` so `handle_local_run` does not
-    // interpret an early writer drop as client cancellation.
-    let _ = write_json_line(&mut client_w, &RunClientMsg::Eof).await;
-
-    let mut reader = BufReader::new(client_r);
-    let mut out = crate::client::RunCapture {
-        exit_code: 1,
-        timed_out: false,
-        truncated: false,
-        pre_exec: false,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        error: None,
-    };
-
-    let res = loop {
-        match read_json_line::<_, RunServerMsg>(&mut reader).await {
-            Ok(Some(RunServerMsg::Stdout { data })) => {
-                if let Ok(bytes) = b64_decode(&data) {
-                    out.stdout.extend_from_slice(&bytes);
-                }
-            }
-            Ok(Some(RunServerMsg::Stderr { data })) => {
-                if let Ok(bytes) = b64_decode(&data) {
-                    out.stderr.extend_from_slice(&bytes);
-                }
-            }
-            Ok(Some(RunServerMsg::Exit {
-                code,
-                timed_out,
-                truncated,
-                pre_exec,
-                error,
-            })) => {
-                out.exit_code = code;
-                out.timed_out = timed_out;
-                out.truncated = truncated;
-                out.pre_exec = pre_exec;
-                out.error = error;
-                break Ok(out);
-            }
-            Ok(None) => {
-                break Err(anyhow!(
-                    "Command stream closed before exit. Outcome unknown. Verify before retrying."
-                ));
-            }
-            Err(err) => break Err(err),
-        }
-    };
-
-    drop(client_w);
-    drop(reader);
-    let _ = server_task.await;
-    res
-}
-
 async fn handle_local_run<R, W>(
     shared: SharedDaemon,
     raw_target: String,
@@ -1247,7 +1148,6 @@ where
                     code: 126,
                     timed_out: false,
                     truncated: false,
-                    pre_exec: true,
                     error: Some(e.to_string()),
                 },
             )
@@ -1266,7 +1166,6 @@ where
                     code: 126,
                     timed_out: false,
                     truncated: false,
-                    pre_exec: true,
                     error: Some(e.to_string()),
                 },
             )
@@ -1284,7 +1183,6 @@ where
                         code: 126,
                         timed_out: false,
                         truncated: false,
-                        pre_exec: true,
                         error: Some("Host command concurrency limit reached.".into()),
                     },
                 )
@@ -1335,7 +1233,6 @@ where
                             code: 1,
                             timed_out: false,
                             truncated: false,
-                            pre_exec: true,
                             error: Some(format!("Failed to reach peer \"{}\": {e:#}", peer.name)),
                         },
                     )
@@ -1423,7 +1320,6 @@ where
                         code: 1,
                         timed_out: false,
                         truncated: false,
-                        pre_exec: false,
                         error: Some(err_msg),
                     },
                 )

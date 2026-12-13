@@ -48,15 +48,7 @@ Loop Core is a standalone pure-Rust encrypted P2P capability pipe (`iroh` QUIC).
   - **Live policy & revocation checks:** `.loop.json` folder scopes are re-checked live at both request and resume time, and peer revocation invalidates pending or approved operations targeting that peer.
   - **Memory isolation & terminal safety:** Pending entries enforce a per-session byte cap inside the 1 MiB total inbox limit so one session cannot starve others. Owner previews escape control characters, invisible text, and bidirectional overrides before rendering in the CLI or dashboard.
 
-## 6. Operation Receipt Ledger & Queued Job Controller
-
-- **Isolated local ledger:** Operation receipts and queued jobs are persisted in `0600` `operations.json` inside `data_dir`, separate from security policy (`state.json`).
-- **Explicit tracking only:** Only explicitly tracked calls (`--operation-id` on CLI or `operationId` on MCP) and queued jobs (`loop submit` / `queue: true`) are stored. Untracked streaming CLI and untracked MCP calls are not written to the ledger.
-- **Retention & secret hygiene:** Immediate call receipts keep only status and request metadata/digests for up to 7 days. Queued job arguments (up to 16 KiB per request) and 8 KiB per-stream output previews are retained for up to 24 hours from submission; avoid passing secrets in queued arguments.
-- **Controller-local idempotency:** Duplicate and conflicting `operationId` enforcement is strictly local to this controller and `data_dir`; independent controllers or distinct IDs do not coordinate deduplication.
-- **Advisory verification metadata:** `loop verify` checks that the readback target (or target itself) is a visible fixed command marked `readOnly`, which relies on advisory metadata from a trusted provider rather than runtime side-effect sandboxing.
-
-## 7. Out of Scope
+## 6. Out of Scope
 
 - Compromise of the host OS user account that owns `device.key` or `loop.sock`.
 - Side effects performed by a binary that the host owner explicitly whitelisted (or granted via `expose shell` + `allow --all`).

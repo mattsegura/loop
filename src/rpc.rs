@@ -39,11 +39,6 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 Err(e) => DaemonReply::err(format!("{e:#}")),
             }
         }
-        DaemonRequest::Control { action } => match crate::operations::handle(&shared, action).await
-        {
-            Ok(report) => DaemonReply::ok(DaemonData::Report { report }),
-            Err(e) => DaemonReply::err(format!("{e:#}")),
-        },
         DaemonRequest::Network { action } => match crate::network::handle(&shared, action).await {
             Ok(data) => DaemonReply::ok(data),
             Err(err) => DaemonReply::err(format!("{err:#}")),
@@ -679,12 +674,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
         DaemonRequest::Targets => {
             let list = shared
                 .store
-                .read(|st| {
-                    st.targets
-                        .values()
-                        .map(|t| crate::capability::summary(st, t))
-                        .collect()
-                })
+                .read(|st| st.targets.values().map(target_to_summary).collect())
                 .await;
             DaemonReply::ok(DaemonData::Targets(TargetsReply {
                 ok: true,

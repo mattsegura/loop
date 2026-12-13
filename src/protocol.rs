@@ -100,8 +100,6 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetSummary {
-    #[serde(default)]
-    pub capability: crate::capability::Capability,
     pub name: String,
     pub kind: String,
     pub summary: String,
@@ -208,8 +206,6 @@ pub enum RunServerMsg {
         timed_out: bool,
         #[serde(default)]
         truncated: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        pre_exec: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -222,9 +218,6 @@ pub enum RunServerMsg {
 pub enum DaemonRequest {
     Management {
         action: crate::management::Action,
-    },
-    Control {
-        action: crate::operations::Action,
     },
     Network {
         action: crate::network::Action,
@@ -503,8 +496,6 @@ pub struct MapMachine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapTargetEntry {
-    #[serde(default)]
-    pub capability: crate::capability::Capability,
     pub target: String,
     pub machine: String,
     pub location: String,

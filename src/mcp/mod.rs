@@ -16,7 +16,6 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use loop_pipe::client::{open_raw_tunnel, rpc_call, run_capture, RawTunnel, RunCapture};
 use loop_pipe::identity::{hex_encode, random_bytes};
-use loop_pipe::operations::{control, digest, new_id, Action, Job, Outcome};
 use loop_pipe::protocol::{DaemonData, DaemonRequest, MapReplyData};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -73,7 +72,7 @@ Options:
 
 Surface (constant 3-tool footprint regardless of connected targets):
   - loop_search   Discover loop/ operations and machines/targets (`cmd`, `shell`, `pipe`, `tcp`, `unix`) or inspect a `pipe`/`tcp`/`unix` MCP target.
-  - loop_inspect  Inspect operations, approvals, receipts, live map/scope, an MCP target's tools (`pipe`/`tcp`/`unix`), or page through a spilled result.
+  - loop_inspect  Inspect operations, approvals, live map/scope, an MCP target's tools (`pipe`/`tcp`/`unix`), or page through a spilled result.
   - loop_run      Run a Loop operation, execute a `cmd`/`shell` target or invoke a tool inside a `pipe` (stdio) or `tcp`/`unix` (HTTP) MCP server.
 "
 }
@@ -1581,14 +1580,14 @@ fn static_tool_definitions() -> Value {
         },
         {
             "name": "loop_inspect",
-            "description": "Use type operation with target for a loop/ schema or approval with id for pending changes. Check an operation or queued job (type: receipt, id), inspect live Loop machines/scope (`type: \"map\"`), list tools inside a `pipe`/`tcp`/`unix` MCP server (`type: \"mcp\"` or `\"pipe\"`), or page through a spilled large result (`type: \"result\"`).",
+            "description": "Use type operation with target for a loop/ schema or approval with id for pending changes. Inspect live Loop machines/scope (`type: \"map\"`), list tools inside a `pipe`/`tcp`/`unix` MCP server (`type: \"mcp\"` or `\"pipe\"`), or page through a spilled large result (`type: \"result\"`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "type": {
                         "type": "string",
-                        "enum": ["map", "mcp", "pipe", "result", "receipt", "operation", "approval"],
-                        "description": "Inspect an operation schema, approval, receipt, `map` (default), `mcp` (or `pipe`) for remote `pipe`/`tcp`/`unix` MCP tools/schemas, or `result` (read pages of a spill_... handle)."
+                        "enum": ["map", "mcp", "pipe", "result", "operation", "approval"],
+                        "description": "Inspect an operation schema, approval, `map` (default), `mcp` (or `pipe`) for remote `pipe`/`tcp`/`unix` MCP tools/schemas, or `result` (read pages of a spill_... handle)."
                     },
                     "target": {
                         "type": "string",
@@ -1608,7 +1607,7 @@ fn static_tool_definitions() -> Value {
                     },
                     "id": {
                         "type": "string",
-                        "description": "Approval ID for approval, spill handle for result, or the operation ID for receipt (including queued jobs)."
+                        "description": "Approval ID for approval or spill handle for result."
                     },
                     "offset": {
                         "type": "integer",
@@ -1660,9 +1659,6 @@ fn static_tool_definitions() -> Value {
                         "type": "string",
                         "description": "For `cmd` or `shell` targets: optional UTF-8 stdin payload."
                     },
-                    "operationId":{"type":"string","minLength":1,"maxLength":128,"description":"Use a stable unique ID on writes. Reusing the ID never dispatches twice during the seven-day receipt window. Inspect with loop_inspect(type=receipt, id)."},
-                    "queue":{"type":"boolean","description":"Queue a command on this persistent controller. Use provider/target or a capability ID with providers. No stdin, program or mcpTool."},
-                    "providers":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Only for queue. Ordered approved providers of the same capability. No fallback after dispatch."},
                     "timeoutSecs": {
                         "type": "integer",
                         "minimum": 1,
@@ -1831,18 +1827,6 @@ async fn handle_loop_inspect(
 ) -> std::result::Result<Value, (i32, String)> {
     let kind = opt_str(args, "type").unwrap_or_else(|| "map".into());
     match kind.as_str() {
-        "receipt" => {
-            let id =
-                opt_str(args, "id").ok_or((-32602, "Receipt requires an operation ID".into()))?;
-            let scope = Some(receipt_scope(&state.cfg)?);
-            let r = control(&state.cfg.data_dir, Action::Inspect { id, scope })
-                .await
-                .map_err(|e| (-32603, e.to_string()))?;
-            Ok(text_tool_result(
-                state.spills.format_or_spill(r.to_string()),
-                false,
-            ))
-        }
         "map" => local::search(state, opt_str(args, "query"), opt_str(args, "peer")).await,
         "mcp" | "pipe" => {
             let Some(target) = opt_str(args, "target") else {
@@ -1879,113 +1863,7 @@ async fn handle_loop_inspect(
     }
 }
 
-fn receipt_scope(cfg: &Config) -> std::result::Result<String, (i32, String)> {
-    digest(&(&cfg.cwd, &cfg.peer, cfg.no_scope)).map_err(|e| (-32603, e.to_string()))
-}
-
 async fn handle_loop_run(
-    state: &mut ServerState,
-    args: &Value,
-) -> std::result::Result<Value, (i32, String)> {
-    let bad = |m: &str| (-32602, m.to_string());
-    let target = opt_str(args, "target").ok_or_else(|| bad("Missing target"))?;
-    let queue = match args.get("queue") {
-        None => false,
-        Some(Value::Bool(v)) => *v,
-        _ => return Err(bad("queue must be boolean")),
-    };
-    if !queue && args.get("providers").is_some() {
-        return Err(bad("providers requires queue=true"));
-    }
-    let id = if args.get("operationId").is_some() {
-        opt_str(args, "operationId").ok_or_else(|| bad("Use a nonempty operationId"))?
-    } else {
-        new_id().map_err(|e| (-32603, e.to_string()))?
-    };
-    let dir = state.cfg.data_dir.clone();
-    let scope = receipt_scope(&state.cfg)?;
-    if queue {
-        if ["mcpTool", "stdin", "program", "httpPath", "timeoutSecs"]
-            .iter()
-            .any(|k| args.get(k).is_some())
-        {
-            return Err(bad("Queued jobs accept only command targets and args"));
-        }
-        let strings = |key: &str| -> std::result::Result<Vec<String>, (i32, String)> {
-            match args.get(key) {
-                None => Ok(vec![]),
-                Some(v) => serde_json::from_value(v.clone())
-                    .map_err(|_| bad("Expected an array of strings")),
-            }
-        };
-        let providers = strings("providers")?;
-        if let Some(peer) = &state.cfg.peer {
-            if (providers.is_empty() && !target.starts_with(&format!("{peer}/")))
-                || providers.iter().any(|p| p != peer)
-            {
-                return Err(bad("Use the configured provider"));
-            }
-        }
-        let cwd = state
-            .cfg
-            .cwd
-            .clone()
-            .ok_or_else(|| bad("Queue requires a working directory"))?;
-        let job = Job {
-            target,
-            args: strings("args")?,
-            cwd,
-            providers,
-        };
-        let result = control(&dir, Action::Submit { id, job, scope })
-            .await
-            .map_err(|e| (-32603, e.to_string()))?;
-        return Ok(text_tool_result(result.to_string(), false));
-    }
-    let fingerprint = digest(args).map_err(|e| (-32603, e.to_string()))?;
-    control(
-        &dir,
-        Action::Begin {
-            id: id.clone(),
-            digest: fingerprint,
-            target,
-            scope,
-        },
-    )
-    .await
-    .map_err(|e| (-32603, e.to_string()))?;
-    let mut res = execute_loop_run(state, args).await;
-    let outcome = match &res {
-        Ok(r) if r["isError"] == false => Outcome::Succeeded,
-        Ok(r) if r["outcomeUnknown"] != true => Outcome::Failed,
-        Err((-32602, _)) => Outcome::Failed,
-        _ => Outcome::Unknown,
-    };
-    let saved = control(
-        &dir,
-        Action::Finish {
-            id: id.clone(),
-            state: outcome,
-        },
-    )
-    .await;
-    match &mut res {
-        Ok(r) => {
-            r.as_object_mut().unwrap().remove("outcomeUnknown");
-            r["_meta"] = json!({"loop":{"operationId":id,"receiptSaved":saved.is_ok()}});
-        }
-        Err((code, msg)) => {
-            if *code != -32602 {
-                msg.push_str(&format!(
-                    " Operation {id}. Outcome unknown. Check the provider before retrying."
-                ));
-            }
-        }
-    }
-    res
-}
-
-async fn execute_loop_run(
     state: &mut ServerState,
     args: &Value,
 ) -> std::result::Result<Value, (i32, String)> {
@@ -2075,11 +1953,7 @@ async fn execute_loop_run(
     let is_error = capture.exit_code != 0 || capture.error.is_some();
     let rendered = format_capture_text(&capture);
     let text = state.spills.format_or_spill(rendered);
-    let mut result = text_tool_result(text, is_error);
-    if capture.timed_out || capture.error.is_some() {
-        result["outcomeUnknown"] = json!(true);
-    }
-    Ok(result)
+    Ok(text_tool_result(text, is_error))
 }
 
 fn render_mcp_call_result(result: &Value) -> String {

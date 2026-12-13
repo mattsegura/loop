@@ -80,12 +80,12 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     if *cancel_rx.borrow() {
-        return send_exit_error(&client_writer, 130, "Command cancelled".into(), true).await;
+        return send_exit_error(&client_writer, 130, "Command cancelled".into()).await;
     }
 
     // 1. Validate raw caller arguments first (fail-closed before invoking hooks).
     if let Err(err) = validate_cmd_invocation(target, caller_args) {
-        return send_exit_error(&client_writer, 126, err.to_string(), true).await;
+        return send_exit_error(&client_writer, 126, err.to_string()).await;
     }
 
     // 2. Run matching before_call hooks (cancel-safe: revoking/disconnecting kills pending hooks).
@@ -99,14 +99,13 @@ where
         match hook_res {
             Some(Ok(outcome)) => (outcome.args, outcome.extra_env),
             Some(Err(err)) => {
-                return send_exit_error(&client_writer, 126, format!("{err:#}"), true).await;
+                return send_exit_error(&client_writer, 126, format!("{err:#}")).await;
             }
             None => {
                 return send_exit_error(
                     &client_writer,
                     130,
                     "Command cancelled during before_call hook".into(),
-                    true,
                 )
                 .await;
             }
@@ -115,13 +114,13 @@ where
 
     // Re-check cancellation right before spawning so a peer revoked during a slow hook can never exec.
     if *cancel_rx.borrow() {
-        return send_exit_error(&client_writer, 130, "Command cancelled".into(), true).await;
+        return send_exit_error(&client_writer, 130, "Command cancelled".into()).await;
     }
 
     // Re-validate args after before_call rewrites so a hook cannot bypass bounds or subcommand rules.
     if !before_hooks.is_empty() {
         if let Err(err) = validate_cmd_invocation(target, &effective_args) {
-            return send_exit_error(&client_writer, 126, err.to_string(), true).await;
+            return send_exit_error(&client_writer, 126, err.to_string()).await;
         }
     }
 
@@ -150,7 +149,6 @@ where
                     &client_writer,
                     126,
                     "Open target requires a program after `--`".into(),
-                    true,
                 )
                 .await;
             };
@@ -198,7 +196,6 @@ where
                 &client_writer,
                 126,
                 format!("Configured directory does not exist: {dir}"),
-                true,
             )
             .await;
         }
@@ -212,7 +209,6 @@ where
                 &client_writer,
                 127,
                 format!("Failed to spawn \"{program}\": {err}"),
-                true,
             )
             .await;
         }
@@ -499,7 +495,6 @@ where
             &client_writer,
             exit_code,
             run_error.unwrap_or_else(|| "Command cancelled".into()),
-            false,
         )
         .await;
         return Ok(());
@@ -522,7 +517,6 @@ where
                     code: processed.exit_code,
                     timed_out,
                     truncated: truncated.load(Ordering::Relaxed),
-                    pre_exec: false,
                     error: run_error,
                 };
                 let write_fut = async {
@@ -538,14 +532,13 @@ where
             }
             Some(Err(err)) => {
                 // Fail closed: never emit unredacted output if an after_call hook failed.
-                return send_exit_error(&client_writer, 126, format!("{err:#}"), false).await;
+                return send_exit_error(&client_writer, 126, format!("{err:#}")).await;
             }
             None => {
                 return send_exit_error(
                     &client_writer,
                     130,
                     "Command cancelled during after_call hook".into(),
-                    false,
                 )
                 .await;
             }
@@ -557,7 +550,6 @@ where
         code: exit_code,
         timed_out,
         truncated: truncated.load(Ordering::Relaxed),
-        pre_exec: false,
         error: run_error,
     };
     let write_fut = async {
@@ -604,7 +596,6 @@ async fn send_exit_error<W: AsyncWrite + Unpin>(
     writer: &Arc<Mutex<W>>,
     code: i32,
     error: String,
-    pre_exec: bool,
 ) -> Result<()> {
     let mut w = tokio::time::timeout(STREAM_WRITE_TIMEOUT, writer.lock())
         .await
@@ -615,7 +606,6 @@ async fn send_exit_error<W: AsyncWrite + Unpin>(
             code,
             timed_out: false,
             truncated: false,
-            pre_exec,
             error: Some(error),
         },
     )

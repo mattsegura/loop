@@ -306,10 +306,6 @@ pub struct NodeState {
     pub invites: BTreeMap<String, InviteRecord>,
     #[serde(default)]
     pub targets: BTreeMap<String, ExposedTarget>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub capabilities: BTreeMap<String, crate::capability::Capability>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub operations: BTreeMap<String, crate::operations::Receipt>,
     #[serde(default)]
     pub hooks: BTreeMap<String, HookRecord>,
 }
@@ -328,8 +324,6 @@ impl NodeState {
             network: None,
             invites: BTreeMap::new(),
             targets: BTreeMap::new(),
-            capabilities: BTreeMap::new(),
-            operations: BTreeMap::new(),
             hooks: BTreeMap::new(),
         }
     }

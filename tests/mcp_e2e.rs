@@ -652,26 +652,11 @@ fn mcp_pair_grant_call_and_revoke() {
         .unwrap()
         .iter()
         .any(|t| t["target"] == target));
-    let reply = b.call(
-        "loop_run",
-        json!({"target":target,"operationId":"one-greeting"}),
-    );
+    let reply = b.call("loop_run", json!({"target":target}));
     assert!(reply["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("hello-loop"));
-    assert_eq!(
-        b.body(
-            "loop_inspect",
-            json!({"type":"receipt","id":"one-greeting"})
-        )["status"],
-        "succeeded"
-    );
-    assert!(!b.call(
-        "loop_run",
-        json!({"target":target,"operationId":"one-greeting"})
-    )["error"]
-        .is_null());
     a.approved(host.path(), "loop/device.revoke", json!({"peer":peer}));
     let blocked = b.call("loop_run", json!({"target":target}));
     assert!(!blocked["error"].is_null() || blocked["result"]["isError"] == true);
@@ -682,15 +667,14 @@ fn mcp_network_and_hook_lifecycle() {
     let dir = TempDir::new("net");
     let d = dir.path();
     let mut agent = McpClientProc::spawn(d, d);
-    agent.approved(d,"loop/target.add",json!({"name":"greet","description":"Print a greeting","program":"/bin/echo","capability":{"id":"say-hello"}}));
     agent.approved(
         d,
-        "loop/target.describe",
-        json!({"name":"greet","capability":{"id":"demo.greet","effect":"readOnly"}}),
+        "loop/target.expose",
+        json!({"kind":"cmd","name":"greet","description":"Print a greeting","program":"/bin/echo"}),
     );
     assert_eq!(
-        agent.op("loop/target.list", json!({}))["targets"][0]["capability"]["id"],
-        "demo.greet"
+        agent.op("loop/target.list", json!({}))["targets"][0]["name"],
+        "greet"
     );
     agent.approved(d, "loop/network.create", json!({}));
     agent.approved(d, "loop/network.share", json!({"targets":["greet"]}));
@@ -736,10 +720,7 @@ fn pinned_peer_and_explicit_start_are_enforced() {
         ("loop_search", json!({"peer":"other"})),
         ("loop_run", json!({"target":"loop/device.list"})),
         ("loop_run", json!({"target":"other/ping"})),
-        (
-            "loop_inspect",
-            json!({"type":"mcp","target":"outside/mcp","queue":true}),
-        ),
+        ("loop_inspect", json!({"type":"mcp","target":"outside/mcp"})),
         ("loop_search", json!({"inspect":"loop/daemon.status"})),
     ] {
         assert!(!restricted.call(tool, args)["error"].is_null());
@@ -747,54 +728,10 @@ fn pinned_peer_and_explicit_start_are_enforced() {
 }
 
 #[test]
-fn cli_and_mcp_page_all_jobs_without_crossing_workspace_scope() {
-    let dir = TempDir::new("pages");
-    let other = TempDir::new("other");
-    let d = dir.path();
-    let mut agent = McpClientProc::spawn(d, d);
-    let mut outsider = McpClientProc::spawn(d, other.path());
-    for i in 0..103 {
-        let job = agent.body(
-            "loop_run",
-            json!({"target":"local/absent","queue":true,"operationId":format!("job-{i}")}),
-        );
-        assert_eq!(job["status"], "waiting");
-    }
-    let first = agent.op("loop/job.list", json!({}));
-    let after = first["nextAfter"].as_str().unwrap();
-    let last = agent.op("loop/job.list", json!({"after":after}));
-    assert_eq!(first["recent"].as_array().unwrap().len(), 100);
-    assert_eq!(last["recent"].as_array().unwrap().len(), 3);
-    assert!(last.get("nextAfter").is_none());
-    let ids = [&first, &last].into_iter()
-        .flat_map(|page| page["recent"].as_array().unwrap())
-        .map(|row| row["id"].as_str().unwrap())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(ids.len(), 103);
-    assert_eq!(run_loop_json(d, None, &["jobs", "--after", after]), (true, last));
-    let denied = outsider.call("loop_run",
-        json!({"target":"loop/job.list","arguments":{"after":after}}));
-    assert!(!denied["error"].is_null() || denied["result"]["isError"] == true);
-}
-
-#[test]
-fn workspace_receipts_survive_restart_but_approvals_do_not() {
-    let dir = TempDir::new("jobs");
-    let workspace = TempDir::new("work");
+fn approvals_are_cleared_on_restart() {
+    let dir = TempDir::new("restart");
     let d = dir.path();
     let mut a = McpClientProc::spawn(d, d);
-    let mut b = McpClientProc::spawn(d, workspace.path());
-    let queued = a.body(
-        "loop_run",
-        json!({"target":"local/absent","queue":true,"operationId":"queued-test"}),
-    );
-    assert_eq!(queued["status"], "waiting");
-    assert_eq!(
-        a.op("loop/job.list", json!({}))["recent"][0]["id"],
-        "queued-test"
-    );
-    assert_eq!(b.op("loop/job.list", json!({}))["recent"], json!([]));
-    a.approved(d, "loop/job.cancel", json!({"id":"queued-test"}));
     let req = a.op("loop/device.invite", json!({}));
     assert!(
         run_loop_json(
@@ -806,10 +743,6 @@ fn workspace_receipts_survive_restart_but_approvals_do_not() {
     );
     a.approved(d, "loop/daemon.stop", json!({}));
     assert!(!d.join("loop.sock").exists());
-    assert_eq!(
-        a.body("loop_inspect", json!({"type":"receipt","id":"queued-test"}))["status"],
-        "cancelled"
-    );
     assert!(!a.call("loop_run", req["resume"].clone())["error"].is_null());
 }
 
@@ -818,16 +751,6 @@ fn lists_and_independent_owner_requests_are_not_cut_off_by_item_count() {
     let dir = TempDir::new("larger");
     let d = dir.path();
     let mut agent = McpClientProc::spawn(d, d);
-    let tools = agent.request("tools/list", json!({}));
-    let run = tools["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v["name"] == "loop_run")
-        .unwrap();
-    assert!(run["inputSchema"]["properties"]["providers"]
-        .get("maxItems")
-        .is_none());
     let schema = agent.body(
         "loop_inspect",
         json!({"type":"operation","target":"loop/device.allow"}),

@@ -18,12 +18,9 @@ Loop Core is an encrypted, default-deny peer-to-peer capability pipe (`iroh` QUI
 
 For a new laptop, use `loop network invite <name>` on the owner and `loop network join <ticket>` on the laptop. Keep the ticket private. Once enrolled, the laptop can discover network shares without reinstalling the adapter.
 
-## Verify and recover
+## Diagnose connectivity
 
-- Run `loop add --discover <name>` and `loop add --check <manifest.json>` on the provider. Check existing grants in `visibleTo`. Install with `loop add <manifest.json>`. Use `loop describe <target> <capability.json>` for existing targets. See [delegation examples](../../DELEGATION.md).
-- Check `loop access` on the provider and `loop doctor <peer>/<target>` on the caller. A pending device needs approval. Never infer that an unreachable device is asleep.
-- For tracked commands use `loop run --operation-id <id> <peer>/<target>`. Preserve the ID across attempts. Inspect `loop receipt <id>` and verify any uncertain outcome at the provider before considering a new write. Only use `loop verify <peer>/<target>` after checking the named readback command and provider.
-- For deferred work submit on the intended controller with `loop submit --operation-id <id> <peer>/<target>`. Only specify alternate providers with explicit authorization to share the inputs. Check `loop job <id>` and cancel waiting work with `loop cancel <id>`.
+- Check `loop peers` on the provider and `loop doctor <peer>/<target>` on the caller. A pending device needs approval. Never infer that an unreachable device is asleep.
 
 ## First-Principles Model
 
@@ -78,7 +75,7 @@ loop tunnel workstation/ollama --listen 127.0.0.1:11434
 
 Configure one local stdio entry with `{"command":"loop","args":["mcp"]}`. Loop starts the local daemon when needed. Use one connection per device you administer.
 
-To manage Loop using MCP alone, search with `{"query":"loop/"}`, inspect with `{"type":"operation","target":"loop/device.allow"}` and pass the specified arguments object to `loop_run`. Check current grants before replacing them. Use `loop/permission.list` for effective access. If the result says `approval_required`, show the owner the proposed action. Only the owner should decide in the dashboard with **P** or via `loop approvals`. Never approve your own changes. Inspect `{"type":"approval","id":"<approvalId>"}` and pass the returned `resume` object to `loop_run` once approved in the same session. Stop on denial. Never disclose pairing tickets to other parties.
+To manage Loop using MCP alone, search with `{"query":"loop/"}`, inspect with `{"type":"operation","target":"loop/device.allow"}` and pass the specified arguments object to `loop_run`. Check current grants with `loop/device.list` before replacing them. If the result says `approval_required`, show the owner the proposed action. Only the owner should decide in the dashboard with **P** or via `loop approvals`. Never approve your own changes. Inspect `{"type":"approval","id":"<approvalId>"}` and pass the returned `resume` object to `loop_run` once approved in the same session. Stop on denial. Never disclose pairing tickets to other parties.
 
 ## Hooks & Extensions
 

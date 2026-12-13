@@ -99,8 +99,6 @@ Changes to devices, networks, targets and hooks require the local owner's approv
 
 Management applies to the local device behind each MCP connection. To manage both ends of a pairing, connect the agent to each device's local server or have the other owner complete their side. Remote peers use only the host's authorized targets. Treat any exposed shell, arbitrary command runner or access to the owner’s control socket as equivalent to the owner's privileges. Folder filters are cooperative. Keep privileged targets out of untrusted sessions.
 
-For a command or nested MCP tool, supply a stable `operationId` when retrying could repeat a write. Check `loop_inspect` with `{"type":"receipt","id":"<operationId>"}` before retrying. Use `queue: true` for a command that can wait for an approved provider. `loop/job.list` and `loop/job.cancel` operate in the current workspace.
-
 ## Supported devices
 
 Loop Core runs natively on **macOS and Linux**. Run `uname -sm` to check your machine. The installer recognizes `arm64` or `aarch64` for 64-bit ARM and `x86_64` or `amd64` for 64-bit Intel and AMD.
@@ -114,10 +112,6 @@ Loop Core runs natively on **macOS and Linux**. Run `uname -sm` to check your ma
 | Windows | Try the Linux installer inside WSL2. This is untested and there is no native Windows build. |
 | Android | Experimental only. The static Linux binary may run in 64-bit Termux. |
 | iPhone, iPad or smart TV | Use an SSH client to operate a supported computer. Loop runs on that computer. |
-
-## Delegate a capability
-
-Use `loop add --discover <name>` to look for an interface, `loop access` to see who can use it and `loop doctor <peer>/<target>` to diagnose a missing target. [Walk through adding and verifying a capability, tracking a write, queueing on an always-on controller and transferring or recovering a network](DELEGATION.md).
 
 ## Personal device network
 
@@ -150,7 +144,7 @@ The example prints `muted`. Real TV control needs a compatible runtime and a com
 
 - Each private ticket works once for one hour. Give it only to the intended device. The owner sets its network name. Members can see device names, public IDs and connection addresses. Each Core data directory supports one network. Membership and invitations have no fixed device count. The signed directory and contact information must fit in a 1 MiB sync message. Upgrade all members before growing past 32 devices because older builds reject larger directories.
 - New network peers start with an empty target list. `loop network share mute,volume` replaces the list for current and future network-managed peers. Use exact exposed names. Replacing or removing a target clears its shared entry. Shell access always requires explicit individual approval.
-- `loop network unshare` clears network grants. Existing pairwise permissions and individual `loop allow` overrides are separate; running `loop allow <peer>` on a network-managed peer requires explicit `--only` or `--all` to create an individual override. Inspect them with `loop access`. Use `loop revoke <peer>` to block a device locally.
+- `loop network unshare` clears network grants. Existing pairwise permissions and individual `loop allow` overrides are separate; running `loop allow <peer>` on a network-managed peer requires explicit `--only` or `--all` to create an individual override. Inspect them with `loop peers`. Use `loop revoke <peer>` to block a device locally.
 - Run `loop network remove <peer>` on the owner to revoke that device across the network, including individual grants. The owner applies removal immediately. Other members enforce it **when they receive the updated list**. Offline or isolated members may continue using old permissions until they reconnect. Check revisions with `loop network status`.
 - Devices exchange signed updates on enrollment, removal, startup and roughly every 30 seconds. They try to reuse their previous UDP ports. In `--no-relay` mode at least one peer address must remain reachable after an address change. Use `loop map --peer tv` for a longer probe if a slow device misses the two-second discovery window.
 

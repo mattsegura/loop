@@ -20,7 +20,6 @@ use loop_pipe::whitelist::{resolve_folder_scope, update_project_scope};
 
 mod dashboard;
 mod mcp;
-mod workflows;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -41,15 +40,6 @@ Usage:
   loop down
   loop status
   loop doctor [peer[/target]]
-  loop access
-  loop add --discover <program or capability>
-  loop describe <target> <capability.json>
-  loop verify <provider>/<target>
-  loop add [--check] <manifest.json>
-  loop add [--check] <name> --desc <text> -- <program> [fixed arguments...]
-  loop run --operation-id <id> <target> [-- args...]  (captured, no stdin)
-  loop submit [--operation-id <id>] [--providers peer1,peer2] <peer/target or capability> [-- args...]
-  loop jobs [--after <id>] | job <id> | receipt <id> | cancel <id>
 
   loop network create | status | invite <name> | join <loopnet1_ticket> [--no-relay]
   loop network share <target1,target2> | unshare | remove <peer> | transfer <peer> | leave | recover
@@ -171,7 +161,6 @@ struct ParsedRunArgs {
     no_scope: bool,
     target: String,
     cmd_args: Vec<String>,
-    operation_id: Option<String>,
 }
 
 /// Parses `loop run` arguments accurately without stealing target command flags:
@@ -189,7 +178,6 @@ fn parse_run_args(
     let mut no_scope = false;
     let mut target: Option<String> = None;
     let mut cmd_args: Vec<String> = Vec::new();
-    let mut operation_id = None;
 
     if let Some(sep_idx) = raw.iter().position(|a| a == "--") {
         let loop_part = &raw[..sep_idx];
@@ -197,12 +185,6 @@ fn parse_run_args(
         let mut i = 0;
         while i < loop_part.len() {
             match loop_part[i].as_str() {
-                "--operation-id" if target.is_none() => {
-                    if operation_id.is_some() {
-                        return Err(anyhow!("Use only one operation ID"));
-                    }
-                    operation_id = Some(next_val(loop_part, &mut i, "--operation-id")?.to_string());
-                }
                 "--dir" => {
                     data_dir = PathBuf::from(next_val(loop_part, &mut i, "--dir")?);
                 }
@@ -244,12 +226,6 @@ fn parse_run_args(
                 continue;
             }
             match a.as_str() {
-                "--operation-id" if target.is_none() => {
-                    if operation_id.is_some() {
-                        return Err(anyhow!("Use only one operation ID"));
-                    }
-                    operation_id = Some(next_val(raw, &mut i, "--operation-id")?.to_string());
-                }
                 "--dir" => {
                     data_dir = PathBuf::from(next_val(raw, &mut i, "--dir")?);
                 }
@@ -288,7 +264,6 @@ fn parse_run_args(
         no_scope,
         target,
         cmd_args,
-        operation_id,
     })
 }
 
@@ -393,20 +368,6 @@ async fn run_cli() -> Result<i32> {
 
     if matches!(sub.as_str(), "run" | "call") {
         let parsed = parse_run_args(lead_dir, lead_json, sub_raw)?;
-        if let Some(id) = parsed.operation_id {
-            return workflows::tracked(
-                &parsed.data_dir,
-                DaemonRequest::Run {
-                    target: parsed.target,
-                    args: parsed.cmd_args,
-                    cwd: current_cwd_string(),
-                    no_scope: parsed.no_scope,
-                },
-                id,
-                parsed.json,
-            )
-            .await;
-        }
         let pipe_stdin = !std::io::stdin().is_terminal();
         let (code, maybe_json) = run_streaming(
             &parsed.data_dir,
@@ -430,8 +391,7 @@ async fn run_cli() -> Result<i32> {
     let (data_dir, json, args) = split_subcommand_global_flags(lead_dir, lead_json, sub_raw)?;
 
     match sub.as_str() {
-        "add" | "describe" | "verify" | "doctor" | "access" | "submit" | "receipt" | "job"
-        | "jobs" | "cancel" => workflows::run(&data_dir, &sub, &args, json).await,
+        "doctor" => handle_doctor(&data_dir, &args, json).await,
         "mcp" if json => Err(anyhow!("MCP uses JSON-RPC over stdio. Omit --json.")),
         "mcp" => mcp::run(data_dir, &args).await,
         "approvals" => {
@@ -603,7 +563,10 @@ async fn run_cli() -> Result<i32> {
                         }
                     );
                     if !n.individual.is_empty() {
-                        println!("Separate individual grants for {}. Run loop access for effective targets.",n.individual.join(", "));
+                        println!(
+                            "Separate individual grants for {}. Run loop peers to inspect grants.",
+                            n.individual.join(", ")
+                        );
                     }
                     if !n.pending.is_empty() {
                         println!(
@@ -1667,6 +1630,97 @@ async fn handle_hook(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
             "Unknown hook action \"{other}\". Use `add`, `list`, `remove`, `enable`, or `disable`."
         )),
     }
+}
+
+async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {
+    if args.len() > 1 {
+        return Err(anyhow!("Usage: loop doctor [peer[/target]]"));
+    }
+    let peer = args
+        .first()
+        .map(|s| s.split('/').next().unwrap().to_owned());
+    let report = if let Err(e) = rpc_call(data_dir, &DaemonRequest::Status).await {
+        serde_json::json!({
+            "ok": false,
+            "daemon": "unreachable",
+            "error": e.to_string(),
+            "nextStep": "Run loop up with the same --dir, then run loop doctor again.",
+        })
+    } else {
+        let DaemonData::Map(m) = rpc_call(
+            data_dir,
+            &DaemonRequest::Map {
+                query: None,
+                peer,
+                cwd: current_cwd_string(),
+                no_scope: false,
+            },
+        )
+        .await?
+        else {
+            return Err(anyhow!("Unexpected daemon reply for map"));
+        };
+        let mut issues = Vec::new();
+        if m.machines.is_empty() {
+            issues.push(
+                "Unknown provider. Check loop peers and loop network status on this controller."
+                    .to_owned(),
+            );
+        }
+        for h in &m.machines {
+            if h.availability == "pending" {
+                issues.push(format!(
+                    "{} is reachable and awaiting approval. On that host review loop peers, then use loop allow <device> --only <target>.",
+                    h.name
+                ));
+            } else if !h.online {
+                issues.push(format!(
+                    "{} is unreachable. Check loop status there, then run loop map --peer {}.",
+                    h.name, h.name
+                ));
+            } else if h.error.is_some() {
+                issues.push(format!(
+                    "{} denied discovery. Check loop peers on that host.",
+                    h.name
+                ));
+            }
+        }
+        let requested = args.first().and_then(|t| t.split_once('/')).map(|(_, n)| n);
+        if issues.is_empty()
+            && !m
+                .targets
+                .iter()
+                .any(|t| requested.is_none_or(|n| n == t.name))
+        {
+            issues.push(
+                "No matching visible target. Check loop use here and loop expose list and loop peers on the provider."
+                    .to_owned(),
+            );
+        }
+        serde_json::json!({
+            "ok": issues.is_empty(),
+            "daemon": "online",
+            "machines": m.machines,
+            "scope": m.scope,
+            "targets": m.targets.iter().map(|t| &t.target).collect::<Vec<_>>(),
+            "issues": issues,
+        })
+    };
+
+    if json {
+        print_json(&report);
+    } else {
+        if report["ok"] == true {
+            println!("Loop is online. Visible targets {}", report["targets"]);
+        }
+        if let Some(step) = report["nextStep"].as_str() {
+            println!("{step}");
+        }
+        for issue in report["issues"].as_array().into_iter().flatten() {
+            println!("{}", issue.as_str().unwrap_or_default());
+        }
+    }
+    Ok(if report["ok"] == false { 1 } else { 0 })
 }
 
 #[cfg(test)]

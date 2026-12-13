@@ -30,7 +30,6 @@ pub(super) fn populate(app: &mut App) {
     ]
     .into_iter()
     .map(|(name, kind, summary)| TargetSummary {
-        capability: Default::default(),
         name: name.into(),
         kind: kind.into(),
         summary: summary.into(),
