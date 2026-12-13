@@ -2,6 +2,16 @@
 
 Every release of Loop Core.
 
+## v5.0.0 · Slimmed pure-Rust Loop Core and full-access personal networks
+
+_2026-12-12_
+
+Focused Loop Core down to a lean pure-Rust P2P capability pipe (~9.2k LOC, 8 crates) around two clear trust models: open personal networks (`loop network`) and walled 1-to-1 pairing (`loop invite`/`loop join` + `loop allow`).
+
+- **Full-access personal networks:** Devices added to `loop network` now get full access to all exposed targets automatically. Narrow any device with `loop network share <targets>` or `loop network unshare`, and restore with `loop network share --all`.
+- **Major slimdown:** Removed the built-in MCP server (`loop mcp`, `loop approvals`), terminal dashboard (`loop ui`, `ratatui`, `crossterm`), background job queue/receipt ledger (`loop submit`/`jobs`/`receipt`/`cancel`), redundant manifest verbs (`loop add`/`describe`/`verify`/`access`), process hooks (`loop hook`), and `.loop.json` folder scopes (`loop use`).
+- **Kept core primitives & sign-in:** All five exposure primitives (`cmd`, `pipe`, `tcp`, `unix`, `shell`), personal device networks, 1-to-1 directional pairing, instant revocation, `loop doctor`, and `loop login`.
+
 ## v4.1.1 · Account sign-in (`loop login`) and unified installer
 
 _2026-12-12_
