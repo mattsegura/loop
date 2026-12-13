@@ -7,7 +7,7 @@
     {
       "name": "loop",
       "source": "./",
-      "description": "Minimal peer-to-peer network layer for agents and machines."
+      "description": "A minimal, extensible agent network that you can make your own."
     }
   ]
 }

@@ -1,6 +1,6 @@
 # Loop
 
-Loop is a minimal, encrypted peer-to-peer network layer for agents and machines.
+Loop is a minimal, extensible agent network that you can make your own.
 
 Expose what is already installed on your computers — CLI commands, stdio MCP servers, A2A adapters, or local TCP/Unix ports — across any NAT over [`iroh`](https://iroh.computer) QUIC. One standalone pure-Rust binary. Zero Node.js.
 

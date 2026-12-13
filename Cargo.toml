@@ -3,7 +3,7 @@ name = "loop-pipe"
 version = "5.0.1"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Minimal encrypted peer-to-peer network layer and MCP plugin for agents and machines, powered by iroh QUIC."
+description = "A minimal, extensible agent network that you can make your own (Rust + iroh QUIC)."
 homepage = "https://useloop.sh"
 repository = "https://github.com/mattsegura/loop"
 
