@@ -20,7 +20,7 @@ Supports **macOS** and **Linux** (`arm64` and `x64`). Installs Loop (plus the op
 curl -fsSL https://useloop.sh/install | sh
 ```
 
-The [installer](install.sh) selects the current ARM64 or x64 release, checks its SHA-256 digest and installs into `~/.local/bin`.
+The [installer](install.sh) selects the current ARM64 or x64 release, checks its SHA-256 digest, installs `loop` into `~/.local/bin`, and installs the `loop` agent skill into `~/.agents/skills/loop/SKILL.md` (linked for detected coding agents; set `LOOP_NO_SKILL=1` to skip).
 
 - **Sign in (optional):** Run `loop login` to connect this computer and its tools to your Loop Cloud account (`loop login --disconnect` to stop). Local pairing and personal networks work without an account.
 

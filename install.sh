@@ -11,6 +11,7 @@
 #   LOOP_RELEASE       Release tag or "latest" (default: latest)
 #   LOOP_ORIGIN        Account server origin for loop login companion (default: https://useloop.sh)
 #   LOOP_BIN_DIR       Install directory (default: $HOME/.local/bin)
+#   LOOP_NO_SKILL      Set to 1 to skip installing the Loop agent skill (~/.agents/skills/loop)
 #   LOOP_NO_COMPANION  Set to 1 to skip installing the loop-cloud sign-in companion
 set -eu
 
@@ -69,6 +70,82 @@ detect_artifact() {
   printf 'loop-%s-%s' "$os" "$arch"
 }
 
+link_skill_for_agent() {
+  base_dir="$1"
+  skills_dir="$2"
+  skill_src="$3"
+  if [ -d "$base_dir" ]; then
+    target="${skills_dir}/loop"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      mkdir -p "$skills_dir"
+      ln -s "$skill_src" "$target"
+    fi
+  fi
+}
+
+install_skill() {
+  base_url="$1"
+  skill_file="${TMP}/SKILL.md"
+  skill_expected="$(awk '$2 == "SKILL.md" { print $1; exit }' "${TMP}/SHA256SUMS.txt")"
+  downloaded=0
+
+  if [ -n "$skill_expected" ]; then
+    if curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/SKILL.md" -o "$skill_file" </dev/null 2>/dev/null; then
+      skill_actual="$(sha256_file "$skill_file")"
+      if [ "$skill_actual" = "$skill_expected" ]; then
+        downloaded=1
+      fi
+    fi
+  else
+    raw_ref="$LOOP_RELEASE"
+    if [ "$raw_ref" = "latest" ]; then
+      raw_ref="main"
+    fi
+    if curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/${LOOP_REPO}/${raw_ref}/skills/loop/SKILL.md" -o "$skill_file" </dev/null 2>/dev/null; then
+      downloaded=1
+    elif [ "$raw_ref" != "main" ] && curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/${LOOP_REPO}/main/skills/loop/SKILL.md" -o "$skill_file" </dev/null 2>/dev/null; then
+      downloaded=1
+    fi
+  fi
+
+  if [ "$downloaded" != "1" ] || ! grep -q '^name:[[:space:]]*loop$' "$skill_file" 2>/dev/null; then
+    printf 'Note: could not install the Loop agent skill right now. The loop CLI works fine without it.\n' >&2
+    return 0
+  fi
+
+  skill_dir="${HOME}/.agents/skills/loop"
+  if [ -L "$skill_dir" ]; then
+    printf 'Kept existing agent skill symlink at %s\n' "$skill_dir"
+  else
+    mkdir -p "$skill_dir"
+    STAGED="${skill_dir}/.SKILL.md.tmp.$$"
+    rm -f "$STAGED"
+    cp "$skill_file" "$STAGED"
+    chmod 0644 "$STAGED"
+    mv -f "$STAGED" "${skill_dir}/SKILL.md"
+    STAGED=""
+    printf 'Installed Loop agent skill (%s/SKILL.md)\n' "$skill_dir"
+  fi
+
+  claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  codex_dir="${CODEX_HOME:-$HOME/.codex}"
+  gemini_dir="${GEMINI_CONFIG_DIR:-$HOME/.gemini}"
+  xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+  hermes_dir="${HERMES_HOME:-$HOME/.hermes}"
+
+  link_skill_for_agent "$claude_dir" "${claude_dir}/skills" "$skill_dir"
+  link_skill_for_agent "$codex_dir" "${codex_dir}/skills" "$skill_dir"
+  link_skill_for_agent "${gemini_dir}/config" "${gemini_dir}/config/skills" "$skill_dir"
+  link_skill_for_agent "$gemini_dir" "${gemini_dir}/skills" "$skill_dir"
+  link_skill_for_agent "$HOME/.cursor" "$HOME/.cursor/skills" "$skill_dir"
+  link_skill_for_agent "${xdg_cfg}/opencode" "${xdg_cfg}/opencode/skills" "$skill_dir"
+  link_skill_for_agent "$HOME/.codeium/windsurf" "$HOME/.codeium/windsurf/skills" "$skill_dir"
+  link_skill_for_agent "${xdg_cfg}/goose" "${xdg_cfg}/goose/skills" "$skill_dir"
+  link_skill_for_agent "$hermes_dir" "${hermes_dir}/skills" "$skill_dir"
+  link_skill_for_agent "$HOME/.copilot" "$HOME/.copilot/skills" "$skill_dir"
+  link_skill_for_agent "$HOME/.openclaw" "$HOME/.openclaw/skills" "$skill_dir"
+}
+
 main() {
   LOOP_REPO="${LOOP_REPO:-mattsegura/loop}"
   LOOP_RELEASE="${LOOP_RELEASE:-latest}"
@@ -122,6 +199,10 @@ main() {
   STAGED=""
 
   printf 'Installed %s (%s)\n' "${LOOP_BIN_DIR}/loop" "$("${LOOP_BIN_DIR}/loop" --version)"
+
+  if [ "${LOOP_NO_SKILL:-0}" != "1" ]; then
+    install_skill "$base_url"
+  fi
 
   # Install the Loop sign-in companion (loop-cloud) alongside loop when Node.js >= 22.13 is available.
   # Never fails the standalone Loop install if Node.js is absent or offline.

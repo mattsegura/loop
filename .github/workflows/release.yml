@@ -73,12 +73,14 @@ jobs:
       - name: Combine checksums
         run: |
           cp install.sh artifacts/
+          cp skills/loop/SKILL.md artifacts/SKILL.md
           cd artifacts
           sha256sum install.sh > install.sh.sha256
+          sha256sum SKILL.md > SKILL.md.sha256
           test "$(find . -maxdepth 1 -name 'loop-*.sha256' | wc -l)" -eq 4
           cat *.sha256 | sort > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
-          rm -f loop-*.sha256
+          rm -f loop-*.sha256 install.sh.sha256 SKILL.md.sha256
       - name: Attach binaries to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -94,5 +96,6 @@ jobs:
             [Setup and permissions](https://github.com/mattsegura/loop/blob/${{ github.ref_name }}/README.md) · [Changes](https://github.com/mattsegura/loop/blob/${{ github.ref_name }}/CHANGELOG.md)
           files: |
             artifacts/install.sh
+            artifacts/SKILL.md
             artifacts/loop-*
             artifacts/SHA256SUMS.txt
