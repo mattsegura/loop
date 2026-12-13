@@ -568,7 +568,7 @@ async fn handle_incoming_peer_stream(
                         PeerStatus::Pending
                     };
                     // Keep our existing locally pinned label if already enrolled so a remote peer
-                    // cannot rename itself to collide with another peer or a `.loop.json` allowlist.
+                    // cannot rename itself to collide with another peer.
                     let final_name = existing
                         .as_ref()
                         .map(|p| p.name.clone())

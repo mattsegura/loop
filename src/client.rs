@@ -112,8 +112,6 @@ pub async fn start_daemon_background(
     }
 
     ensure_private_dir(data_dir)?;
-    // macOS may return a loop-ui or loop-mcp symlink. Start the daemon under the Core
-    // executable's name so its "up" command is not interpreted as an adapter option.
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .context("Cannot locate current loop executable")?;
