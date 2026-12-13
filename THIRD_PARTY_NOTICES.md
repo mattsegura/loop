@@ -16,6 +16,13 @@ See [Cargo.toml](Cargo.toml) and [Cargo.lock](Cargo.lock) for exact pinned versi
 - **getrandom** — MIT / Apache-2.0 — OS CSPRNG entropy
 - **anyhow** — MIT / Apache-2.0 — error handling
 
+## Documentation Assets
+
+The pictures in [`assets/readme/`](assets/readme/) include:
+
+- **Lucide icons** — ISC License (Lucide Contributors; portions from Feather, MIT, Cole Bemis) — <https://lucide.dev/license>
+- **Claude and Codex logos** — trademarks of Anthropic and OpenAI, shown only to name the agents that Loop works with
+
 ## Loop Brand and Trademarks
 
 The "Loop" name, `useloop.sh`, Loop's logos and icons, and marketing assets are trademarks and proprietary brand assets of Matthew Segura. They are **not** covered by the `AGPL-3.0-only` license (see [NOTICE](NOTICE)). Forks and modified distributions must use a distinct name and logo and must not imply affiliation with Loop or `useloop.sh`.

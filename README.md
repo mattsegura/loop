@@ -10,6 +10,10 @@
 
 Loop is a minimal, extensible agent network that you can make your own.
 
+<p align="center">
+  <img src="assets/readme/hero.png" width="100%" alt="Your agents, on every computer. Loop links your computers, even when they are far apart. A map shows Loop linking three computers: laptop runs the Claude and Codex agents, studio shares only git, ollama and files, and gpu-box is offline until it starts Loop again." />
+</p>
+
 Expose what is already installed on your computers — CLI commands, stdio MCP servers, or local TCP/Unix ports — across any NAT over [`iroh`](https://iroh.computer) QUIC. One standalone pure-Rust binary. Zero Node.js.
 
 Loop ships with barebones primitives and intentionally skips pre-built integrations, starter tools, and unrestricted agent trust. Plug in whatever you already run, or install Loop directly as an MCP plugin in Codex, Claude Code, or any MCP client.
@@ -19,14 +23,14 @@ Use Loop from the CLI, automate it in `--json` mode with `loop schema`, link you
 ## How it works
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/how-it-works-light.svg" />
-    <img alt="How Loop works" src="assets/how-it-works-dark.svg" width="880" />
-  </picture>
+  <img src="assets/readme/how-it-works.png" width="100%" alt="How it works in three steps. 1: Claude on your laptop asks to run git status on studio. 2: Loop checks your list; git is allowed and everything else is locked. 3: studio runs git and the answer goes back to Claude. Access is locked until you share it, can run out, is encrypted end to end, and can be stopped at any time." />
 </p>
 
 ## Getting started
+
+<p align="center">
+  <img src="assets/readme/get-started.png" width="100%" alt="Three steps to link your computers. 1: install Loop on every computer and start it with loop up --name studio. 2: on laptop run loop network create and loop network invite studio, then on studio run loop network join with the ticket. 3: on studio run loop expose cmd git -- git, and laptop can now run loop run studio/git -- status." />
+</p>
 
 Install the `loop` binary and agent skill (macOS and Linux, `arm64` and `x64`):
 
@@ -107,11 +111,7 @@ loop agents add assistant --only git,studio/fs --ttl 1h
 ## Connect machines
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/connect-modes-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/connect-modes-light.svg" />
-    <img alt="Two ways to connect: My Loop for your own devices, or 1-to-1 sharing behind a locked gate" src="assets/connect-modes-dark.svg" width="880" />
-  </picture>
+  <img src="assets/readme/connect.png" width="100%" alt="Two ways to connect. My Loop is for computers you own: only computers you add can join, each one can use what the others share, and they stay linked when your main computer is off. 1-to-1 sharing is for a friend: they get only the tools you pick, such as git for 1 hour, while files and shell stay locked, and you can take access back at any time." />
 </p>
 
 ### Personal device network (My Loop)
@@ -150,6 +150,10 @@ loop revoke guest
 ```
 
 ## Primitives
+
+<p align="center">
+  <img src="assets/readme/primitives.png" width="100%" alt="Five kinds of things you can share. cmd runs a command, like git status. pipe talks to a program that stays open, like an MCP server. tcp opens a local app port, like ollama on port 11434. unix uses a socket, like docker.sock. shell is a full terminal, for trusted computers only." />
+</p>
 
 Loop exposes five primitives and nothing else:
 
