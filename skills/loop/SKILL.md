@@ -11,6 +11,7 @@ Standalone pure-Rust CLI (`loop`) for encrypted peer-to-peer pipes across NAT (`
 
 ```sh
 curl -fsSL https://useloop.sh/install | sh   # macOS & Linux (arm64/x64) -> ~/.local/bin/loop
+loop login                                   # sign in to your Loop account (--disconnect to unlink)
 loop up --name <name>                        # start daemon (--foreground, --no-relay, --relay-url <url>)
 loop status                                  # endpoint ID, relay, peers, targets
 loop doctor [peer[/target]]                  # diagnose connectivity or access issues

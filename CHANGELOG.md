@@ -2,6 +2,13 @@
 
 Every release of Loop Core.
 
+## v5.0.1 · Single CLI install, bundled agent skill, and self-contained `loop login`
+
+_2026-12-12_
+
+- **Removed `loop-cloud` from `PATH`:** `install.sh` now installs only the single `loop` binary and the `loop` agent skill (`~/.agents/skills/loop/SKILL.md`, linked for detected coding agents), and automatically cleans up any legacy `loop-cloud` shim on `PATH`.
+- **Self-contained `loop login`:** `loop login` runs its private sign-in helper directly from `~/.loop/app/current/` and sets it up on demand if not yet installed, without exposing a second `loop-cloud` CLI.
+
 ## v5.0.0 · Slimmed pure-Rust Loop Core and full-access personal networks
 
 _2026-12-12_
