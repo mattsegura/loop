@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 260" width="880" height="260" role="img" aria-label="How Loop works: Your AI connects through Loop's private encrypted tunnel to only the tools you allow on your other computers.">
+  <defs>
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#97c6ff"/>
+    </marker>
+    <style>
+      .label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; fill: #8b949e; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 16px; font-weight: 600; fill: #f0f6fc; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; fill: #8b949e; }
+      .quote { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #c9d1d9; }
+      .pill { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 600; fill: #97c6ff; }
+    </style>
+  </defs>
+
+  <!-- Left card: Your AI -->
+  <rect x="20" y="50" width="212" height="160" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text x="126" y="82" text-anchor="middle" class="label">YOUR AI</text>
+  <text x="126" y="109" text-anchor="middle" class="title">Claude, Codex, or CLI</text>
+  <rect x="38" y="128" width="176" height="58" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="126" y="152" text-anchor="middle" class="quote">"Run a tool on my</text>
+  <text x="126" y="171" text-anchor="middle" class="quote">other computer"</text>
+
+  <!-- Arrow 1 -->
+  <line x1="234" y1="130" x2="310" y2="130" stroke="#97c6ff" stroke-width="2" marker-end="url(#arrow-dark)"/>
+
+  <!-- Center card: Loop -->
+  <rect x="318" y="34" width="234" height="192" rx="16" fill="#122036" stroke="#97c6ff" stroke-width="1.75"/>
+  <g fill="#97c6ff" transform="translate(405 78) scale(0.0046 -0.0046)">
+    <path d="M9515 5853 c-557 -61 -968 -218 -1476 -565 -309 -211 -580 -465 -934 -878 -145 -168 -354 -430 -503 -627 -67 -90 -126 -163 -130 -162 -4 0 -81 91 -172 201 -418 509 -838 964 -1099 1190 -515 447 -1083 705 -1719 783 -636 77 -1259 20 -1760 -161 -755 -273 -1331 -898 -1577 -1710 -155 -512 -184 -1184 -75 -1734 84 -422 251 -805 493 -1129 455 -609 1040 -951 1782 -1041 150 -18 430 -23 582 -11 543 43 968 205 1543 586 200 133 320 226 585 454 192 164 628 556 812 728 68 63 134 124 149 135 31 25 4 49 215 -192 469 -533 963 -971 1379 -1220 142 -86 418 -219 568 -274 240 -89 502 -150 767 -177 238 -24 700 -3 990 46 771 129 1430 496 1934 1080 518 599 775 1347 747 2170 -18 537 -151 982 -416 1388 -423 650 -1004 990 -1880 1104 -111 14 -713 27 -805 16z m-6730 -618 c286 -19 629 -139 885 -310 312 -209 630 -545 900 -950 29 -44 292 -417 583 -829 507 -715 530 -749 516 -771 -23 -38 -183 -227 -293 -348 -379 -413 -812 -773 -1226 -1020 -566 -337 -1152 -457 -1685 -347 -276 57 -554 191 -787 378 -100 81 -262 244 -344 346 -234 289 -393 649 -458 1031 -41 243 -46 620 -11 915 80 676 334 1187 775 1555 252 210 534 330 830 355 93 7 129 7 315 -5z m7045 5 c459 -30 810 -184 1134 -499 364 -355 556 -759 637 -1341 20 -141 17 -617 -4 -795 -78 -638 -287 -1109 -656 -1475 -183 -181 -358 -293 -571 -364 -476 -159 -1110 -57 -1667 269 -256 151 -505 338 -682 514 -103 103 -724 867 -975 1199 -142 189 -266 371 -266 391 1 19 181 267 324 446 184 231 296 356 501 560 681 681 1343 1050 1963 1094 59 5 109 9 112 9 3 1 70 -3 150 -8z"/>
+  </g>
+  <text x="435" y="109" text-anchor="middle" class="title">Loop</text>
+  <text x="435" y="135" text-anchor="middle" class="sub">Private encrypted tunnel</text>
+  <text x="435" y="156" text-anchor="middle" class="sub">Works across any Wi-Fi</text>
+  <rect x="355" y="175" width="160" height="30" rx="15" fill="#0d1117" stroke="#97c6ff" stroke-width="1"/>
+  <text x="435" y="194" text-anchor="middle" class="pill">Only what you allow</text>
+
+  <!-- Curved arrows to right cards -->
+  <path d="M 552 130 C 588 130, 588 76, 624 76" fill="none" stroke="#97c6ff" stroke-width="2" marker-end="url(#arrow-dark)"/>
+  <path d="M 552 130 C 588 130, 588 184, 624 184" fill="none" stroke="#97c6ff" stroke-width="2" marker-end="url(#arrow-dark)"/>
+
+  <!-- Right card 1 -->
+  <rect x="632" y="26" width="228" height="98" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text x="746" y="54" text-anchor="middle" class="label">HOME COMPUTER</text>
+  <text x="746" y="81" text-anchor="middle" class="title">Commands &amp; Files</text>
+  <text x="746" y="104" text-anchor="middle" class="sub">Git, scripts, installed CLIs</text>
+
+  <!-- Right card 2 -->
+  <rect x="632" y="136" width="228" height="98" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text x="746" y="164" text-anchor="middle" class="label">WORK / SERVER</text>
+  <text x="746" y="191" text-anchor="middle" class="title">Tools &amp; Local Ports</text>
+  <text x="746" y="214" text-anchor="middle" class="sub">MCP servers, Ollama, APIs</text>
+</svg>

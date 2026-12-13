@@ -10,7 +10,7 @@
 
 Loop is a minimal, extensible agent network that you can make your own.
 
-Expose what is already installed on your computers — CLI commands, stdio MCP servers, A2A adapters, or local TCP/Unix ports — across any NAT over [`iroh`](https://iroh.computer) QUIC. One standalone pure-Rust binary. Zero Node.js.
+Expose what is already installed on your computers — CLI commands, stdio MCP servers, or local TCP/Unix ports — across any NAT over [`iroh`](https://iroh.computer) QUIC. One standalone pure-Rust binary. Zero Node.js.
 
 Loop ships with barebones primitives and intentionally skips pre-built integrations, starter tools, and unrestricted agent trust. Plug in whatever you already run, or install Loop directly as an MCP plugin in Codex, Claude Code, or any MCP client.
 
@@ -18,31 +18,13 @@ Use Loop from the CLI, automate it in `--json` mode with `loop schema`, link you
 
 ## How it works
 
-```mermaid
-flowchart LR
-    subgraph Clients["Your agents & CLI"]
-        A["Claude Code / Codex / MCP"]
-        C["CLI & Scripts"]
-    end
-
-    subgraph Core["Loop (single binary)"]
-        P["Scoped Agent Grants · loop mcp"]
-        Q["Encrypted P2P QUIC · iroh + Ed25519"]
-    end
-
-    subgraph Hosts["Your machines (any NAT)"]
-        T1["cmd · git, scripts, CLIs"]
-        T2["pipe --mcp · MCP, A2A, CUA"]
-        T3["tcp / unix · Ollama, APIs, sockets"]
-    end
-
-    A -->|"stdio MCP"| P
-    P --> Q
-    C -->|"run / pipe / tunnel"| Q
-    Q -->|"default-deny check"| T1
-    Q -->|"default-deny check"| T2
-    Q -->|"default-deny check"| T3
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/how-it-works-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/how-it-works-light.svg" />
+    <img alt="How Loop works" src="assets/how-it-works-dark.svg" width="880" />
+  </picture>
+</p>
 
 ## Getting started
 
@@ -115,19 +97,13 @@ Any other MCP client can connect directly via stdio:
 
 ## Connect machines
 
-```mermaid
-flowchart LR
-    subgraph MyLoop["My Loop (your own devices)"]
-        L["Laptop (Owner)"] <-->|"direct P2P"| S["Studio"]
-        S <-->|"direct P2P"| G["GPU Server"]
-        L <-->|"direct P2P"| G
-    end
-
-    subgraph Wall["1-to-1 Pairing (outside peer)"]
-        Guest["Guest"] -->|"loop join (outbound only)"| Gate["Default-Deny Wall"]
-        Gate -->|"only explicit loop allow"| Tool["Approved Tool"]
-    end
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/connect-modes-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/connect-modes-light.svg" />
+    <img alt="Two ways to connect: My Loop for your own devices, or 1-to-1 sharing behind a locked gate" src="assets/connect-modes-dark.svg" width="880" />
+  </picture>
+</p>
 
 ### Personal device network (My Loop)
 
