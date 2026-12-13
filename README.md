@@ -1,57 +1,28 @@
 # Loop
 
-**One encrypted peer-to-peer capability pipe. Plug in anything.**
+Loop is a minimal, encrypted peer-to-peer network layer for agents and machines.
 
-Loop Core is a single standalone pure-Rust binary powered by [`iroh`](https://iroh.computer) QUIC. Zero Node.js. Zero accounts. Zero pre-written integrations baked into the core.
+Expose what is already installed on your computers — CLI commands, stdio MCP servers, A2A adapters, or local TCP/Unix ports — across any NAT over [`iroh`](https://iroh.computer) QUIC. One standalone pure-Rust binary. Zero Node.js.
 
-Connect laptops, workstations, GPU servers, and containers across any NAT with:
-- **Cryptographic peer identity & directional trust:** local `0600` Ed25519 keypair (`device.key`), single-use `loop1_` invite tickets, directional trust (`loop join` enables outbound calls without exposing your local targets back), and instant peer revocation (closing sockets and cancelling running commands).
-- **Personal device networks (`loop network`):** Add only your own trusted devices into one Loop — they discover each other directly and get full access to every exposed target automatically.
-- **Walled 1-to-1 pairing (`loop invite` / `loop join`):** Connect to someone else or an untrusted peer behind a default-deny wall — they can't use anything until you explicitly `expose` and `allow` it.
-- **Five exposure primitives:** expose specific commands (`loop expose cmd`), long-lived stdio streams (`loop expose pipe`), local TCP/Unix ports (`loop expose tcp|unix`), or open command execution (`loop expose shell`).
+Loop ships with barebones primitives and intentionally skips pre-built integrations, starter tools, and unrestricted agent trust. Plug in whatever you already run, or install Loop directly as an MCP plugin in Codex, Claude Code, or any MCP client.
 
-> Looking for the managed web dashboard, OAuth 2.1 MCP gateway, encrypted Vault, Guard PIN approvals, Profiles, Skills, or hosted Memory? Those live separately in **Loop Cloud** ([useloop.sh](https://useloop.sh)).
+Use Loop from the CLI, automate it in `--json` mode with `loop schema`, link your own machines in a personal network, share scoped tools 1-to-1 behind a default-deny wall, or sign in with Loop OAuth.
 
-## Install
+## Getting started
 
-Supports **macOS** and **Linux** (`arm64` and `x64`). Installs the single `loop` CLI binary and agent skill:
+Install the `loop` binary and agent skill (macOS and Linux, `arm64` and `x64`):
 
 ```sh
 curl -fsSL https://useloop.sh/install | sh
 ```
 
-The [installer](install.sh) selects the current ARM64 or x64 release, checks its SHA-256 digest, installs `loop` into `~/.local/bin`, and installs the `loop` agent skill into `~/.agents/skills/loop/SKILL.md` (linked for detected coding agents; set `LOOP_NO_SKILL=1` to skip).
-
-- **Update anytime:** Run `loop update` to fetch the latest verified release and refresh the agent skill.
-- **Sign in (optional):** Run `loop login` to sign in and connect this computer to your Loop (`loop login --disconnect` to stop). Local pairing and personal networks work without an account.
-
-You can also [download a binary](https://github.com/mattsegura/loop/releases/latest) or use Homebrew on macOS and Linux:
+Or install with Homebrew:
 
 ```sh
 brew install mattsegura/tap/loop
 ```
 
-### Update Loop
-
-Run `loop update` to install the latest stable release. Use `loop update --check` to check first, or `loop --json update --check` in automation. Older versions without the command can rerun the installer above once a release with the updater is available. Homebrew users should run `brew upgrade mattsegura/tap/loop`.
-
-The updater checks the GitHub release asset’s SHA-256 digest and replaces the executable in place. It skips downgrades, leaves running daemons alone and only refreshes the bundled skill if it still matches the installed version. Set `LOOP_BIN_DIR` for a custom standalone install. Restart a running daemon with `loop down && loop up` when it’s safe to interrupt connections.
-
-### Use Loop from an agent
-
-For the installable agent plugin (one-click Loop OAuth + local P2P MCP for Codex, Claude Code, and other MCP clients), use the separate **Agent Connect** package. Mark MCP pipes with `--mcp` when exposing them via Loop Core.
-
-```sh
-loop schema                         # JSON command catalog
-loop run --help
-loop --json inventory
-loop --json search git
-loop --json inspect studio/git      # use the exact target from search
-loop --json run --dry-run studio/git -- status
-loop --json run --no-input --timeout 30 --operation-id job-42 studio/git -- status
-```
-
-A dry run previews the parsed arguments offline. It cannot verify permissions or reachability. Put program arguments after `--`. A client timeout stops waiting and leaves the outcome uncertain. An operation ID reserves one attempt in the local Loop data directory, even if the attempt fails. Reusing it blocks another execution without replaying output. Check the original outcome before choosing a new ID.
+Update in place anytime with `loop update` (or `brew upgrade mattsegura/tap/loop`).
 
 <details>
 <summary>Build from source with stable Rust</summary>
@@ -66,88 +37,118 @@ cp target/release/loop "$HOME/.local/bin/"
 
 </details>
 
-## Personal device network (Your Loop)
+## Use as an agent plugin
 
-Add only your own trusted devices. The owner signs the device list and controls enrollment. Once enrolled, members discover each other directly and get **full access** to all exposed targets (even while the owner is offline).
+Once `loop` is installed, load this repo directly as a native plugin in Codex or Claude Code (no separate package or build step needed):
 
 ```sh
-# Laptop (owner)
-loop up --name laptop
-loop network create
-loop network invite tv
-loop network invite agent
+# Codex
+codex plugin marketplace add "$PWD"
+codex plugin add loop@loop
 
-# TV stand-in (a supported Mac or Linux machine)
-loop up --name tv
-loop network join <private-tv-ticket>
-loop expose cmd mute --no-args -- /bin/echo muted
-
-# Independent agent machine
-loop up --name agent
-loop network join <private-agent-ticket>
-loop map
-loop run tv/mute
+# Claude Code
+claude --plugin-dir "$PWD"
 ```
 
-- Each private ticket works once for one hour. Give it only to your own devices.
-- Network members get full access to every exposed target on each device by default. To narrow a device to specific targets, run `loop network share mute,volume` (or `loop network unshare` to stop sharing from that device); run `loop network share --all` to restore full access.
-- Separate individual `loop allow` overrides stay independent of network policy. Inspect peers and grants with `loop peers`.
-- Run `loop network remove <peer>` on the owner to revoke that device across the network, including individual grants.
-
-## Quick Start (1-to-1 pairing)
-
-### 1. Start the daemon and expose targets on Machine A
+Expose what you want to share, sign in with Loop OAuth, and grant an agent only the exact tools you choose:
 
 ```sh
-loop up --name workstation
+loop up --name studio
 loop expose cmd git --allow-subcmds status,diff,log -- git
-loop expose pipe fs-mcp --mcp -- npx -y @modelcontextprotocol/server-filesystem /data
-loop expose tcp ollama :11434
-loop expose list
-loop invite
+loop expose pipe fs --mcp -- npx -y @modelcontextprotocol/server-filesystem /data
+
+# Pure-Rust OAuth 2.1 sign-in (or --device on headless machines) + scoped agent grants
+loop login
+
+# Or grant tools directly without an account
+loop agents add assistant --only git,studio/fs --ttl 1h
 ```
 
-### 2. Join from Machine B
-
-```sh
-loop join <loop1_ticket> --name laptop
-```
-
-### 3. Approve Machine B on Machine A
-
-```sh
-loop peers
-# Scoped whitelist access:
-loop allow laptop --only git,fs-mcp,ollama
-
-# Or trusted full-access mode (required for `loop expose shell`):
-loop expose shell
-loop allow laptop --all
-```
-
-### 4. Discover, run commands, pipe stdio, or tunnel ports
-
-```sh
-loop map
-loop doctor workstation/git
-loop run workstation/git -- status
-loop pipe workstation/fs-mcp                                # raw stdio stream (no cap/timeout)
-loop tunnel workstation/ollama --listen 127.0.0.1:11434
-```
-
-### 5. Bridge a remote stdio MCP server
-
-Bridge any remote stdio MCP server directly with `loop pipe`:
+Any other MCP client can connect directly via stdio:
 
 ```json
 {
   "mcpServers": {
-    "fs": {
+    "loop": {
       "command": "loop",
-      "args": ["pipe", "workstation/fs-mcp"]
+      "args": ["mcp"]
     }
   }
 }
+```
+
+## Connect machines
+
+### Personal device network (My Loop)
+
+For your own trusted devices. The owner signs the device list; once enrolled, machines discover each other directly even while the owner is offline.
+
+```sh
+# Owner machine
+loop up --name laptop
+loop network create
+loop network invite studio
+
+# Second machine you own
+loop up --name studio
+loop network join <loopnet1_ticket>
+loop map
+```
+
+Narrow what a machine shares with `loop network share <t1,t2>` or `loop network unshare`; restore full sharing with `loop network share --all`. Revoke a device across the network with `loop network remove <peer>`.
+
+### 1-to-1 pairing (default-deny wall)
+
+For someone else or an untrusted peer. `loop join` is directional — it enables outbound calls without exposing local tools back.
+
+```sh
+# Host
+loop invite [--auto-allow --only git --grant-ttl 1h]
+
+# Guest
+loop join <loop1_ticket> --name guest
+
+# Host approves explicit targets
+loop peers
+loop allow guest --only git --ttl 1h
+loop revoke guest
+```
+
+## Primitives
+
+Loop exposes five primitives and nothing else:
+
+| Primitive | Expose on host | Use from peer |
+| --- | --- | --- |
+| `cmd` | `loop expose cmd <name> [--allow-subcmds a,b] [--no-args] -- <prog> [args...]` | `loop run [--pty] <peer>/<name> -- <args...>` |
+| `pipe` | `loop expose pipe <name> [--mcp] -- <prog> [args...]` | `loop pipe <peer>/<name>` |
+| `tcp` | `loop expose tcp <name> <:port\|host:port>` | `loop tunnel <peer>/<name> --listen 127.0.0.1:<port>` |
+| `unix` | `loop expose unix <name> </abs/path.sock>` | `loop tunnel <peer>/<name> --listen 127.0.0.1:<port>` |
+| `shell` | `loop expose shell [name]` | `loop run <peer>/shell -- <prog> [args...]` |
+
+## MCP tools
+
+When invoked via `loop mcp [--agent <name>]`, Loop exposes seven tools backed by endpoint-pinned, scoped grants (unrestricted agent trust and shell access are never exposed over MCP):
+
+| Tool | Purpose |
+| --- | --- |
+| `connection_status` | Check Loop OAuth sign-in, daemon status, and agent authorization |
+| `list_computers` | List computers in My Loop and Shared with me |
+| `list_access` | Inspect this agent's active grants and expiration |
+| `check_connection` | Check reachability and approval state for a computer |
+| `find_actions` | Search authorized commands and MCP servers |
+| `get_action` | Inspect arguments or list tools exposed by an authorized MCP server |
+| `run_action` | Run an authorized command or MCP tool (supports `operationId` deduplication) |
+
+## Automation & CLI discovery
+
+```sh
+loop schema                         # JSON command catalog
+loop --json inventory
+loop --json search git
+loop --json inspect studio/git
+loop --json run --dry-run studio/git -- status
+loop --json run --no-input --timeout 30 --operation-id job-42 studio/git -- status
 ```
 
 ## License

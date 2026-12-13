@@ -17,6 +17,10 @@ use loop_pipe::protocol::{DaemonData, DaemonRequest};
 use loop_pipe::state::{parse_duration_secs, DEFAULT_CMD_TIMEOUT_SECS};
 
 mod agent;
+mod auth;
+mod mcp;
+mod profiles;
+mod setup;
 mod update;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,8 +36,15 @@ Usage:
   loop schema [command] [subcommand]
   loop version
   loop update [--check]
-  loop login [--agents muse,codex] [--no-open]
+  loop login [--agents codex,claude] [--only <tools>] [--ttl <dur>] [--origin <url>] [--device] [--no-open]
   loop login --disconnect
+  loop logout
+  loop setup [--check | --no-relay]
+  loop mcp [--agent <name>]
+  loop agents list
+  loop agents config <name>
+  loop agents add <name> --only <tool,computer/tool> [--ttl <dur>]
+  loop agents revoke <name>
 
   loop up [--name <label>] [--foreground] [--relay-url <url>] [--no-relay]
   loop down
@@ -448,6 +459,10 @@ async fn run_cli() -> Result<i32> {
         "update" => update::run(&args, json),
         "doctor" => handle_doctor(&data_dir, &args, json).await,
         "login" => handle_login(&data_dir, &args, json).await,
+        "logout" => auth::cmd_logout(&data_dir, &args, json).await,
+        "agents" => profiles::command(&data_dir, &args, json).await,
+        "setup" => setup::wizard(&data_dir, &args, json).await,
+        "mcp" => mcp::serve(&data_dir, &args, json).await,
         "up" => {
             let mut name: Option<String> = None;
             let mut foreground = false;
@@ -1547,31 +1562,16 @@ async fn handle_expose(data_dir: &Path, json: bool, args: &[String]) -> Result<i
 }
 
 async fn handle_login(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {
-    if args
-        .first()
-        .is_some_and(|s| matches!(s.as_str(), "--help" | "-h"))
-    {
-        println!(
-            "Usage:\n  loop login [--agents muse,codex] [--no-open]\n  loop login --disconnect\n\nUse --dir DIR to select a device."
-        );
-        return Ok(0);
-    }
-    if json {
-        return Err(anyhow!(
-            "Sign-in requires interactive output. Run loop login without --json."
-        ));
-    }
-    let disconnect = args.len() == 1 && args[0] == "--disconnect";
-    if !disconnect {
-        let relay = env_relay_url();
-        start_daemon_background(data_dir, None, relay.as_deref(), false).await?;
-    }
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .context("Cannot locate current loop executable")?;
-    let dir = std::path::absolute(data_dir)?;
-
     if let Some(custom_cli) = std::env::var_os("LOOP_ACCOUNT_CLI").filter(|v| !v.is_empty()) {
+        let disconnect = args.len() == 1 && args[0] == "--disconnect";
+        if !disconnect {
+            let relay = env_relay_url();
+            start_daemon_background(data_dir, None, relay.as_deref(), false).await?;
+        }
+        let exe = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .context("Cannot locate current loop executable")?;
+        let dir = std::path::absolute(data_dir)?;
         let status = std::process::Command::new(custom_cli)
             .arg("login")
             .args(args)
@@ -1582,125 +1582,11 @@ async fn handle_login(data_dir: &Path, args: &[String], json: bool) -> Result<i3
         return Ok(status.code().unwrap_or(1));
     }
 
-    let helper = match private_login_helper_path() {
-        Some(path) => path,
-        None if disconnect => {
-            println!("Not signed in on this computer.");
-            return Ok(0);
-        }
-        None => bootstrap_private_login_helper()?,
-    };
-
-    let status = std::process::Command::new("node")
-        .arg(&helper)
-        .arg("login")
-        .args(args)
-        .env("LOOP_LOGIN_BINARY", &exe)
-        .env("LOOP_LOGIN_DIR", &dir)
-        .status()
-        .context(
-            "loop login requires Node.js 22.13+ (local P2P pairing works without Node.js via loop network or loop join).",
-        )?;
-    Ok(status.code().unwrap_or(1))
-}
-
-fn private_login_helper_path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOOP_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".loop")))?;
-    let scripts = base.join("app").join("current").join("scripts");
-    for name in ["loop.mjs", "loop-cli.mjs"] {
-        let candidate = scripts.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn bootstrap_private_login_helper() -> Result<PathBuf> {
-    let node_ok = std::process::Command::new("node")
-        .args([
-            "-e",
-            "const [a,b]=process.versions.node.split('.').map(Number);process.exit(a>22||(a===22&&b>=13)?0:1);",
-        ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !node_ok {
-        return Err(anyhow!(
-            "loop login requires Node.js 22.13+ (local P2P pairing works without Node.js via loop network or loop join)."
-        ));
+    if args.len() == 1 && args[0] == "--disconnect" {
+        return auth::cmd_logout(data_dir, &[], json).await;
     }
 
-    let origin = std::env::var("LOOP_ORIGIN")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://useloop.sh".to_string());
-    let is_https = origin.starts_with("https://");
-    let is_loopback_http =
-        origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost");
-    if (!is_https && !is_loopback_http)
-        || origin.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(anyhow!(
-            "Invalid LOOP_ORIGIN \"{origin}\" (expected https:// or loopback http://)."
-        ));
-    }
-
-    let mut rand_bytes = [0u8; 8];
-    getrandom::fill(&mut rand_bytes).context("Failed to generate temp dir name")?;
-    let suffix: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp_dir = std::env::temp_dir().join(format!("loop-login-setup-{suffix}"));
-    loop_pipe::sys::ensure_private_dir(&tmp_dir)
-        .context("Failed to create temporary setup directory")?;
-    let _guard = TempDirGuard(tmp_dir.clone());
-    let script_path = tmp_dir.join("install.sh");
-    // Direct any legacy shim into the temp dir so `loop-cloud` is never placed on PATH.
-    let scratch_bin = tmp_dir.join("bin");
-    loop_pipe::sys::ensure_private_dir(&scratch_bin)?;
-
-    eprintln!("Setting up Loop sign-in helper (one-time)...");
-    let mut curl = std::process::Command::new("curl");
-    if is_https {
-        curl.args(["--proto", "=https", "--tlsv1.2"]);
-    }
-    let dl = curl
-        .args(["-fsSL", &format!("{origin}/install.sh"), "-o"])
-        .arg(&script_path)
-        .status()
-        .context("Failed to run curl to download sign-in helper")?;
-    if !dl.success() {
-        return Err(anyhow!(
-            "Failed to download sign-in helper from {origin}/install.sh."
-        ));
-    }
-
-    let setup = std::process::Command::new("sh")
-        .arg(&script_path)
-        .env("LOOP_ORIGIN", &origin)
-        .env("LOOP_BIN_DIR", &scratch_bin)
-        .env("LOOP_COMPANION_ONLY", "1")
-        .status()
-        .context("Failed to install sign-in helper")?;
-    if !setup.success() {
-        return Err(anyhow!(
-            "Failed to set up Loop sign-in helper. Local P2P pairing still works via loop network or loop join."
-        ));
-    }
-
-    private_login_helper_path().ok_or_else(|| {
-        anyhow!("Sign-in helper finished installing, but ~/.loop/app/current/scripts/loop.mjs was not found.")
-    })
+    auth::cmd_login(data_dir, args, json).await
 }
 
 async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {

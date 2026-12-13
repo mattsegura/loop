@@ -1,0 +1,13 @@
+{
+  "name": "loop",
+  "owner": {
+    "name": "Matthew Segura"
+  },
+  "plugins": [
+    {
+      "name": "loop",
+      "source": "./",
+      "description": "Minimal peer-to-peer network layer for agents and machines."
+    }
+  ]
+}

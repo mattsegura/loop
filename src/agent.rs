@@ -17,7 +17,7 @@ fn schema(topic: &[&str]) -> Result<Value> {
             continue;
         }
         let key = match name {
-            "network" | "expose" => format!("{name} {}", words.next().unwrap()),
+            "network" | "expose" | "agents" => format!("{name} {}", words.next().unwrap()),
             _ => name.to_owned(),
         };
         if topic.is_empty() || key == topic.join(" ") || (topic.len() == 1 && name == topic[0]) {
@@ -85,7 +85,7 @@ pub fn help(args: &[String], json_mode: bool) -> Result<bool> {
             let Some(i) = words.iter().position(|w| matches!(*w, "-h" | "--help")) else {
                 return Ok(false);
             };
-            let n = if matches!(words[0], "network" | "expose") && i > 1 {
+            let n = if matches!(words[0], "network" | "expose" | "agents") && i > 1 {
                 2
             } else {
                 1

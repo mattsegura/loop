@@ -1,0 +1,24 @@
+{
+  "name": "loop",
+  "version": "5.0.1",
+  "description": "Minimal peer-to-peer network layer for agents and machines. Expose installed commands, stdio MCP servers, and local ports over encrypted QUIC.",
+  "author": {
+    "name": "Matthew Segura"
+  },
+  "homepage": "https://useloop.sh",
+  "license": "AGPL-3.0-only",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Loop",
+    "shortDescription": "Minimal agentic network layer",
+    "longDescription": "Connect your machines and agents over encrypted peer-to-peer QUIC. Expose what is already installed — commands, stdio MCP servers, and local ports — behind explicit per-tool grants.",
+    "developerName": "Matthew Segura",
+    "category": "Developer Tools",
+    "defaultPrompt": [
+      "Check my Loop connection status.",
+      "Which computers and tools can I use?",
+      "Find available actions across my Loop."
+    ]
+  }
+}

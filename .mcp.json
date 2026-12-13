@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "loop": {
+      "type": "stdio",
+      "command": "loop",
+      "args": ["mcp"]
+    }
+  }
+}
