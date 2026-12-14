@@ -25,11 +25,11 @@ async fn network(dir: &Path, action: Action) -> Result<Data> {
 }
 async fn choose(dir: &Path) -> Result<Vec<String>> {
     let Data::Targets(t) = rpc_call(dir, &Req::Targets).await? else {
-        bail!("Could not load tools")
+        bail!("Could not load your apps")
     };
     for item in t.targets.iter().filter(|t| t.kind == "pipe") {
         println!(
-            "  {} · Raw stream. Add --mcp when sharing this pipe if it runs an MCP server.",
+            "  {} · Data stream. Add --mcp when you share it if it is an MCP app.",
             item.name
         );
     }
@@ -43,35 +43,52 @@ async fn choose(dir: &Path) -> Result<Vec<String>> {
             "  {}  ·  {}",
             item.name,
             if item.kind == "mcp" {
-                "All tools on this server"
+                "MCP app"
+            } else if matches!(item.kind.as_str(), "tcp" | "unix") {
+                "Service on this computer"
             } else if item.allow_args {
-                "Command with arguments"
+                "Program with arguments"
             } else {
-                "Fixed command"
+                "Program"
             }
         );
         count += 1;
     }
     ensure!(
         count > 0,
-        "No tools exposed yet. Expose an installed command or MCP server with `loop expose`."
+        "Nothing added yet. Add a program, an MCP app, or a service on this computer with `loop add`."
     );
-    profiles::selected(dir, &ask("Which tools? Enter names separated by commas.")?).await
+    profiles::selected(dir, &ask("Which apps? Enter names separated by commas.")?).await
 }
 async fn agents(dir: &Path) -> Result<()> {
     profiles::command(dir, &[], false).await?;
-    let choice = ask("1  Select tools    2  Remove access    3  Show connection settings    Enter  Back")?;
+    let choice = ask(
+        "1  Limit an agent    2  Give an agent access to everything in your Loop    3  Block an agent    4  Show the settings for an agent    Enter  Back",
+    )?;
     if choice.is_empty() {
         return Ok(());
     }
-    let name = ask("Agent name (codex, claude, or assistant for the default server)")?;
+    if choice == "4" {
+        let name = ask("Agent name (Enter for the default `loop mcp`, or for example codex/claude)")?;
+        let cmd = if name.is_empty() {
+            vec!["config".into()]
+        } else {
+            profiles::validate(&name)?;
+            vec!["config".into(), name]
+        };
+        profiles::command(dir, &cmd, false).await?;
+        return Ok(());
+    }
+    let name = ask(
+        "Agent name (for example codex, claude, hosted, or assistant)",
+    )?;
     profiles::validate(&name)?;
     let cmd = match choice.as_str() {
         "1" => {
             let tools = profiles::available(dir).await?;
             ensure!(
                 !tools.is_empty(),
-                "No tools exposed yet. Expose an installed command or MCP server with `loop expose`."
+                "Nothing added yet. Add a program, an MCP app, or a service on this computer with `loop add`."
             );
             for g in &tools {
                 println!(
@@ -79,27 +96,42 @@ async fn agents(dir: &Path) -> Result<()> {
                     g.computer,
                     g.tool,
                     if g.kind == "mcp" {
-                        " · Entire MCP server"
+                        " · MCP app"
+                    } else if matches!(g.kind.as_str(), "tcp" | "unix") {
+                        " · Service"
                     } else {
                         ""
                     }
                 );
             }
-            let chosen = ask("Which tools? Enter computer/tool names separated by commas.")?;
-            let mut args = vec!["add".into(), name.clone(), "--only".into(), chosen];
-            let ttl = ask("Access duration (e.g. 1h, or Enter for until removed)")?;
+            let chosen = ask("Which actions? Enter computer/action names separated by commas.")?;
+            let mut args = vec![
+                "add".into(),
+                name.clone(),
+                "--only".into(),
+                chosen,
+                "--replace".into(),
+            ];
+            let ttl = ask("How long? (for example 1h, or Enter to keep it until you change it)")?;
             if !ttl.is_empty() {
                 args.extend(["--ttl".into(), ttl]);
             }
             args
         }
-        "2" => vec!["revoke".into(), name.clone()],
-        "3" => vec!["config".into(), name.clone()],
-        _ => bail!("Choose 1, 2 or 3."),
+        "2" => {
+            let mut args = vec!["allow".into(), name.clone()];
+            let ttl = ask("How long? (for example 1h, or Enter for no end)")?;
+            if !ttl.is_empty() {
+                args.extend(["--ttl".into(), ttl]);
+            }
+            args
+        }
+        "3" => vec!["revoke".into(), name.clone()],
+        _ => bail!("Choose 1, 2, 3, or 4."),
     };
     profiles::command(dir, &cmd, false).await?;
-    if choice == "1" {
-        println!("Ready to use. The matching plugin connects automatically. For other clients, use these settings.");
+    if matches!(choice.as_str(), "1" | "2") {
+        println!("Ready. Use these settings in your agent:");
         profiles::command(dir, &["config".into(), name], false).await?;
     }
     Ok(())
@@ -109,7 +141,6 @@ async fn share(dir: &Path) -> Result<()> {
         Ok(Data::Network(n)) => n,
         Err(e) if e.to_string().contains("loop network create") => {
             network(dir, Action::Create).await?;
-            network(dir, Action::Share { targets: vec![] }).await?;
             let Data::Network(n) = network(dir, Action::Status).await? else {
                 bail!("Cannot load My Loop")
             };
@@ -118,60 +149,35 @@ async fn share(dir: &Path) -> Result<()> {
         Err(e) => return Err(e),
         _ => bail!("Cannot load My Loop"),
     };
-    println!("This changes sharing with your computers. Separate grants and local agents keep their own access.");
+    println!(
+        "What other computers in your Loop can use here now: {}",
+        if n.full_access {
+            "In the loop (everything you add)".to_string()
+        } else if n.shared.is_empty() {
+            "Selected: nothing".to_string()
+        } else {
+            format!("Selected: {}", n.shared.join(", "))
+        }
+    );
+    println!("This changes what your own computers can use here. Access that you gave to single computers and agents does not change.");
     if !n.individual.is_empty() {
-        println!("Individual permissions for {}", n.individual.join(", "));
+        println!("Separate access for {}", n.individual.join(", "));
     }
     let change = match ask(
-        "1  Connect only    2  Selected tools    3  Full command access    Enter  Back",
+        "1  In the loop (everything you add)    2  Selected apps only    3  Nothing (stop sharing)    Enter  Back",
     )?
     .as_str()
     {
-        "1" => Action::Share { targets: vec![] },
+        "1" => Action::ShareAll,
         "2" => Action::Share {
             targets: choose(dir).await?,
         },
-        "3" => {
-            let Data::Peers(peers) = rpc_call(dir, &Req::Peers).await? else {
-                bail!("Cannot load grants")
-            };
-            ensure!(
-                !peers
-                    .peers
-                    .iter()
-                    .any(|p| p.full_access && p.grant_source.as_deref() == Some("individual")),
-                "Review individual full-access grants with loop peers before adding shell access."
-            );
-            let Data::Targets(t) = rpc_call(dir, &Req::Targets).await? else {
-                bail!("Cannot load tools")
-            };
-            println!("This lets computers in My Loop run arbitrary programs as your user and use all shared tools.");
-            ensure!(ask("Type FULL to enable.")? == "FULL", "No changes made.");
-            if !t.targets.iter().any(|t| t.kind == "shell") {
-                ensure!(
-                    !t.targets.iter().any(|t| t.name == "shell"),
-                    "A different tool is already named shell."
-                );
-                rpc_call(
-                    dir,
-                    &Req::ExposeShell {
-                        name: "shell".into(),
-                        cwd: None,
-                        timeout_secs: 300,
-                        description: "Run a program with full command access".into(),
-                        ttl_secs: None,
-                        ephemeral: false,
-                    },
-                )
-                .await?;
-            }
-            Action::ShareAll
-        }
+        "3" => Action::Share { targets: vec![] },
         "" => return Ok(()),
         _ => bail!("Choose 1, 2 or 3."),
     };
     network(dir, change).await?;
-    println!("Sharing updated for My Loop.");
+    println!("Access updated.");
     Ok(())
 }
 
@@ -179,7 +185,7 @@ async fn step(dir: &Path, choice: &str) -> Result<()> {
     match choice {
         "1" => {
             let name = ask(
-                "Name a computer you own and trust to create its invitation (Enter to cancel).",
+                "Name a computer that you own and trust, to make its invite code (Enter to cancel).",
             )?;
             if name.is_empty() {
                 return Ok(());
@@ -187,26 +193,32 @@ async fn step(dir: &Path, choice: &str) -> Result<()> {
             match network(dir, Action::Status).await {
                 Err(e) if e.to_string().contains("loop network create") => {
                     network(dir, Action::Create).await?;
-                    network(dir, Action::Share { targets: vec![] }).await?;
-                    println!("Created My Loop. Nothing is shared through the new group yet.");
+                    println!("Your Loop is ready. Your computers have full access to everything you add.");
                 }
                 Err(e) => return Err(e),
-                Ok(Data::Network(n)) if n.full_access => println!(
-                    "This computer shares every exposed tool, including any shell, with My Loop."
+                Ok(Data::Network(n)) if n.full_access => {
+                    println!("In the loop: your computers can use everything you add here.")
+                }
+                Ok(Data::Network(n)) => println!(
+                    "Your computers can use only: {}",
+                    if n.shared.is_empty() {
+                        "nothing".to_string()
+                    } else {
+                        n.shared.join(", ")
+                    }
                 ),
-                Ok(Data::Network(n)) => println!("Shared with My Loop: {}", n.shared.join(", ")),
-                _ => bail!("Could not read My Loop"),
+                _ => bail!("Could not read your computers"),
             }
             let Data::Invite(i) = network(dir, Action::Invite { name }).await? else {
-                bail!("Missing invitation")
+                bail!("Loop did not make an invite code")
             };
-            println!("On your other computer, open Loop setup and choose Accept an invitation. Paste this private one-use code within an hour.\n{}",i.ticket);
+            println!("On your other computer, run `loop setup` and choose Accept an invitation. Paste this private code within an hour. It works once.\n{}",i.ticket);
         }
         "2" => {
-            let ticket = ask("Only join a personal Loop you own. Paste the private invitation here, never in chat.")?;
+            let ticket = ask("Only join a Loop that you own. Paste the private invite code here, never in a chat.")?;
             if ticket.starts_with("loopnet1_") {
-                network(dir, Action::JoinPrivate { ticket }).await?;
-                println!("Connected. Choose Share with My Loop when ready. Existing individual grants are unchanged.");
+                network(dir, Action::Join { ticket }).await?;
+                println!("Joined your Loop (In the loop). Everything you add here is available to your other computers.");
             } else {
                 let Data::Join(j) = rpc_call(dir, &Req::Join { ticket, name: None }).await? else {
                     bail!("Could not join")
@@ -218,43 +230,43 @@ async fn step(dir: &Path, choice: &str) -> Result<()> {
         "4" => agents(dir).await?,
         "6" => {
             let tools = choose(dir).await?;
-            let ttl = ask("Create a private invitation for these tools. Enter a duration like 1h or 1d, or Enter to cancel.")?;
+            let ttl = ask("Make a private invite code for these apps. How long should access last? Enter a time like 1h or 1d, or Enter to cancel.")?;
             if ttl.is_empty() {
                 return Ok(());
             }
             let duration = parse_duration_secs(&ttl)?;
             println!(
-                "This invitation is for a new connection. It gives access to {} for {ttl}.",
+                "This invite code is for another computer. It gives access to {} for {ttl}.",
                 tools.join(", ")
             );
             let Data::Invite(i) = rpc_call(
                 dir,
                 &Req::Invite {
-                    ttl_hours: 1,
                     ttl_secs: Some(600),
                     max_uses: 1,
                     auto_allow: true,
                     only: Some(tools),
+                    all: false,
                     grant_ttl_secs: Some(duration),
                 },
             )
             .await?
             else {
-                bail!("Missing invite")
+                bail!("Loop did not make an invite code")
             };
             println!(
-                "Give this one-use code privately to the recipient. It expires in ten minutes.\n{}",
+                "Give this code privately to the person. It works once and expires in ten minutes.\n{}",
                 i.ticket
             );
         }
         "7" => {
             let Data::Peers(peers) = rpc_call(dir, &Req::Peers).await? else {
-                bail!("Cannot load grants")
+                bail!("Cannot load the list of computers")
             };
             let members = match network(dir, Action::Status).await {
                 Ok(Data::Network(n)) => n.members,
                 Err(e) if e.to_string().contains("loop network create") => Default::default(),
-                _ => bail!("Cannot check My Loop"),
+                _ => bail!("Cannot check your computers"),
             };
             let external: Vec<_> = peers
                 .peers
@@ -262,22 +274,22 @@ async fn step(dir: &Path, choice: &str) -> Result<()> {
                 .filter(|p| !members.contains_key(&p.device_id) && p.status.as_str() == "allowed")
                 .collect();
             for peer in &external {
-                println!(
-                    "  {} · {} · {}",
-                    peer.name,
-                    peer.device_id,
-                    peer.allow_targets
-                        .as_ref()
-                        .map(|v| v.join(", "))
-                        .unwrap_or_else(|| "All shared tools".into())
-                );
+                let scope = if peer.full_access {
+                    "In the loop (full access)".to_string()
+                } else {
+                    match peer.allow_targets.as_deref() {
+                        Some(v) if !v.is_empty() => format!("Selected: {}", v.join(", ")),
+                        _ => "Selected: nothing".to_string(),
+                    }
+                };
+                println!("  {} · {} · {}", peer.name, peer.device_id, scope);
             }
             if external.is_empty() {
-                println!("No outside access.");
+                println!("No computers with Selected access.");
                 return Ok(());
             }
             let id = ask(
-                "Enter a device ID to disconnect it and remove its access, or Enter to go back.",
+                "Enter a computer ID to remove its access, or Enter to go back.",
             )?;
             if id.is_empty() {
                 return Ok(());
@@ -285,7 +297,7 @@ async fn step(dir: &Path, choice: &str) -> Result<()> {
             let peer = external
                 .iter()
                 .find(|p| p.device_id == id)
-                .ok_or_else(|| anyhow::anyhow!("Choose a listed device."))?;
+                .ok_or_else(|| anyhow::anyhow!("Choose a computer from the list."))?;
             rpc_call(
                 dir,
                 &Req::Revoke {
@@ -302,11 +314,11 @@ async fn step(dir: &Path, choice: &str) -> Result<()> {
 
 pub async fn wizard(dir: &Path, args: &[String], json: bool) -> Result<i32> {
     if args == ["--check"] {
-        let upgrade = loop_pipe::state::NodeState::check_saved_state(dir)?;
+        loop_pipe::state::NodeState::check_saved_state(dir)?;
         if json {
-            crate::print_json(&serde_json::json!({"ok":true,"pairingImport":upgrade,"cloud":crate::auth::status_json(dir)}));
-        } else if upgrade {
-            println!("Saved pairings are compatible. First startup will make a private backup and leave tool sharing off.");
+            crate::print_json(
+                &serde_json::json!({"ok":true,"cloud":crate::auth::status_json(dir)}),
+            );
         } else {
             println!("Ready for setup.");
         }
@@ -323,31 +335,45 @@ pub async fn wizard(dir: &Path, args: &[String], json: bool) -> Result<i32> {
     );
     let st =
         start_daemon_background(dir, None, crate::env_relay_url().as_deref(), no_relay).await?;
-    ensure!(st.plugin_ready,"A previous Loop build is running. When safe, stop it with `loop down` and restart setup.");
+    ensure!(
+        st.plugin_ready,
+        "An older version of Loop is running. When it is safe, stop it with `loop down`, then run setup again."
+    );
     let signed_in = crate::auth::is_signed_in(dir);
     println!(
-        "Loop · {} · Online · OAuth {}",
+        "Loop · {} · Running · {}",
         st.name,
-        if signed_in { "Signed in" } else { "Not signed in" }
+        if signed_in {
+            "Signed in"
+        } else {
+            "Not signed in"
+        }
     );
     loop {
-        println!("\n1  Sign in with Loop (OAuth)     2  Connect (Local P2P)     3  Share     4  My agents");
+        println!("\n1  Sign in to Loop     2  Connect computers     3  Share     4  My agents");
         let choice = match ask("Choose a number, or Enter to finish.")?.as_str() {
             "" | "q" => return Ok(0),
             "1" => {
                 let origin = crate::auth::default_origin();
-                match crate::auth::login_browser(dir, &origin, false).await {
-                    Ok(s) => println!("Signed in to Loop ({}).", s.origin),
+                let _operation = crate::auth::account_lock(dir)?;
+                match crate::auth::login_browser(dir, &origin, false, no_relay).await {
+                    Ok(s) => {
+                        crate::auth::save_session(dir, &s)?;
+                        println!("Signed in to Loop ({}).", s.origin);
+                        if s.paired_computer.is_some() {
+                            println!("This computer is added. Check with loop network status.");
+                        }
+                    },
                     Err(e) => eprintln!("{e}"),
                 }
                 continue;
             }
-            "2" => match ask("1  Connect another computer    2  Accept an invitation    Enter  Back")?.as_str() {
+            "2" => match ask("1  Connect another computer    2  Accept an invite code    Enter  Back")?.as_str() {
                 "1" => "1",
                 "2" => "2",
                 _ => continue,
             },
-            "3" => match ask("1  Share with My Loop    2  Share tools with someone else    3  Review outside access    Enter  Back")?.as_str() {
+            "3" => match ask("1  Access for your computers (In the loop)    2  Share Selected apps    3  Review Selected access    Enter  Back")?.as_str() {
                 "1" => "3",
                 "2" => "6",
                 "3" => "7",

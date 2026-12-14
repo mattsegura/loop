@@ -2,6 +2,16 @@
 
 Every release of Loop Core.
 
+## Unreleased · 6.0.0
+
+- **Breaking CLI change.** Add a resource with `loop add`, use it with `loop use` and remove it with `loop remove`. The old `expose`, `unexpose`, `run`, `pipe` and `tunnel` commands have been removed. Use `loop add <name> --mcp -- <program>` for MCP servers and `loop use --pty <name> -- <program>` for interactive shells.
+- **One inventory.** `loop list` includes cached offline items. `loop list --local` limits the view to this computer. `loop inspect` and `loop use` resolve unique names across My Loop.
+- **Two access modes.** Trusted computers get current and future additions. Selected connections start with nothing. Share explicit resources with `--only` and set a lifetime with `--ttl`. Pending invites preserve grant expiry at approval.
+- **Staging preview.** On a server advertising Core enrollment, `loop login` can pair an eligible computer with the owner's approval. The owner signs membership and approved hosted clients can use the paired computer's local MCP resources. Manual tickets still work without an account.
+- **Local MCP.** `loop mcp` discovers supported additions automatically. Restrict or revoke a named profile with `loop agents`. Command arguments, tool kinds, expiration and active grants are checked before use. Use `loop setup` to connect computers and manage sharing.
+- **Compatibility.** Legacy login helpers, `login --disconnect`, `invite --ttl-hours`, `map --device` and the v1/v3 state migrators have been removed. Upgrade both ends together and back up older state before upgrading.
+- **Reliability.** Sleeping computers no longer block local search indefinitely. Interactive streams release standard input when a process ends. `loop schema` documents the current arguments.
+
 ## v5.0.1 · Single CLI install, bundled agent skill, and self-contained `loop login`
 
 _2026-12-12_

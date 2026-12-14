@@ -13,6 +13,7 @@ use crate::state::PeerStatus;
 
 pub const LOOP_PIPE_ALPN: &[u8] = b"loop-pipe/1";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB per JSON control line
+pub const MAX_MCP_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB per MCP tool response line
 
 pub fn b64_encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
@@ -31,6 +32,15 @@ where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
+    read_json_line_capped(reader, MAX_FRAME_BYTES).await
+}
+
+/// Reads a single newline-delimited JSON frame up to `max_bytes`.
+pub async fn read_json_line_capped<R, T>(reader: &mut R, max_bytes: usize) -> Result<Option<T>>
+where
+    R: AsyncBufRead + Unpin,
+    T: DeserializeOwned,
+{
     const MAX_CONSECUTIVE_BLANK_LINES: usize = 64;
     let mut blank_lines = 0usize;
     loop {
@@ -45,16 +55,16 @@ where
                 break;
             }
             if let Some(nl) = available.iter().position(|&b| b == b'\n') {
-                if buf.len() + nl > MAX_FRAME_BYTES {
-                    return Err(anyhow!("Frame exceeds {MAX_FRAME_BYTES} byte limit"));
+                if buf.len() + nl > max_bytes {
+                    return Err(anyhow!("Frame exceeds {max_bytes} byte limit"));
                 }
                 buf.extend_from_slice(&available[..nl]);
                 reader.consume(nl + 1);
                 saw_newline = true;
                 break;
             }
-            if buf.len() + available.len() > MAX_FRAME_BYTES {
-                return Err(anyhow!("Frame exceeds {MAX_FRAME_BYTES} byte limit"));
+            if buf.len() + available.len() > max_bytes {
+                return Err(anyhow!("Frame exceeds {max_bytes} byte limit"));
             }
             buf.extend_from_slice(available);
             let len = available.len();
@@ -82,10 +92,18 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
+    write_json_line_capped(writer, value, MAX_FRAME_BYTES).await
+}
+
+pub async fn write_json_line_capped<W, T>(writer: &mut W, value: &T, max_bytes: usize) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
     let mut bytes = serde_json::to_vec(value)?;
-    if bytes.len() > MAX_FRAME_BYTES {
+    if bytes.len() > max_bytes {
         return Err(anyhow!(
-            "Outbound frame exceeds {MAX_FRAME_BYTES} byte limit"
+            "Outbound frame exceeds {max_bytes} byte limit"
         ));
     }
     bytes.push(b'\n');
@@ -102,14 +120,18 @@ pub struct PtySize {
     pub rows: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetSummary {
     pub name: String,
     pub kind: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_subcommands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
     #[serde(default)]
     pub allow_args: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,8 +173,13 @@ pub enum PeerRequest {
     RunCommand {
         target: String,
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope_json: Option<String>,
     },
     OpenMcp {
+        target: String,
+    },
+    OpenService {
         target: String,
     },
     Run {
@@ -161,6 +188,8 @@ pub enum PeerRequest {
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pty: Option<PtySize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope_json: Option<String>,
     },
     Tunnel {
         target: String,
@@ -235,22 +264,54 @@ pub enum RunServerMsg {
 
 /* ---------- Local Unix Control Socket RPC (`loop.sock`) ---------- */
 
+pub const RECEIPT_CAPABILITY: &str = "operation_receipts_v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptAction {
+    Status,
+    Reserve,
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptOutcome {
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptRequest {
+    pub action: ReceiptAction,
+    pub caller_scope: String,
+    pub operation_id: String,
+    pub target: String,
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ReceiptOutcome>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    Control(ReceiptRequest),
     Network {
         action: crate::network::Action,
     },
     Status,
     Shutdown,
     Invite {
-        ttl_hours: u64,
         #[serde(default)]
         ttl_secs: Option<u64>,
         max_uses: u32,
         auto_allow: bool,
         #[serde(default)]
         only: Option<Vec<String>>,
+        #[serde(default)]
+        all: bool,
         #[serde(default)]
         grant_ttl_secs: Option<u64>,
     },
@@ -265,11 +326,22 @@ pub enum DaemonRequest {
         #[serde(default)]
         only: Option<Vec<String>>,
         #[serde(default)]
+        add: Option<Vec<String>>,
+        #[serde(default)]
+        remove: Option<Vec<String>>,
+        #[serde(default)]
         all: bool,
         #[serde(default)]
+        none: bool,
+        #[serde(default)]
         ttl_secs: Option<u64>,
+        #[serde(default)]
+        permanent: bool,
     },
     Revoke {
+        peer: String,
+    },
+    Forget {
         peer: String,
     },
     ExposeCmd {
@@ -283,6 +355,8 @@ pub enum DaemonRequest {
         timeout_secs: u64,
         description: String,
         #[serde(default)]
+        instructions: String,
+        #[serde(default)]
         ttl_secs: Option<u64>,
         #[serde(default)]
         ephemeral: bool,
@@ -293,6 +367,8 @@ pub enum DaemonRequest {
         allow_non_loopback: bool,
         description: String,
         #[serde(default)]
+        instructions: String,
+        #[serde(default)]
         ttl_secs: Option<u64>,
         #[serde(default)]
         ephemeral: bool,
@@ -301,6 +377,8 @@ pub enum DaemonRequest {
         name: String,
         path: String,
         description: String,
+        #[serde(default)]
+        instructions: String,
         #[serde(default)]
         ttl_secs: Option<u64>,
         #[serde(default)]
@@ -316,9 +394,13 @@ pub enum DaemonRequest {
         allow_args: bool,
         #[serde(default)]
         allowed_subcommands: Vec<String>,
+        #[serde(default)]
+        allowed_tools: Vec<String>,
         cwd: Option<String>,
         env_allow: Vec<String>,
         description: String,
+        #[serde(default)]
+        instructions: String,
         #[serde(default)]
         ttl_secs: Option<u64>,
         #[serde(default)]
@@ -329,6 +411,8 @@ pub enum DaemonRequest {
         cwd: Option<String>,
         timeout_secs: u64,
         description: String,
+        #[serde(default)]
+        instructions: String,
         #[serde(default)]
         ttl_secs: Option<u64>,
         #[serde(default)]
@@ -348,8 +432,13 @@ pub enum DaemonRequest {
     RunCommand {
         target: String,
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope_json: Option<String>,
     },
     OpenMcp {
+        target: String,
+    },
+    OpenService {
         target: String,
     },
     Run {
@@ -358,6 +447,12 @@ pub enum DaemonRequest {
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pty: Option<PtySize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope_json: Option<String>,
+    },
+    EnvelopeStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope_id: Option<String>,
     },
     CheckTunnel {
         target: String,
@@ -367,6 +462,19 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
+    EffectiveAccess {
+        #[serde(default)]
+        agent: Option<String>,
+    },
+    McpCall {
+        #[serde(default)]
+        agent: Option<String>,
+        tool: String,
+        #[serde(default = "default_json_object")]
+        arguments: serde_json::Value,
+        #[serde(default, alias = "operationId", skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
+    },
 }
 
 /* ---------- Strongly Typed Local RPC Replies ---------- */
@@ -374,6 +482,10 @@ pub enum DaemonRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusReply {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_paired: Option<bool>,
     #[serde(default)]
     pub plugin_ready: bool,
     pub ok: bool,
@@ -395,6 +507,14 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_json_object() -> serde_json::Value {
+    serde_json::json!({})
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShutdownReply {
@@ -412,6 +532,8 @@ pub struct InviteReply {
     pub auto_allow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_targets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub full_access: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_ttl_secs: Option<u64>,
     pub join_command: String,
@@ -442,6 +564,8 @@ pub struct PeerSummary {
     pub full_access: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_grant_ttl_secs: Option<u64>,
     pub updated_at: u64,
 }
 
@@ -473,6 +597,10 @@ pub struct RevokeReply {
 pub struct TargetReply {
     pub ok: bool,
     pub target: TargetSummary,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unshared_from_network: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -516,11 +644,17 @@ pub struct MapTargetEntry {
     pub target: String,
     pub machine: String,
     pub location: String,
+    #[serde(default = "default_true")]
+    pub online: bool,
     pub name: String,
     pub kind: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
     pub allow_args: bool,
     pub allowed_subcommands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -539,11 +673,45 @@ pub struct MapReplyData {
 #[serde(rename_all = "camelCase")]
 pub struct TunnelReadyReply {
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_unverified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveTargetAccess {
+    pub id: String,
+    pub name: String,
+    pub computer: String,
+    pub kind: String,
+    pub online: bool,
+    pub effect: String,
+    pub allowed_actions: Vec<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveAccessReply {
+    pub ok: bool,
+    pub agent: String,
+    pub mode: String,
+    pub expires: Option<u64>,
+    pub computer_tools: bool,
+    pub targets: Vec<EffectiveTargetAccess>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpCallReply {
+    pub ok: bool,
+    pub result: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "replyType", rename_all = "snake_case")]
 pub enum DaemonData {
+    Control {
+        receipt_id: String,
+        status: String,
+    },
     Report { report: serde_json::Value },
     Network(crate::network::Status),
     Status(StatusReply),
@@ -558,6 +726,8 @@ pub enum DaemonData {
     Removed(RemovedReply),
     Map(MapReplyData),
     TunnelReady(TunnelReadyReply),
+    EffectiveAccess(EffectiveAccessReply),
+    McpCall(McpCallReply),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -623,5 +793,58 @@ mod tests {
             decoded.data,
             Some(DaemonData::Shutdown(ShutdownReply { stopped: true, .. }))
         ));
+    }
+
+    #[test]
+    fn effective_access_and_mcp_call_wire_format() {
+        let req: DaemonRequest =
+            serde_json::from_str(r#"{"cmd":"effective_access","agent":"hosted"}"#).unwrap();
+        assert!(matches!(
+            req,
+            DaemonRequest::EffectiveAccess { agent: Some(ref a) } if a == "hosted"
+        ));
+
+        let req_default: DaemonRequest =
+            serde_json::from_str(r#"{"cmd":"effective_access"}"#).unwrap();
+        assert!(matches!(
+            req_default,
+            DaemonRequest::EffectiveAccess { agent: None }
+        ));
+
+        let mcp_req: DaemonRequest = serde_json::from_str(
+            r#"{"cmd":"mcp_call","tool":"loop__search","arguments":{"type":"status"},"operationId":"op-1"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            mcp_req,
+            DaemonRequest::McpCall {
+                agent: None,
+                ref tool,
+                operation_id: Some(ref op),
+                ..
+            } if tool == "loop__search" && op == "op-1"
+        ));
+
+        let reply = EffectiveAccessReply {
+            ok: true,
+            agent: "assistant".into(),
+            mode: "my_loop".into(),
+            expires: None,
+            computer_tools: true,
+            targets: vec![EffectiveTargetAccess {
+                id: "mac/git".into(),
+                name: "git".into(),
+                computer: "mac".into(),
+                kind: "cmd".into(),
+                online: true,
+                effect: "allow".into(),
+                allowed_actions: vec!["status".into()],
+                reason: Some("Allowed by My Loop access.".into()),
+            }],
+        };
+        let v = serde_json::to_value(&reply).unwrap();
+        assert_eq!(v["computer_tools"], true);
+        assert_eq!(v["targets"][0]["allowed_actions"][0], "status");
+        assert!(v.get("expires").is_some());
     }
 }

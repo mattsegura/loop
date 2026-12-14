@@ -1,3 +1,6 @@
 /target
 .DS_Store
 *.log
+
+# Local interactive design, separate from the Core release
+/loop-mockup.html

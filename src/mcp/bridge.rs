@@ -4,10 +4,24 @@
 use anyhow::{anyhow, bail, ensure, Result};
 use loop_pipe::{
     client::{open_mcp_tunnel, RawTunnel},
-    protocol::{read_json_line, write_json_line},
+    protocol::{read_json_line_capped, write_json_line, MAX_MCP_FRAME_BYTES},
+    whitelist::ActionPolicy,
 };
 use serde_json::{json, Value};
 use std::path::Path;
+
+const MAX_MCP_RESULT_BYTES: usize = 256 * 1024;
+
+fn clip_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 async fn request(io: &mut RawTunnel, id: u32, method: &str, params: Value) -> Result<Value> {
     write_json_line(
@@ -16,10 +30,10 @@ async fn request(io: &mut RawTunnel, id: u32, method: &str, params: Value) -> Re
     )
     .await?;
     for _ in 0..128 {
-        let msg = read_json_line::<_, Value>(&mut io.reader)
+        let msg = read_json_line_capped::<_, Value>(&mut io.reader, MAX_MCP_FRAME_BYTES)
             .await?
-            .ok_or_else(|| anyhow!("Shared tool server disconnected"))?;
-        ensure!(msg["jsonrpc"] == "2.0", "Invalid tool server response");
+            .ok_or_else(|| anyhow!("The app closed the connection"))?;
+        ensure!(msg["jsonrpc"] == "2.0", "The app sent an answer that cannot be read");
         if msg.get("method").is_some() {
             if let Some(key) = msg.get("id") {
                 let reply = if msg["method"] == "ping" {
@@ -31,14 +45,21 @@ async fn request(io: &mut RawTunnel, id: u32, method: &str, params: Value) -> Re
             }
             continue;
         }
-        ensure!(msg["id"] == id, "Tool response ID mismatch");
+        ensure!(msg["id"] == id, "The app sent an answer that does not match the request");
+        if let Some(err) = msg.get("error") {
+            let detail = err["message"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("request refused");
+            bail!("The app refused this request ({method}): {detail}");
+        }
         ensure!(
             msg["result"].is_object(),
-            "Shared tool server rejected {method}"
+            "The app sent an answer that cannot be read ({method})"
         );
         return Ok(msg["result"].clone());
     }
-    bail!("Too many messages from the shared tool server")
+    bail!("The app sent too many messages")
 }
 
 use std::{
@@ -64,8 +85,12 @@ impl Session {
 }
 type Slot = Arc<SessionLock<Option<Session>>>;
 type Cache = HashMap<(String, String), Slot>;
+type ActionSummary = (String, String);
+type ActionIndex = HashMap<(String, String), (Instant, Vec<ActionSummary>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+static ACTION_INDEX: LazyLock<Mutex<ActionIndex>> = LazyLock::new(Default::default);
 const IDLE: Duration = Duration::from_secs(60);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 fn prune(cache: &mut Cache, active: Option<&str>) {
     cache.retain(|(generation, _), slot| {
         if active != Some(generation.as_str()) {
@@ -81,28 +106,41 @@ fn prune(cache: &mut Cache, active: Option<&str>) {
     });
 }
 pub fn sweep(root: &Path, agent: &str) {
-    let mut c = CACHE.lock().unwrap();
-    if c.is_empty() {
-        return;
-    }
     let active = crate::profiles::Profile::active(root, agent).ok();
-    prune(&mut c, active.as_ref().map(|p| p.generation.as_str()));
+    let gen = active.as_ref().map(|p| p.generation.as_str());
+    {
+        let mut c = CACHE.lock().unwrap();
+        if !c.is_empty() {
+            prune(&mut c, gen);
+        }
+    }
+    {
+        let mut idx = ACTION_INDEX.lock().unwrap();
+        idx.retain(|(g, _), (at, _)| gen == Some(g.as_str()) && at.elapsed() < IDLE);
+    }
 }
 
 pub async fn use_server(
     dir: &Path,
     generation: &str,
     route: &str,
+    policy: &ActionPolicy,
     call: Option<(&str, Value)>,
 ) -> Result<Value> {
+    if let Some((action_name, _)) = call {
+        ensure!(
+            policy.allows(action_name),
+            "Action \"{action_name}\" is not allowed on this app."
+        );
+    }
     let key = (generation.to_owned(), route.to_owned());
     let slot = {
         let mut c = CACHE.lock().unwrap();
         ensure!(
             c.contains_key(&key) || c.len() < 32,
-            "Too many active servers. Wait a minute and try again."
+            "Too many apps are open. Wait a minute and try again."
         );
-        c.entry(key).or_default().clone()
+        c.entry(key.clone()).or_default().clone()
     };
     let mut guard = slot.lock().await;
     // Taking the session drops it if the call fails, times out or is cancelled.
@@ -116,12 +154,67 @@ pub async fn use_server(
         },
     };
     let result = match call {
-        None => read_tools(&mut session).await?,
+        None => {
+            let tools = read_tools(&mut session, policy).await?;
+            if let Some(arr) = tools.as_array() {
+                let summaries: Vec<ActionSummary> = arr
+                    .iter()
+                    .filter_map(|v| {
+                        let n = v["name"].as_str()?;
+                        let d = v["description"].as_str().unwrap_or("");
+                        Some((n.to_string(), d.to_string()))
+                    })
+                    .collect();
+                let mut idx = ACTION_INDEX.lock().unwrap();
+                if idx.len() < 64 || idx.contains_key(&key) {
+                    idx.insert(key, (Instant::now(), summaries));
+                }
+            }
+            tools
+        }
         Some((tool, input)) => invoke(&mut session, tool, input).await?,
     };
     session.used = Instant::now();
     *guard = Some(session);
     Ok(result)
+}
+
+/// Returns allowed `(action_name, description)` pairs for an MCP app, using the 60s
+/// in-memory index or a fast bounded probe (2s timeout) so `find_apps` never stalls.
+pub async fn action_summaries(
+    dir: &Path,
+    generation: &str,
+    route: &str,
+    policy: &ActionPolicy,
+) -> Vec<ActionSummary> {
+    let key = (generation.to_owned(), route.to_owned());
+    if let Some((at, list)) = ACTION_INDEX.lock().unwrap().get(&key).cloned() {
+        if at.elapsed() < IDLE {
+            return list
+                .into_iter()
+                .filter(|(n, _)| policy.allows(n))
+                .collect();
+        }
+    }
+    let Ok(Ok(val)) = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        use_server(dir, generation, route, policy, None),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let n = v["name"].as_str()?;
+                    let d = v["description"].as_str().unwrap_or("");
+                    Some((n.to_string(), d.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn handshake(mut io: RawTunnel) -> Result<RawTunnel> {
@@ -131,7 +224,7 @@ async fn handshake(mut io: RawTunnel) -> Result<RawTunnel> {
             .as_str()
             .is_some_and(|v| super::VERSIONS.contains(&v))
             && init["capabilities"]["tools"].is_object(),
-        "Incompatible MCP tool server"
+        "This app does not work with Loop"
     );
     write_json_line(
         &mut io.writer,
@@ -141,29 +234,47 @@ async fn handshake(mut io: RawTunnel) -> Result<RawTunnel> {
     Ok(io)
 }
 
-async fn read_tools(session: &mut Session) -> Result<Value> {
+async fn read_tools(session: &mut Session, policy: &ActionPolicy) -> Result<Value> {
     let mut tools = vec![];
     let mut params = json!({});
     for _ in 0..32 {
         let result = session.send("tools/list", params).await?;
         let items = result["tools"]
             .as_array()
-            .ok_or_else(|| anyhow!("Invalid tool list"))?;
+            .ok_or_else(|| anyhow!("The app sent a list of actions that cannot be read"))?;
+        let filtered: Vec<Value> = items
+            .iter()
+            .filter(|v| v["name"].as_str().is_some_and(|n| policy.allows(n)))
+            .map(|v| {
+                let mut entry = json!({
+                    "name": v["name"],
+                    "description": v["description"],
+                    "inputSchema": v["inputSchema"],
+                });
+                if v["title"].is_string() {
+                    entry["title"] = v["title"].clone();
+                }
+                if v["annotations"].is_object() {
+                    entry["annotations"] = v["annotations"].clone();
+                }
+                entry
+            })
+            .collect();
         ensure!(
-            tools.len() + items.len() <= 256,
-            "Tool list exceeds 256 entries."
+            tools.len() + filtered.len() <= 256,
+            "The app has more than 256 actions."
         );
-        tools.extend(items.iter().map(|v|json!({"name":v["name"],"description":v["description"],"inputSchema":v["inputSchema"]})));
+        tools.extend(filtered);
         ensure!(
             serde_json::to_vec(&tools)?.len() <= 256 * 1024,
-            "Tool descriptions are too large"
+            "The action descriptions are too large"
         );
         match result["nextCursor"].as_str() {
             Some(c) => params = json!({"cursor":c}),
             None => return Ok(Value::Array(tools)),
         }
     }
-    bail!("Tool list has too many pages")
+    bail!("The list of actions has too many pages")
 }
 
 async fn invoke(session: &mut Session, tool: &str, input: Value) -> Result<Value> {
@@ -172,16 +283,61 @@ async fn invoke(session: &mut Session, tool: &str, input: Value) -> Result<Value
         .await?;
     ensure!(
         res["content"].is_array(),
-        "Invalid tool response. Check the outcome before retrying."
+        "Invalid answer from the app. Check what happened before you try again."
     );
-    Ok(
-        json!({"ok":res["isError"]!=true,"content":res["content"],"structuredContent":res["structuredContent"]}),
-    )
+    let ok = res["isError"] != true;
+    let payload = json!({
+        "ok": ok,
+        "content": res["content"],
+        "structuredContent": res["structuredContent"],
+    });
+    let raw_bytes = serde_json::to_vec(&payload).map(|b| b.len()).unwrap_or(0);
+    if raw_bytes <= MAX_MCP_RESULT_BYTES {
+        return Ok(payload);
+    }
+
+    let mut remaining = MAX_MCP_RESULT_BYTES;
+    let mut clipped_content: Vec<Value> = Vec::new();
+    if let Some(items) = res["content"].as_array() {
+        for item in items {
+            if remaining == 0 {
+                break;
+            }
+            if item["type"] == "text" {
+                if let Some(text) = item["text"].as_str() {
+                    let slice = clip_utf8(text, remaining);
+                    remaining = remaining.saturating_sub(slice.len());
+                    clipped_content.push(json!({"type": "text", "text": slice}));
+                    continue;
+                }
+            }
+            let item_bytes = serde_json::to_vec(item).map(|b| b.len()).unwrap_or(usize::MAX);
+            if item_bytes <= remaining {
+                remaining -= item_bytes;
+                clipped_content.push(item.clone());
+            } else {
+                let kind = item["type"].as_str().unwrap_or("item");
+                clipped_content.push(json!({
+                    "type": "text",
+                    "text": format!("[omitted {kind} item: {item_bytes} bytes]"),
+                }));
+                remaining = 0;
+            }
+        }
+    }
+    Ok(json!({
+        "ok": ok,
+        "truncated": true,
+        "originalBytes": raw_bytes,
+        "content": clipped_content,
+        "note": "Output was shortened to 64 KiB so it fits cleanly. Narrow your request or filter fields if you need more.",
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loop_pipe::protocol::read_json_line;
     use tokio::{io::BufReader, net::UnixStream};
     #[tokio::test]
     async fn handshake_pagination_and_untrusted_requests() {
@@ -232,11 +388,14 @@ mod tests {
                 .unwrap();
             }
         });
-        let tools = read_tools(&mut Session {
-            io: handshake(io).await.unwrap(),
-            id: 1,
-            used: Instant::now(),
-        })
+        let tools = read_tools(
+            &mut Session {
+                io: handshake(io).await.unwrap(),
+                id: 1,
+                used: Instant::now(),
+            },
+            &ActionPolicy::default(),
+        )
         .await
         .unwrap();
         peer.await.unwrap();
@@ -273,9 +432,15 @@ mod tests {
         });
         for _ in 0..2 {
             assert_eq!(
-                use_server(Path::new("."), &key.0, &key.1, Some(("list", json!({}))))
-                    .await
-                    .unwrap()["ok"],
+                use_server(
+                    Path::new("."),
+                    &key.0,
+                    &key.1,
+                    &ActionPolicy::default(),
+                    Some(("list", json!({}))),
+                )
+                .await
+                .unwrap()["ok"],
                 true
             );
         }

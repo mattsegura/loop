@@ -34,6 +34,7 @@ const SYNC_ENVELOPE_BYTES: usize = 16 * 1024;
 pub enum Action {
     Create,
     Invite { name: String },
+    InviteBound { name: String, endpoint: String },
     Join { ticket: String },
     JoinPrivate { ticket: String },
     Share { targets: Vec<String> },
@@ -45,14 +46,22 @@ pub enum Action {
     Status,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub ok: bool,
     pub owner: String,
+    #[serde(default)]
+    pub owner_endpoint: String,
     pub revision: u64,
     pub members: BTreeMap<String, String>,
     pub full_access: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub solo_default: bool,
     pub shared: Vec<String>,
     #[serde(default)]
     pub pending: Vec<String>,
@@ -86,7 +95,7 @@ impl Contact {
         if let Some(url) = &self.relay {
             ensure!(
                 url.len() <= 512 && url.parse::<iroh::RelayUrl>().is_ok(),
-                "Invalid relay"
+                "Invalid secure link address"
             );
         }
         Ok(())
@@ -146,7 +155,7 @@ impl Roster {
     fn sign(self, key: &SecretKey) -> Result<SignedRoster> {
         ensure!(
             self.owner == key.public().to_string(),
-            "Only the network owner can change membership"
+            "Only the computer that owns the network can change who is in it"
         );
         let signature = key.sign(&self.message()?);
         Ok(SignedRoster {
@@ -161,7 +170,7 @@ impl SignedRoster {
         let r = &self.roster;
         ensure!(
             r.generation == previous.generation && r.revision > previous.revision,
-            "Stale network revision"
+            "This network change is out of date"
         );
         ensure!(
             r.transfers.len() >= previous.transfers.len()
@@ -246,20 +255,33 @@ pub struct Network {
     shared: Vec<String>,
     invites: BTreeMap<String, (String, u64)>,
     #[serde(default)]
+    bound: BTreeMap<String, String>,
+    #[serde(default)]
     confirmed: BTreeSet<String>,
     #[serde(default)]
     removals: BTreeMap<String, (u64, u64)>,
 }
 
 impl Network {
-    pub(crate) fn validate_import(&self) -> Result<()> {
-        let owner=&self.signed.roster.owner;
-        self.signed.verify(owner,owner,owner)
-    }
-
     // Membership survives individual grant overrides. Never infer it from a permission.
     pub(crate) fn contains_member(&self, id: &str) -> bool {
         self.signed.roster.members.contains_key(id)
+    }
+
+    /// True when this network is an untouched auto-created single-device My Loop owned by `me`
+    /// that can be replaced seamlessly by `loop network join` or OAuth auto-enrollment.
+    pub(crate) fn is_solo_default(&self, me: &str) -> bool {
+        let r = &self.signed.roster;
+        r.owner == me
+            && r.revision == 1
+            && r.members.len() == 1
+            && r.members.contains_key(me)
+            && r.transfers.is_empty()
+            && r.departed.is_empty()
+            && self.invites.is_empty()
+            && self.bound.is_empty()
+            && self.removals.is_empty()
+            && !self.restricted
     }
 }
 
@@ -272,21 +294,26 @@ fn apply_network_policy(net: &Network, peer: &mut PeerRecord) {
         peer.full_access = true;
     }
     peer.expires_at = None;
+    peer.pending_grant_ttl_secs = None;
 }
 
 // When this device restricts network access to an explicit target list, replacing a target
 // requires re-sharing it. In full-access mode, all exposed targets remain accessible.
-pub(crate) fn forget_target(st: &mut NodeState, name: &str) {
+// Returns true if the target was removed from `network.shared`.
+pub(crate) fn forget_target(st: &mut NodeState, name: &str) -> bool {
     if let Some(net) = &mut st.network {
         if net.restricted {
+            let before = net.shared.len();
             net.shared.retain(|target| target != name);
             for id in &net.managed {
                 if let Some(targets) = st.peers.get_mut(id).and_then(|p| p.allow_targets.as_mut()) {
                     targets.retain(|target| target != name);
                 }
             }
+            return net.shared.len() != before;
         }
     }
+    false
 }
 
 fn network(st: &NodeState) -> Result<&Network> {
@@ -308,6 +335,8 @@ fn revoke(st: &mut NodeState, id: &str) {
         p.allow_targets = None;
         p.full_access = false;
         p.expires_at = None;
+        p.cached_targets.clear();
+        p.cached_targets_at = None;
         p.updated_at = now_unix_secs();
     }
 }
@@ -321,9 +350,7 @@ fn refresh_roster_contacts(st: &NodeState, r: &mut Roster, me: &str, my_contact:
             continue;
         }
         if let Some(p) = st.peers.get(id) {
-            if p.status != PeerStatus::Revoked
-                && (!p.addrs.is_empty() || p.relay_url.is_some())
-            {
+            if p.status != PeerStatus::Revoked && (!p.addrs.is_empty() || p.relay_url.is_some()) {
                 let contact = Contact {
                     addrs: p.addrs.clone(),
                     relay: p.relay_url.clone(),
@@ -358,6 +385,7 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             restricted: false,
             shared: vec![],
             invites: BTreeMap::new(),
+            bound: BTreeMap::new(),
             confirmed: BTreeSet::new(),
             removals: BTreeMap::new(),
         },
@@ -433,8 +461,11 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             allow_targets: None,
             full_access: true,
             expires_at: None,
+            pending_grant_ttl_secs: None,
             addrs: d.contact.addrs.clone(),
             relay_url: d.contact.relay.clone(),
+            cached_targets: vec![],
+            cached_targets_at: None,
             updated_at: now_unix_secs(),
         };
         apply_network_policy(&net, &mut peer);
@@ -467,21 +498,25 @@ pub(crate) async fn enroll(
     let hash = sha256_hex(code.as_bytes());
     s.store
         .read(|st| -> Result<()> {
-            ensure!(unrevoked(st, sender), "Revoked peer");
+            ensure!(unrevoked(st, sender), "This computer was removed");
             let net = st.network.as_ref().context("No network")?;
             let r = &net.signed.roster;
             ensure!(
                 r.owner == me && !r.members.contains_key(sender),
-                "Already enrolled or wrong owner"
+                "Already in this network, or the owner does not match"
+            );
+            ensure!(
+                net.bound.get(&hash).is_none_or(|id| id == sender),
+                "This invite code is for a different computer"
             );
             let (name, expiry) = net
                 .invites
                 .get(&hash)
-                .context("Invalid or used network invite")?;
-            ensure!(*expiry > now_unix_secs(), "Network invite expired");
+                .context("This invite code is not valid or was already used")?;
+            ensure!(*expiry > now_unix_secs(), "This invite code has expired");
             ensure!(
                 !r.members.values().any(|m| m.name == *name),
-                "Device name taken"
+                "That computer name is already taken"
             );
             Ok(())
         })
@@ -491,23 +526,27 @@ pub(crate) async fn enroll(
     let signed = s
         .store
         .update(|st| {
-            ensure!(unrevoked(st, sender), "Revoked peer");
+            ensure!(unrevoked(st, sender), "This computer was removed");
             let net = st.network.as_mut().context("No network")?;
+            ensure!(
+                net.bound.remove(&hash).is_none_or(|id| id == sender),
+                "This invite code is for a different computer"
+            );
             let (name, expiry) = net
                 .invites
                 .remove(&hash)
-                .context("Invalid or used network invite")?;
-            ensure!(expiry > now_unix_secs(), "Network invite expired");
+                .context("This invite code is not valid or was already used")?;
+            ensure!(expiry > now_unix_secs(), "This invite code has expired");
             let mut r = net.signed.roster.clone();
             ensure!(
                 r.owner == me && !r.members.contains_key(sender),
-                "Already enrolled or wrong owner"
+                "Already in this network, or the owner does not match"
             );
             ensure!(
                 !r.members.values().any(|m| m.name == name),
-                "Device name taken"
+                "That computer name is already taken"
             );
-            ensure!(r.members.contains_key(&me), "Missing owner");
+            ensure!(r.members.contains_key(&me), "The network has no owner");
             refresh_roster_contacts(st, &mut r, &me, my_contact);
             r.departed.remove(sender);
             r.members
@@ -536,7 +575,7 @@ pub(crate) async fn receive(
         .store
         .read(|st| -> Result<bool> {
             let local = &network(st)?.signed;
-            ensure!(unrevoked(st, sender), "Revoked peer");
+            ensure!(unrevoked(st, sender), "This computer was removed");
             if signed.roster.revision > local.roster.revision {
                 signed.successor(&local.roster)?;
                 signed.verify(&signed.roster.owner, &me, sender)?;
@@ -545,7 +584,7 @@ pub(crate) async fn receive(
                 ensure!(
                     signed.roster.generation == local.roster.generation
                         && local.roster.members.contains_key(sender),
-                    "Unknown member"
+                    "This computer is not in the network"
                 );
                 Ok(false)
             }
@@ -578,7 +617,7 @@ pub(crate) async fn receive(
         let removed = s
             .store
             .update(|st| {
-                ensure!(unrevoked(st, sender), "Revoked peer");
+                ensure!(unrevoked(st, sender), "This computer was removed");
                 let current = &network(st)?.signed.roster;
                 ensure!(
                     current.generation == signed.roster.generation,
@@ -601,7 +640,7 @@ pub(crate) async fn receive(
                     }
                 }
                 if let Some(c) = contact {
-                    let peer = st.peers.get_mut(sender).context("Unknown member")?;
+                    let peer = st.peers.get_mut(sender).context("This computer is not in the network")?;
                     peer.addrs = c.addrs;
                     peer.relay_url = c.relay;
                 }
@@ -615,7 +654,7 @@ pub(crate) async fn receive(
             let net = network(st)?;
             ensure!(
                 net.signed.roster.members.contains_key(sender) && unrevoked(st, sender),
-                "Unknown member"
+                "This computer is not in the network"
             );
             Ok(net.signed.clone())
         })
@@ -641,7 +680,7 @@ async fn exchange(
     match read_json_line::<_, PeerResponse>(&mut reader).await? {
         Some(PeerResponse::NetworkReply { result }) => result.map_err(|e| anyhow!(e)),
         _ => Err(anyhow!(
-            "No network reply. Check the invitation and Core version."
+            "No answer from the network. Check the invite code and that both computers run the latest Loop."
         )),
     }
 }
@@ -781,6 +820,7 @@ pub(crate) async fn removed(
                 return Ok((false, vec![]));
             }
             check_removal(local, &me, sender, revision, roster.as_ref())?;
+            st.network_left = true;
             Ok((true, detach(st)))
         })
         .await
@@ -901,21 +941,62 @@ fn restrict_new_member(st: &mut NodeState) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn ensure_default(s: &SharedDaemon) -> Result<()> {
+    let should_create = s
+        .store
+        .read(|st| st.network.is_none() && !st.network_left)
+        .await;
+    if !should_create {
+        return Ok(());
+    }
+    let me = s.transport.endpoint_id();
+    let key = s.transport.endpoint().secret_key();
+    let contact = Contact::local(s);
+    let sockets = s.transport.endpoint().bound_sockets();
+    s.store
+        .update_if(|st| {
+            if st.network.is_some() || st.network_left {
+                return Ok((false, ()));
+            }
+            let owner = Device {
+                name: st.name.clone(),
+                contact: contact.clone(),
+            };
+            let signed = Roster {
+                generation: hex_encode(&random_bytes::<16>()?),
+                transfers: vec![],
+                owner: me.clone(),
+                revision: 1,
+                members: BTreeMap::from([(me.clone(), owner)]),
+                departed: BTreeSet::new(),
+            }
+            .sign(key)?;
+            install(st, &me, signed)?;
+            st.network.as_mut().context("Missing network")?.sockets = sockets.clone();
+            Ok((true, ()))
+        })
+        .await
+}
+
 async fn join(s: &SharedDaemon, ticket: String, private: bool) -> Result<()> {
     let raw = ticket
         .strip_prefix(PREFIX)
-        .context("Expected a loopnet1_ network invite")?;
+        .context("Expected a network invite code that starts with loopnet1_")?;
     let t = decode_ticket(&format!("{TICKET_PREFIX}{raw}"))?;
     let me = s.transport.endpoint_id();
     ensure!(
         t.expires_at > now_unix_secs() && me != t.endpoint_id,
-        "Expired or self invite"
+        "This invite code has expired, or it is from this computer"
     );
     ensure!(
         s.store
-            .read(|st| st.network.is_none() && unrevoked(st, &t.endpoint_id))
+            .read(|st| {
+                (st.network.is_none()
+                    || st.network.as_ref().is_some_and(|n| n.is_solo_default(&me)))
+                    && unrevoked(st, &t.endpoint_id)
+            })
             .await,
-        "Already in a network or owner locally revoked"
+        "This computer is already in a network, or it was removed from this one"
     );
     let addr = Contact {
         addrs: t.addrs,
@@ -935,9 +1016,15 @@ async fn join(s: &SharedDaemon, ticket: String, private: bool) -> Result<()> {
     s.store
         .update(|st| {
             ensure!(
-                st.network.is_none() && unrevoked(st, &t.endpoint_id),
-                "Already enrolled or owner revoked"
+                (st.network.is_none()
+                    || st.network.as_ref().is_some_and(|n| n.is_solo_default(&me)))
+                    && unrevoked(st, &t.endpoint_id),
+                "Already in this network, or the owner removed this computer"
             );
+            if st.network.as_ref().is_some_and(|n| n.is_solo_default(&me)) {
+                st.network = None;
+            }
+            st.network_left = false;
             install(st, &me, signed)?;
             // Apply the wizard's connect-only choice inside the enrollment transaction.
             // No momentary broad grant between joining and selecting tools.
@@ -974,7 +1061,7 @@ pub(crate) async fn remove_member(
             let mut r = network(st)?.signed.roster.clone();
             ensure!(
                 me == r.owner && id != me,
-                "Only the owner can remove other devices"
+                "Only the owner can remove other computers"
             );
             if let Some(generation) = departure {
                 ensure!(
@@ -1008,6 +1095,13 @@ pub(crate) async fn remove_member(
 pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonData> {
     let me = s.transport.endpoint_id();
     let key = s.transport.endpoint().secret_key();
+    let bound = match &action {
+        Action::InviteBound { endpoint, .. } => {
+            parse_endpoint_id(endpoint)?;
+            Some(endpoint.clone())
+        }
+        _ => None,
+    };
     match action {
         Action::Leave => {
             let (ids, owner, generation, is_owner) = s
@@ -1017,7 +1111,7 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     let r = &n.signed.roster;
                     ensure!(
                         r.owner != me || r.members.len() == 1,
-                        "Transfer ownership first with loop network transfer <peer>"
+                        "Give ownership to another computer first with loop network transfer <computer>"
                     );
                     if r.transfers
                         .last()
@@ -1025,7 +1119,7 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                         && !n.confirmed.contains(&r.owner)
                     {
                         return Err(anyhow!(
-                            "Wait for the new owner to confirm the transfer before leaving (check loop network status)"
+                            "Wait for the new owner to confirm before you leave (check loop network status)"
                         ));
                     }
                     let owner = st
@@ -1035,6 +1129,7 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                         .cloned();
                     let generation = r.generation.clone();
                     let is_owner = r.owner == me;
+                    st.network_left = true;
                     Ok((detach(st), owner, generation, is_owner))
                 })
                 .await?;
@@ -1052,9 +1147,9 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 is_owner
             };
             let message = if confirmed {
-                "Left the network. Individual local grants remain separate."
+                "Left the network. Access that you gave to single computers stays."
             } else {
-                "Left locally. Owner confirmation unavailable. Check the owner's network status and remove this device there if still listed."
+                "Left on this computer. The owner could not be reached. Check the network on the owner’s computer and remove this computer there if it is still listed."
             };
             return Ok(DaemonData::Report {
                 report: serde_json::json!({"ok":true,"message":message,"ownerConfirmed":confirmed}),
@@ -1071,11 +1166,11 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                             && next != me
                             && r.members.contains_key(&next)
                             && unrevoked(st, &next),
-                        "Choose another active member on the owner device"
+                        "Choose another computer in the network that is on now"
                     );
                     ensure!(
                         !r.generation.is_empty(),
-                        "Legacy network. Recover to a fresh network before transferring ownership"
+                        "Part of the network data is missing. Run `loop network recover` before you give ownership to another computer."
                     );
                     refresh_roster_contacts(st, &mut r, &me, my_contact);
                     r.revision += 1;
@@ -1105,13 +1200,17 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 .update(|st| {
                     let ids = if recovery {
                         let owner = network(st)?.signed.roster.owner.clone();
-                        ensure!(owner != me, "This device already owns the network");
+                        ensure!(owner != me, "This computer already owns the network");
                         revoke(st, &owner);
                         detach(st)
+                    } else if st.network.as_ref().is_some_and(|n| n.is_solo_default(&me)) {
+                        st.network_left = false;
+                        return Ok(vec![]);
                     } else {
                         ensure!(st.network.is_none(), "Already in a network");
                         vec![]
                     };
+                    st.network_left = false;
                     let owner = Device {
                         name: st.name.clone(),
                         contact,
@@ -1133,14 +1232,14 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 .await?;
             disconnect(s, ids).await;
         }
-        Action::Invite { name } => {
+        Action::Invite { name } | Action::InviteBound { name, .. } => {
             ensure!(
                 !name.is_empty() && name == sanitize_peer_name(&name, ""),
-                "Choose a valid lowercase device name"
+                "Choose a valid lowercase computer name"
             );
             let code = hex_encode(&random_bytes::<32>()?);
             let now = now_unix_secs();
-            let expires_at = now + 3600;
+            let expires_at = now + if bound.is_some() { 120 } else { 3600 };
             let host_name = s
                 .store
                 .update(|st| {
@@ -1150,13 +1249,23 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                         .context("Run loop network create first")?;
                     ensure!(
                         n.signed.roster.owner == me,
-                        "Issue invites on the owner device"
+                        "Make invite codes on the computer that owns the network"
                     );
                     n.invites.retain(|_, (_, expiry)| *expiry > now);
+                    n.bound.retain(|k, _| n.invites.contains_key(k));
+                    if let Some(ref endpoint) = bound {
+                        ensure!(
+                            !n.signed.roster.departed.contains(endpoint)
+                                && !n.removals.contains_key(endpoint),
+                            "Use a new invite code for a computer that was removed"
+                        );
+                        n.bound
+                            .insert(sha256_hex(code.as_bytes()), endpoint.clone());
+                    }
                     ensure!(
                         !n.signed.roster.members.values().any(|m| m.name == name)
                             && !n.invites.values().any(|(n, _)| n == &name),
-                        "Name taken or invite pending"
+                        "That name is taken, or an invite for it is waiting"
                     );
                     n.invites
                         .insert(sha256_hex(code.as_bytes()), (name, expires_at));
@@ -1183,6 +1292,7 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                 max_uses: 1,
                 auto_allow: false,
                 allow_targets: None,
+                full_access: true,
                 grant_ttl_secs: None,
             }));
         }
@@ -1197,16 +1307,17 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     for name in &targets {
                         ensure!(
                             validate_target_name(name)? == *name,
-                            "Use exact target names"
+                            "Use exact app names"
                         );
-                        let target = st.targets.get(name).context("Expose the target first")?;
+                        let target = st.targets.get(name).context("Add the app first")?;
                         ensure!(
                             !target.requires_full_access(),
-                            "Use `loop network share --all` for full access including shell"
+                            "Use `loop network share --all` for full access, including full access to this computer"
                         );
                     }
                     let net = st.network.as_mut().context("Not in a network")?;
-                    let narrowing = !net.restricted || net.shared.iter().any(|n| !targets.contains(n));
+                    let narrowing =
+                        !net.restricted || net.shared.iter().any(|n| !targets.contains(n));
                     net.restricted = true;
                     net.shared = targets.clone();
                     let mut changed = vec![];
@@ -1257,6 +1368,7 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
             Ok(DaemonData::Network(Status {
                 ok: true,
                 owner: short_device_id(&r.owner),
+                owner_endpoint: r.owner.clone(),
                 revision: r.revision,
                 members: r
                     .members
@@ -1264,6 +1376,7 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                     .map(|(id, d)| (short_device_id(id), d.name.clone()))
                     .collect(),
                 full_access: !n.restricted,
+                solo_default: n.is_solo_default(&me),
                 shared: n.shared.clone(),
                 pending: r
                     .members
@@ -1323,11 +1436,13 @@ mod tests {
                 env_allow: vec![],
                 timeout_secs: 5,
                 description: "Health check".into(),
+                instructions: String::new(),
                 expires_at: None,
                 ephemeral: false,
             },
         );
         let s = SharedDaemon {
+            bridge: crate::daemon::noop_bridge(),
             store: StateStore::new(dir.clone(), st),
             transport: std::sync::Arc::new(PeerTransport::new(endpoint)),
             shutdown_tx: watch::channel(false).0,
@@ -1339,8 +1454,15 @@ mod tests {
         for i in 1..=40u8 {
             let DaemonData::Invite(inv) = handle(
                 &s,
-                Action::Invite {
-                    name: format!("member-{i}"),
+                if i == 1 {
+                    Action::InviteBound {
+                        name: format!("member-{i}"),
+                        endpoint: SecretKey::from_bytes(&[i; 32]).public().to_string(),
+                    }
+                } else {
+                    Action::Invite {
+                        name: format!("member-{i}"),
+                    }
                 },
             )
             .await
@@ -1348,6 +1470,20 @@ mod tests {
                 panic!("expected invite")
             };
             let t = decode_ticket(&inv.ticket.replacen(PREFIX, TICKET_PREFIX, 1)).unwrap();
+            if i == 1 {
+                let other = SecretKey::from_bytes(&[77; 32]).public().to_string();
+                assert!(enroll(
+                    &s,
+                    &other,
+                    t.code.clone(),
+                    Contact {
+                        addrs: vec![],
+                        relay: None
+                    }
+                )
+                .await
+                .is_err());
+            }
             pending.push((SecretKey::from_bytes(&[i; 32]).public().to_string(), t.code));
         }
         assert!(handle(

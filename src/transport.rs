@@ -156,7 +156,7 @@ impl PeerTransport {
         addrs: &[String],
         relay_url: Option<&str>,
     ) -> Result<(iroh::endpoint::Connection, bool)> {
-        let target_id = EndpointId::from_str(endpoint_id).context("Invalid peer EndpointId")?;
+        let target_id = EndpointId::from_str(endpoint_id).context("Invalid Loop ID")?;
         if let Some(existing) = self.find_live_conn(target_id).await {
             return Ok((existing, false));
         }
@@ -180,13 +180,13 @@ impl PeerTransport {
         let addr = build_peer_endpoint_addr(endpoint_id, addrs, relay_url)?;
         let conn = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, LOOP_PIPE_ALPN))
             .await
-            .context("Timed out connecting to peer over QUIC")?
-            .context("Failed to connect to peer over QUIC")?;
+            .context("Timed out connecting to the other computer")?
+            .context("Could not connect to the other computer")?;
 
         let epoch_after = self.peer_revoke_epoch(target_id).await;
         if epoch_after != epoch_before {
             conn.close(403u32.into(), b"peer revoked");
-            return Err(anyhow!("Peer was revoked while dialing"));
+            return Err(anyhow!("That computer lost access while Loop was connecting"));
         }
 
         self.register_conn(&conn).await;
@@ -217,7 +217,7 @@ impl PeerTransport {
         iroh::endpoint::RecvStream,
         bool,
     )> {
-        let target_id = EndpointId::from_str(endpoint_id).context("Invalid peer EndpointId")?;
+        let target_id = EndpointId::from_str(endpoint_id).context("Invalid Loop ID")?;
         let (conn, is_new) = self
             .get_or_connect_peer(endpoint_id, addrs, relay_url)
             .await?;
@@ -231,7 +231,7 @@ impl PeerTransport {
                 let (send, recv) = fresh
                     .open_bi()
                     .await
-                    .context("Failed to open QUIC stream")?;
+                    .context("Could not open a link to the other computer")?;
                 Ok((fresh, send, recv, fresh_is_new))
             }
         }
@@ -291,7 +291,7 @@ pub fn build_peer_endpoint_addr(
     addrs: &[String],
     relay_url: Option<&str>,
 ) -> Result<EndpointAddr> {
-    let id = EndpointId::from_str(endpoint_id).context("Invalid peer EndpointId")?;
+    let id = EndpointId::from_str(endpoint_id).context("Invalid Loop ID")?;
     let mut ep = EndpointAddr::new(id);
     for a in addrs {
         if let Ok(sock) = a.parse::<SocketAddr>() {
@@ -308,7 +308,7 @@ pub fn build_peer_endpoint_addr(
 
 /// Validates a peer EndpointId string early.
 pub fn parse_endpoint_id(raw: &str) -> Result<EndpointId> {
-    EndpointId::from_str(raw.trim()).map_err(|e| anyhow!("Invalid EndpointId \"{raw}\": {e}"))
+    EndpointId::from_str(raw.trim()).map_err(|e| anyhow!("Invalid Loop ID \"{raw}\": {e}"))
 }
 
 /// Copies bytes bidirectionally between a buffered reader/writer pair and a raw peer reader/writer pair.

@@ -167,17 +167,17 @@ pub fn decode_ticket(raw: &str) -> Result<InviteTicket> {
     let trimmed = raw.trim();
     let payload = trimmed
         .strip_prefix(TICKET_PREFIX)
-        .ok_or_else(|| anyhow!("Invalid invite ticket (expected {TICKET_PREFIX}...)"))?;
+        .ok_or_else(|| anyhow!("Invalid invite code (it should start with {TICKET_PREFIX})"))?;
     let bytes = URL_SAFE_NO_PAD
         .decode(payload)
-        .context("Failed to decode base64url invite ticket")?;
+        .context("Could not read the invite code")?;
     let ticket: InviteTicket =
-        serde_json::from_slice(&bytes).context("Failed to parse invite ticket JSON")?;
+        serde_json::from_slice(&bytes).context("Could not read the invite code")?;
     if ticket.v != 1 {
-        return Err(anyhow!("Unsupported invite ticket version {}", ticket.v));
+        return Err(anyhow!("This invite code is from a different version of Loop ({})", ticket.v));
     }
     if ticket.endpoint_id.trim().is_empty() || ticket.code.trim().is_empty() {
-        return Err(anyhow!("Invite ticket is missing endpointId or code"));
+        return Err(anyhow!("The invite code is incomplete"));
     }
     Ok(ticket)
 }
