@@ -467,6 +467,25 @@ async fn run_read_file(home: &Path, args: &Value) -> Result<Value> {
     }))
 }
 
+// Verify the new bytes, including the final length, without returning file
+// contents. For an append only the newly written range is checked.
+async fn read_back_write(path: &Path, offset: u64, expected: &[u8]) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let meta = tokio::fs::symlink_metadata(path).await?;
+    ensure!(meta.is_file() && meta.len() == offset.saturating_add(expected.len() as u64),
+        "The file length changed");
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options.open(path).await?;
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut bytes = Vec::new();
+    file.take(expected.len() as u64 + 1).read_to_end(&mut bytes).await?;
+    ensure!(bytes == expected, "The written content changed");
+    Ok(())
+}
+
 async fn run_write_file(home: &Path, args: &Value) -> Result<Value> {
     let raw_path = args["path"].as_str().context("Missing path")?;
     let content = args["content"].as_str().context("Missing content")?;
@@ -479,6 +498,7 @@ async fn run_write_file(home: &Path, args: &Value) -> Result<Value> {
                 .with_context(|| format!("Cannot create directory \"{}\"", parent.display()))?;
         }
     }
+    let mut offset = 0;
     if append {
         use tokio::io::AsyncWriteExt;
         let mut f = tokio::fs::OpenOptions::new()
@@ -487,6 +507,7 @@ async fn run_write_file(home: &Path, args: &Value) -> Result<Value> {
             .open(&path)
             .await
             .with_context(|| format!("Cannot open \"{}\" for append", path.display()))?;
+        offset = f.metadata().await?.len();
         f.write_all(content.as_bytes()).await.context(super::RunFailure::Unknown)?;
         f.flush().await.context(super::RunFailure::Unknown)?;
     } else {
@@ -494,11 +515,16 @@ async fn run_write_file(home: &Path, args: &Value) -> Result<Value> {
             .await
             .context(super::RunFailure::Unknown)?;
     }
+    read_back_write(&path, offset, content.as_bytes())
+        .await
+        .context(super::RunFailure::Unknown)?;
     Ok(json!({
         "ok": true,
         "path": path.display().to_string(),
         "bytesWritten": content.len(),
         "append": append,
+        "verification": {"verified": true, "method":"read_back", "offset":offset,
+            "scope":if append {"appended_bytes"} else {"file"}},
     }))
 }
 

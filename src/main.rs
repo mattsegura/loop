@@ -24,8 +24,10 @@ mod autostart;
 mod connect;
 mod mcp;
 mod profiles;
+mod reason;
 mod setup;
 mod update;
+mod work;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -54,9 +56,9 @@ impl DaemonBridge for CliDaemonBridge {
         arguments: serde_json::Value,
         operation_id: Option<String>,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
-        Box::pin(async move {
-            mcp::call_direct(data_dir, agent, tool, arguments, operation_id).await
-        })
+        Box::pin(
+            async move { mcp::call_direct(data_dir, agent, tool, arguments, operation_id).await },
+        )
     }
 }
 
@@ -75,7 +77,7 @@ Usage:
   loop logout
   loop account status|login|logout
   loop setup [--check | --no-relay]
-  loop mcp [--agent <name>]
+  loop mcp [--agent <name>] [--capability-token <b64>] [--trusted-issuer-key <hex>]
   loop agents list
   loop agents config [name]
   loop agents inspect [name]
@@ -111,11 +113,13 @@ Usage:
   loop discover [--add] [--only <a,b,...>] [--all]
   loop add <name> [<target>...] [--mcp | --pipe | --shell] [--allow-actions a,b] [--allow-subcmds a,b] [--no-args] [--cwd <dir>] [--env K1,K2] [--timeout 60] [--allow-non-loopback] [--ttl <dur>] [--ephemeral] [--desc <text>] [--instructions <text|@file>] [-- <program> [args...]]
   loop list [query] [--local | --peer <name-or-id>]
+  loop reason [--example]
+  loop work [--example]
   loop inspect <app>
   loop remove <name>
   loop use [--pty|-t] [--dry-run] [--no-input] [--timeout <seconds>] [--operation-id <id>] [--listen <addr>] [--allow-non-loopback] <target> [-- <args...>]
-  loop run [--envelope <path>] [--allow-widen] [--budget-cents <n>] [--allow-host <host>] [--read-only] [--allow-destructive] [--allow-loopback] [--dlp-pattern <pat>] [--fs-write-path <dir>] [--from-vault [svc1,svc2]] [--vault-key <KEY_NAME>] [--vault-dir <path>] [--service <preset>] [--secret-env <SVC:ENV_VAR@UPSTREAM_URL>] [--secret <SVC:ENV_VAR=VALUE@UPSTREAM_URL>] [--clean-env] [--sandbox] [--receipt-out <path>] [--receipt-post <url>] -- <cmd> [args...]
-  loop wrap [--max-spend <usd>] [--budget-cents <n>] [--allow-host <host>] [--from-vault [svc1,svc2]] [--vault-key <KEY_NAME>] [--vault-dir <path>] [--service <preset>] [--secret-env <SVC:ENV_VAR@UPSTREAM_URL>] [--no-auto] [--read-only] [--allow-destructive] [--allow-loopback] [--dlp-pattern <pat>] [--trusted-dlp-host <host>] [--fs-write-path <dir>] [--clean-env] [--sandbox] [--timeout <sec>] [--receipt-out <path>] [--receipt-post <url>] [--] <cmd> [args...]
+  loop run [--envelope <path>] [--allow-widen] [--budget-cents <n>] [--allow-host <host>] [--read-only] [--allow-destructive] [--allow-loopback] [--dlp-pattern <pat>] [--fs-write-path <dir>] [--from-vault [svc1,svc2]] [--from-hub] [--hub-url <url>] [--hub-token <tok>] [--approval-timeout <sec>] [--vault-key <KEY_NAME>] [--vault-dir <path>] [--service <preset>] [--secret-env <SVC:ENV_VAR@UPSTREAM_URL>] [--secret <SVC:ENV_VAR=VALUE@UPSTREAM_URL>] [--clean-env] [--sandbox] [--receipt-out <path>] [--receipt-post <url>] -- <cmd> [args...]
+  loop wrap [--max-spend <usd>] [--budget-cents <n>] [--allow-host <host>] [--from-vault [svc1,svc2]] [--from-hub] [--hub-url <url>] [--hub-token <tok>] [--approval-timeout <sec>] [--vault-key <KEY_NAME>] [--vault-dir <path>] [--service <preset>] [--secret-env <SVC:ENV_VAR@UPSTREAM_URL>] [--no-auto] [--read-only] [--allow-destructive] [--allow-loopback] [--dlp-pattern <pat>] [--trusted-dlp-host <host>] [--fs-write-path <dir>] [--clean-env] [--sandbox] [--timeout <sec>] [--receipt-out <path>] [--receipt-post <url>] [--] <cmd> [args...]
 
 Agents: use loop schema for JSON help. Try loop --json list, then inspect and use.
 Use loop COMMAND --help for details. Put program arguments after --.
@@ -360,13 +364,7 @@ fn format_remaining(expires_at: u64) -> String {
 
 fn sanitize_terminal_text(s: &str) -> String {
     s.chars()
-        .map(|c| {
-            if c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .trim()
         .to_string()
@@ -434,6 +432,8 @@ fn wants_json_from_args(raw: &[String]) -> bool {
                 | "--relay-url"
                 | "--peer"
                 | "--agent"
+                | "--capability-token"
+                | "--trusted-issuer-key"
                 | "--origin"
                 | "--agents"
                 | "--only"
@@ -469,6 +469,9 @@ fn wants_json_from_args(raw: &[String]) -> bool {
                 | "--secret"
                 | "--receipt-out"
                 | "--receipt-post"
+                | "--hub-url"
+                | "--hub-token"
+                | "--approval-timeout"
         ) {
             i += 2;
             continue;
@@ -569,7 +572,11 @@ async fn run_cli() -> Result<i32> {
                     | "--timeout"
                     | "--receipt-out"
                     | "--receipt-post"
-            ) || (tok == "--from-vault" && has_vault_selector(after_lead, idx)) {
+                    | "--hub-url"
+                    | "--hub-token"
+                    | "--approval-timeout"
+            ) || (tok == "--from-vault" && has_vault_selector(after_lead, idx))
+            {
                 idx += 2;
                 continue;
             }
@@ -616,6 +623,8 @@ async fn run_cli() -> Result<i32> {
     let (data_dir, json, args) = split_subcommand_global_flags(lead_dir, lead_json, sub_raw)?;
 
     match sub.as_str() {
+        "reason" => reason::command(&args, json),
+        "work" => work::command(&data_dir, &args),
         "discover" => handle_discover(&data_dir, json, &args).await,
         "run" => handle_run(&data_dir, &args, json).await,
         "update" => update::run(&args, json),
@@ -687,14 +696,20 @@ async fn run_cli() -> Result<i32> {
                 print_json(&status);
             } else {
                 if status.already_running {
-                    println!("Loop is already running on this computer: {} ({})", status.name, status.device_id);
+                    println!(
+                        "Loop is already running on this computer: {} ({})",
+                        status.name, status.device_id
+                    );
                     if name.is_some() || saw_relay_flag {
                         eprintln!(
                             "Note: Loop was already running, so the flags you passed (--name/--no-relay/--relay-url) were not used. Run `loop down && loop up ...` to use them."
                         );
                     }
                 } else {
-                    println!("Loop is running on this computer: {} ({})", status.name, status.device_id);
+                    println!(
+                        "Loop is running on this computer: {} ({})",
+                        status.name, status.device_id
+                    );
                 }
                 println!("Loop ID: {}", status.endpoint_id);
                 println!("Local control file: {}", status.socket);
@@ -851,17 +866,22 @@ async fn run_cli() -> Result<i32> {
                 }
                 DaemonData::Network(n) if json => print_json(&n),
                 DaemonData::Network(n) => {
-                    println!(
-                        "Network version {}. Access for everyone on your network: {}",
-                        n.revision,
-                        if n.full_access {
-                            "all (full access)".to_string()
-                        } else if n.shared.is_empty() {
-                            "nothing".to_string()
-                        } else {
-                            n.shared.join(", ")
-                        }
-                    );
+                    if n.full_access {
+                        println!(
+                            "Network version {}. Access for everyone on your network: all (full access)",
+                            n.revision
+                        );
+                    } else {
+                        println!(
+                            "Network version {}. Sharing: {}. Computers added later start with full access; run `loop network share` again to narrow them.",
+                            n.revision,
+                            if n.shared.is_empty() {
+                                "nothing".to_string()
+                            } else {
+                                n.shared.join(", ")
+                            }
+                        );
+                    }
                     if !n.individual.is_empty() {
                         println!(
                             "Separate access for {}. Run `loop peers` to see it.",
@@ -1152,7 +1172,12 @@ async fn run_cli() -> Result<i32> {
                 }
             }
             let has_delta = add.is_some() || remove.is_some();
-            if usize::from(all) + usize::from(none) + usize::from(only.is_some()) + usize::from(has_delta) > 1 {
+            if usize::from(all)
+                + usize::from(none)
+                + usize::from(only.is_some())
+                + usize::from(has_delta)
+                > 1
+            {
                 return Err(anyhow!(
                     "Cannot combine --all, --only, --none, and --add/--remove on `loop allow`"
                 ));
@@ -1194,10 +1219,8 @@ async fn run_cli() -> Result<i32> {
                         Some(targets) if !targets.is_empty() => {
                             format!(" (Selected: {})", targets.join(", "))
                         }
-                        _ => {
-                            " (Selected: nothing shared yet — pass --only <items> to share)"
-                                .to_string()
-                        }
+                        _ => " (Selected: nothing shared yet — pass --only <items> to share)"
+                            .to_string(),
                     }
                 };
                 let exp = reply
@@ -1728,7 +1751,9 @@ async fn handle_use(lead_dir: PathBuf, lead_json: bool, sub_raw: &[String]) -> R
             )
             .await?
             else {
-                return Err(anyhow!("Loop gave an unexpected answer while looking up the app"));
+                return Err(anyhow!(
+                    "Loop gave an unexpected answer while looking up the app"
+                ));
             };
             let mut matches: Vec<_> = map
                 .targets
@@ -1950,8 +1975,7 @@ fn handle_log(data_dir: &Path, json: bool, args: &[String]) -> Result<i32> {
         }
         return Ok(0);
     }
-    let entries =
-        loop_pipe::audit::read_recent(data_dir, tail, app.as_deref(), caller.as_deref())?;
+    let entries = loop_pipe::audit::read_recent(data_dir, tail, app.as_deref(), caller.as_deref())?;
     if json {
         print_json(&serde_json::json!({"ok": true, "entries": entries}));
         return Ok(0);
@@ -2012,14 +2036,27 @@ async fn handle_list(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
     }
 
     if local_only {
-        let DaemonData::Targets(mut reply) = rpc_call(data_dir, &DaemonRequest::Targets).await? else {
+        let DaemonData::Targets(mut reply) = rpc_call(data_dir, &DaemonRequest::Targets).await?
+        else {
             return Err(anyhow!("Loop gave an unexpected answer (list)"));
         };
         if let Some(ref q) = query {
-            let ql = q.to_lowercase();
-            reply.targets.retain(|t| {
-                t.name.to_lowercase().contains(&ql) || t.summary.to_lowercase().contains(&ql)
-            });
+            let search = loop_pipe::discovery_search::Search::new(q);
+            let mut ranked: Vec<_> = reply
+                .targets
+                .into_iter()
+                .filter_map(|t| {
+                    let actions = if t.kind == "mcp" {
+                        &t.allowed_tools
+                    } else {
+                        &t.allowed_subcommands
+                    };
+                    let score = search.score(&t.name, &t.summary, actions)?;
+                    Some((score, t))
+                })
+                .collect();
+            ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            reply.targets = ranked.into_iter().map(|(_, t)| t).collect();
         }
         if json {
             print_json(&reply);
@@ -2041,13 +2078,15 @@ async fn handle_list(data_dir: &Path, json: bool, args: &[String]) -> Result<i32
         return Ok(0);
     }
 
-    let DaemonData::Map(mut map) =
-        rpc_call(data_dir, &DaemonRequest::Map { query, peer }).await?
+    let ranked = query.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let DaemonData::Map(mut map) = rpc_call(data_dir, &DaemonRequest::Map { query, peer }).await?
     else {
         return Err(anyhow!("Loop gave an unexpected answer (list)"));
     };
-    map.targets
-        .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.machine.cmp(&b.machine)));
+    if !ranked {
+        map.targets
+            .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.machine.cmp(&b.machine)));
+    }
 
     if json {
         print_json(&map);
@@ -2169,7 +2208,9 @@ async fn handle_add(data_dir: &Path, json: bool, args: &[String]) -> Result<i32>
 
     let set_mode = |cur: &mut AddMode, next: AddMode| -> Result<()> {
         if *cur != AddMode::Auto && *cur != next {
-            return Err(anyhow!("Cannot combine --mcp, --pipe, and --shell on `loop add`."));
+            return Err(anyhow!(
+                "Cannot combine --mcp, --pipe, and --shell on `loop add`."
+            ));
         }
         *cur = next;
         Ok(())
@@ -2331,18 +2372,23 @@ async fn handle_add(data_dir: &Path, json: bool, args: &[String]) -> Result<i32>
             let Some((name, rest_pos)) = positionals.split_first() else {
                 return Err(anyhow!(
                     "Usage: loop add <name> {} -- <program> [args...]",
-                    if mode == AddMode::Mcp { "--mcp" } else { "--pipe" }
+                    if mode == AddMode::Mcp {
+                        "--mcp"
+                    } else {
+                        "--pipe"
+                    }
                 ));
             };
             let mut cmd_vec: Vec<String> = rest_pos.to_vec();
             cmd_vec.extend(explicit_cmd);
-            let (program, fixed_args) = cmd_vec.split_first().ok_or_else(|| {
-                anyhow!(
+            let (program, fixed_args) =
+                cmd_vec.split_first().ok_or_else(|| {
+                    anyhow!(
                     "Provide the program after `--`, e.g.: loop add {} {} -- <program> [args...]",
                     name,
                     if mode == AddMode::Mcp { "--mcp" } else { "--pipe" }
                 )
-            })?;
+                })?;
             DaemonRequest::ExposePipe {
                 mcp: mode == AddMode::Mcp,
                 name: name.clone(),
@@ -2731,7 +2777,11 @@ async fn handle_discover(data_dir: &Path, json: bool, args: &[String]) -> Result
             if added_names.is_empty() && errors.is_empty() {
                 println!("No new capabilities to add (all selected items are already in Loop).");
             } else if !added_names.is_empty() {
-                println!("Added {} capability(ies) to Loop: {}", added_names.len(), added_names.join(", "));
+                println!(
+                    "Added {} capability(ies) to Loop: {}",
+                    added_names.len(),
+                    added_names.join(", ")
+                );
             }
             for err in &errors {
                 eprintln!("Could not add {}: {}", err["name"], err["error"]);
@@ -2868,17 +2918,45 @@ async fn wrap_daemon_metadata(data_dir: &Path) -> Option<loop_pipe::envelope::Da
     })
 }
 
+fn resolve_wire_approval_config(
+    requested: bool,
+    hub_url: Option<String>,
+    hub_token: Option<String>,
+    timeout_secs: u64,
+) -> Result<Option<loop_pipe::proxy::WireApprovalConfig>> {
+    if !requested {
+        if hub_token.is_some() {
+            return Err(anyhow!("--hub-token requires --hub-url or --from-hub"));
+        }
+        return Ok(None);
+    }
+    let broker_url = hub_url
+        .or_else(|| std::env::var("LOOP_HUB_URL").ok())
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("--from-hub requires --hub-url or LOOP_HUB_URL"))?;
+    let auth_token = hub_token
+        .or_else(|| std::env::var("LOOP_HUB_TOKEN").ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    Ok(Some(loop_pipe::proxy::WireApprovalConfig {
+        broker_url,
+        auth_token,
+        timeout_secs: timeout_secs.max(1),
+    }))
+}
+
 async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {
     use loop_pipe::envelope::{AutonomousEnvelope, PhantomTokenBinding};
     use loop_pipe::wrap::{
-        parse_secret_spec, post_receipt_to_hub, resolve_bindings, run_wrapped_with_context,
-        sign_receipt_with_device_key, write_receipt_file, WrapConfig,
+        fetch_hub_bindings, parse_secret_spec, post_receipt_to_hub, resolve_bindings,
+        run_wrapped_with_context, sign_receipt_with_device_key, write_receipt_file, WrapConfig,
     };
     use std::time::Duration;
 
     let Some(sep_idx) = args.iter().position(|a| a == "--") else {
         return Err(anyhow!(
-            "Usage: loop run [--envelope <path>] [--allow-widen] [--budget-cents <n>] [--allow-host <host>]... [--read-only] [--allow-destructive] [--allow-loopback] [--dlp-pattern <pat>]... [--fs-write-path <dir>]... [--from-vault [svc1,svc2]] [--vault-key <KEY_NAME>] [--vault-dir <path>] [--service <preset>]... [--secret-env <SVC:ENV_VAR@UPSTREAM_URL>]... [--secret <SVC:ENV_VAR=VALUE@UPSTREAM_URL>]... [--clean-env] [--sandbox] [--receipt-out <path>] [--receipt-post <url>] -- <cmd> [args...]"
+            "Usage: loop run [--envelope <path>] [--allow-widen] [--budget-cents <n>] [--allow-host <host>]... [--read-only] [--allow-destructive] [--allow-loopback] [--from-hub] [--hub-url <url>] [--hub-token <tok>] [--approval-timeout <sec>] [--from-vault [svc1,svc2]] [--service <preset>]... -- <cmd> [args...]"
         ));
     };
 
@@ -2907,6 +2985,10 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
     let mut timeout_secs: Option<u64> = None;
     let mut receipt_out: Option<PathBuf> = None;
     let mut receipt_post: Option<String> = None;
+    let mut from_hub = false;
+    let mut hub_url = None;
+    let mut hub_token = None;
+    let mut approval_timeout_secs = 300u64;
 
     let mut i = 0;
     while i < opt_args.len() {
@@ -2952,6 +3034,26 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
             }
             "--from-vault" | "--vault-key" | "--vault-dir" => {
                 vault.parse(opt_args, &mut i, true)?
+            }
+            "--from-hub" => {
+                from_hub = true;
+                i += 1;
+            }
+            "--hub-url" => {
+                hub_url = Some(next_val(opt_args, &mut i, "--hub-url")?.to_string());
+            }
+            "--hub-token" => {
+                hub_token = Some(next_val(opt_args, &mut i, "--hub-token")?.to_string());
+            }
+            "--approval-timeout" => {
+                let raw = next_val(opt_args, &mut i, "--approval-timeout")?;
+                approval_timeout_secs = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| {
+                        anyhow!("--approval-timeout requires positive integer seconds")
+                    })?;
             }
             "--service" => services.push(next_val(opt_args, &mut i, "--service")?.to_owned()),
             "--secret-env" => {
@@ -3002,23 +3104,41 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
         let parsed = AutonomousEnvelope::from_json_strict(&raw)
             .with_context(|| format!("Failed to parse envelope JSON {}", path.display()))?;
         if parsed.signature.is_some() || parsed.signer_public_key.is_some() {
-            parsed
-                .verify_envelope_signature()
-                .with_context(|| {
-                    format!(
-                        "Envelope signature verification failed for {}",
-                        path.display()
-                    )
-                })?;
+            parsed.verify_envelope_signature().with_context(|| {
+                format!(
+                    "Envelope signature verification failed for {}",
+                    path.display()
+                )
+            })?;
         }
         Some(parsed)
     } else {
         None
     };
 
+    let wire_approval = resolve_wire_approval_config(
+        from_hub || hub_url.is_some(),
+        hub_url,
+        hub_token,
+        approval_timeout_secs,
+    )?;
+    let auto_approval = wire_approval.is_some() && !allow_destructive && !read_only;
+
     let (vault_dir, items) = vault.load().await?;
-    let (bindings, service_hosts) =
+    let (mut bindings, mut service_hosts) =
         resolve_bindings(&services, &secret_envs, items, false, bindings)?;
+    if from_hub {
+        let config = wire_approval
+            .as_ref()
+            .ok_or_else(|| anyhow!("--from-hub requires a Loop Hub URL"))?;
+        let (hub_bindings, hub_hosts) =
+            fetch_hub_bindings(&config.broker_url, config.auth_token.as_deref()).await?;
+        for binding in hub_bindings {
+            bindings.retain(|existing| !existing.service.eq_ignore_ascii_case(&binding.service));
+            bindings.push(binding);
+        }
+        service_hosts.extend(hub_hosts);
+    }
 
     let has_policy_overrides = budget_cents.is_some()
         || !allow_hosts.is_empty()
@@ -3028,7 +3148,8 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
         || allow_loopback
         || !dlp_patterns.is_empty()
         || !trusted_dlp_hosts.is_empty()
-        || !fs_write_paths.is_empty();
+        || !fs_write_paths.is_empty()
+        || auto_approval;
 
     let envelope = if let Some(base) = loaded_envelope {
         if !has_policy_overrides {
@@ -3061,6 +3182,9 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
                 {
                     env.network.allowed_methods.push("DELETE".into());
                 }
+            }
+            if auto_approval {
+                env.reputation_risk.require_approval_for_destructive = true;
             }
             if allow_loopback {
                 env.network.allow_loopback = true;
@@ -3103,9 +3227,10 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
                 }
             }
             if read_only {
-                candidate.network.allowed_methods.retain(|m| {
-                    m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD")
-                });
+                candidate
+                    .network
+                    .allowed_methods
+                    .retain(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"));
                 candidate.reputation_risk.allow_destructive_writes = false;
             }
             if allow_destructive {
@@ -3118,6 +3243,9 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
                 {
                     candidate.network.allowed_methods.push("DELETE".into());
                 }
+            }
+            if auto_approval {
+                candidate.reputation_risk.require_approval_for_destructive = true;
             }
             if allow_loopback {
                 candidate.network.allow_loopback = true;
@@ -3139,9 +3267,7 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
                     .collect();
             }
             base.attenuate(&candidate).map_err(|e| {
-                anyhow!(
-                    "Refusing to widen loaded --envelope (pass --allow-widen to override): {e}"
-                )
+                anyhow!("Refusing to widen loaded --envelope (pass --allow-widen to override): {e}")
             })?
         }
     } else {
@@ -3171,6 +3297,9 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
             {
                 env.network.allowed_methods.push("DELETE".into());
             }
+        }
+        if auto_approval {
+            env.reputation_risk.require_approval_for_destructive = true;
         }
         if allow_loopback {
             env.network.allow_loopback = true;
@@ -3204,6 +3333,7 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
             sandbox,
             timeout: timeout_secs.map(Duration::from_secs),
             capture_output: json,
+            wire_approval,
         },
         None,
         vault_dir.as_deref(),
@@ -3263,6 +3393,10 @@ struct ParsedWrapArgs {
     timeout_secs: Option<u64>,
     receipt_out: Option<PathBuf>,
     receipt_post: Option<String>,
+    from_hub: bool,
+    hub_url: Option<String>,
+    hub_token: Option<String>,
+    approval_timeout_secs: u64,
     program: String,
     cmd_args: Vec<String>,
 }
@@ -3274,9 +3408,9 @@ fn parse_usd_to_cents(raw: &str) -> Result<u64> {
             "--max-spend requires a non-negative USD amount (e.g. 5 or 2.50)"
         ));
     }
-    let val: f64 = cleaned.parse().map_err(|_| {
-        anyhow!("--max-spend requires a non-negative USD amount (e.g. 5 or 2.50)")
-    })?;
+    let val: f64 = cleaned
+        .parse()
+        .map_err(|_| anyhow!("--max-spend requires a non-negative USD amount (e.g. 5 or 2.50)"))?;
     if !val.is_finite() || val < 0.0 || val > (u64::MAX as f64 / 100.0) {
         return Err(anyhow!(
             "--max-spend amount is out of range (expected non-negative USD)"
@@ -3305,6 +3439,10 @@ fn parse_wrap_args(lead_json: bool, sub_raw: &[String]) -> Result<ParsedWrapArgs
     let mut timeout_secs: Option<u64> = None;
     let mut receipt_out: Option<PathBuf> = None;
     let mut receipt_post: Option<String> = None;
+    let mut from_hub = false;
+    let mut hub_url = None;
+    let mut hub_token = None;
+    let mut approval_timeout_secs = 300u64;
 
     let mut i = 0usize;
     let mut cmd_start: Option<usize> = None;
@@ -3325,6 +3463,26 @@ fn parse_wrap_args(lead_json: bool, sub_raw: &[String]) -> Result<ParsedWrapArgs
             }
             "--from-vault" | "--vault-key" | "--vault-dir" => {
                 vault.parse(sub_raw, &mut i, false)?
+            }
+            "--from-hub" => {
+                from_hub = true;
+                i += 1;
+            }
+            "--hub-url" => {
+                hub_url = Some(next_val(sub_raw, &mut i, "--hub-url")?.to_string());
+            }
+            "--hub-token" => {
+                hub_token = Some(next_val(sub_raw, &mut i, "--hub-token")?.to_string());
+            }
+            "--approval-timeout" => {
+                let raw = next_val(sub_raw, &mut i, "--approval-timeout")?;
+                approval_timeout_secs = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| {
+                        anyhow!("--approval-timeout requires positive integer seconds")
+                    })?;
             }
             "--max-spend" => {
                 let raw = next_val(sub_raw, &mut i, "--max-spend")?;
@@ -3415,13 +3573,11 @@ fn parse_wrap_args(lead_json: bool, sub_raw: &[String]) -> Result<ParsedWrapArgs
 
     let Some(start) = cmd_start else {
         return Err(anyhow!(
-            "Usage: loop wrap [--max-spend <usd>] [--allow-host <host>]... [--from-vault [svc1,svc2]] [--vault-key <KEY_NAME>] [--vault-dir <path>] [--service <preset>]... [--no-auto] [--read-only] [--sandbox] [--clean-env] [--timeout <sec>] [--receipt-out <path>] [--receipt-post <url>] [--] <cmd> [args...]"
+            "Usage: loop wrap [--max-spend <usd>] [--allow-host <host>]... [--from-hub] [--hub-url <url>] [--hub-token <tok>] [--approval-timeout <sec>] [--from-vault [svc1,svc2]] [--service <preset>]... [--no-auto] [--read-only] [--sandbox] [--clean-env] [--timeout <sec>] [--] <cmd> [args...]"
         ));
     };
     let Some((program, cmd_args)) = sub_raw[start..].split_first() else {
-        return Err(anyhow!(
-            "Usage: loop wrap [options] [--] <cmd> [args...]"
-        ));
+        return Err(anyhow!("Usage: loop wrap [options] [--] <cmd> [args...]"));
     };
 
     Ok(ParsedWrapArgs {
@@ -3444,6 +3600,10 @@ fn parse_wrap_args(lead_json: bool, sub_raw: &[String]) -> Result<ParsedWrapArgs
         timeout_secs,
         receipt_out,
         receipt_post,
+        from_hub,
+        hub_url,
+        hub_token,
+        approval_timeout_secs,
         program: program.clone(),
         cmd_args: cmd_args.to_vec(),
     })
@@ -3452,7 +3612,7 @@ fn parse_wrap_args(lead_json: bool, sub_raw: &[String]) -> Result<ParsedWrapArgs
 async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Result<i32> {
     use loop_pipe::envelope::AutonomousEnvelope;
     use loop_pipe::wrap::{
-        post_receipt_to_hub, resolve_bindings, run_wrapped_with_context,
+        fetch_hub_bindings, post_receipt_to_hub, resolve_bindings, run_wrapped_with_context,
         sign_receipt_with_device_key, write_receipt_file, WrapConfig,
     };
     use std::collections::HashSet;
@@ -3460,21 +3620,39 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
 
     let parsed = parse_wrap_args(lead_json, sub_raw)?;
     let data_dir = parsed.data_dir.as_deref().unwrap_or(data_dir);
+    let wire_approval = resolve_wire_approval_config(
+        parsed.from_hub || parsed.hub_url.is_some(),
+        parsed.hub_url.clone(),
+        parsed.hub_token.clone(),
+        parsed.approval_timeout_secs,
+    )?;
+    let auto_approval = wire_approval.is_some() && !parsed.allow_destructive && !parsed.read_only;
     let (vault_dir, items) = parsed.vault.load().await?;
-    let (bindings, service_hosts) = resolve_bindings(
+    let (mut bindings, mut service_hosts) = resolve_bindings(
         &parsed.services,
         &parsed.secret_envs,
         items,
         !parsed.no_auto,
         Vec::new(),
     )?;
+    if parsed.from_hub {
+        let config = wire_approval
+            .as_ref()
+            .ok_or_else(|| anyhow!("--from-hub requires a Loop Hub URL"))?;
+        let (hub_bindings, hub_hosts) =
+            fetch_hub_bindings(&config.broker_url, config.auth_token.as_deref()).await?;
+        for binding in hub_bindings {
+            bindings.retain(|existing| !existing.service.eq_ignore_ascii_case(&binding.service));
+            bindings.push(binding);
+        }
+        service_hosts.extend(hub_hosts);
+    }
     let daemon = wrap_daemon_metadata(data_dir).await;
 
     let mut envelope = AutonomousEnvelope::default();
     if let Some(cents) = parsed.budget_cents {
         envelope.capital.max_budget_cents = cents;
-        if envelope.capital.max_single_tx_cents == 0
-            || envelope.capital.max_single_tx_cents > cents
+        if envelope.capital.max_single_tx_cents == 0 || envelope.capital.max_single_tx_cents > cents
         {
             envelope.capital.max_single_tx_cents = cents;
         }
@@ -3506,6 +3684,9 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
         {
             envelope.network.allowed_methods.push("DELETE".into());
         }
+    }
+    if auto_approval {
+        envelope.reputation_risk.require_approval_for_destructive = true;
     }
     if parsed.allow_loopback {
         envelope.network.allow_loopback = true;
@@ -3561,6 +3742,7 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
             sandbox: parsed.sandbox,
             timeout: parsed.timeout_secs.map(Duration::from_secs),
             capture_output: parsed.json,
+            wire_approval,
         },
         daemon,
         vault_dir.as_deref(),
@@ -3593,7 +3775,10 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
         let r = &outcome.receipt;
         let spent = format!("${:.2}", r.spent_cents as f64 / 100.0);
         let tokens = if r.llm_input_tokens > 0 || r.llm_output_tokens > 0 {
-            format!(" | tokens: {}in/{}out", r.llm_input_tokens, r.llm_output_tokens)
+            format!(
+                " | tokens: {}in/{}out",
+                r.llm_input_tokens, r.llm_output_tokens
+            )
         } else {
             String::new()
         };
@@ -3676,24 +3861,14 @@ mod tests {
         assert!(wants_json_from_args(&vec_s(&["schema", "bogus"])));
         assert!(wants_json_from_args(&vec_s(&["--json", "status"])));
         assert!(wants_json_from_args(&vec_s(&[
-            "use",
-            "box/git",
-            "--json",
-            "--",
-            "status"
+            "use", "box/git", "--json", "--", "status"
         ])));
         // `--json` after target's positional command arg belongs to the target, not Loop.
         assert!(!wants_json_from_args(&vec_s(&[
-            "use",
-            "box/git",
-            "status",
-            "--json"
+            "use", "box/git", "status", "--json"
         ])));
         assert!(!wants_json_from_args(&vec_s(&[
-            "use",
-            "box/git",
-            "--",
-            "--json"
+            "use", "box/git", "--", "--json"
         ])));
         // `loop wrap`: `--json` before command belongs to Loop; after command belongs to child.
         assert!(wants_json_from_args(&vec_s(&[
@@ -3779,7 +3954,15 @@ mod tests {
         // Explicit `--` separator also supported.
         let p2 = parse_wrap_args(
             true,
-            &vec_s(&["--no-auto", "--read-only", "--", "python3", "agent.py", "--max-spend", "99"]),
+            &vec_s(&[
+                "--no-auto",
+                "--read-only",
+                "--",
+                "python3",
+                "agent.py",
+                "--max-spend",
+                "99",
+            ]),
         )
         .unwrap();
         assert!(p2.json);

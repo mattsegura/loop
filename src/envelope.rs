@@ -4,10 +4,10 @@
 // Atomic Fan-Out Budget Split, Aho-Corasick DLP & Streaming Redaction, Capital Ceilings,
 // Reputation Risk Gates, LLM Token Metering, and Live Circuit-Breaker Enforcement.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -18,8 +18,8 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::sync::Notify;
-use zeroize::Zeroize;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::identity::{hex_encode, now_unix_secs, random_bytes, sha256_hex};
 
@@ -152,6 +152,10 @@ pub struct ReputationRiskPolicy {
     pub allow_public_publish: bool,
     #[serde(default)]
     pub allow_destructive_writes: bool,
+    /// When true, destructive requests pause for an out-of-process wire approval instead of
+    /// being denied immediately. This is deliberately false by default for compatibility.
+    #[serde(default)]
+    pub require_approval_for_destructive: bool,
 }
 
 /// Circuit breaker thresholds for velocity, upstream failures, 4xx thrashing, and exfiltration attempts.
@@ -252,7 +256,8 @@ impl AutonomousEnvelope {
     /// Computes domain-separated canonical signing bytes:
     /// `loop/vnext/envelope/v1:` + recursively key-sorted compact JSON without `"signature"`.
     pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>> {
-        let mut val = serde_json::to_value(self).context("Failed to serialize envelope for signing")?;
+        let mut val =
+            serde_json::to_value(self).context("Failed to serialize envelope for signing")?;
         if let Value::Object(ref mut map) = val {
             map.remove("signature");
         }
@@ -368,7 +373,8 @@ impl AutonomousEnvelope {
                     for (ck, cv) in cap_obj {
                         match ck.as_str() {
                             "max_budget_cents" | "maxBudgetCents" => {
-                                env.capital.max_budget_cents = expect_u64(cv, "capital.max_budget_cents")?;
+                                env.capital.max_budget_cents =
+                                    expect_u64(cv, "capital.max_budget_cents")?;
                             }
                             "max_single_tx_cents" | "maxSingleTxCents" => {
                                 env.capital.max_single_tx_cents =
@@ -484,7 +490,11 @@ impl AutonomousEnvelope {
                                 env.reputation_risk.allow_public_publish = expect_bool(rv, rk)?;
                             }
                             "allow_destructive_writes" | "allowDestructiveWrites" => {
-                                env.reputation_risk.allow_destructive_writes =
+                                env.reputation_risk.allow_destructive_writes = expect_bool(rv, rk)?;
+                            }
+                            "require_approval_for_destructive"
+                            | "requireApprovalForDestructive" => {
+                                env.reputation_risk.require_approval_for_destructive =
                                     expect_bool(rv, rk)?;
                             }
                             "regulated_domains_denied" | "regulatedDomainsDenied" => {
@@ -507,8 +517,7 @@ impl AutonomousEnvelope {
                                 env.circuit_breaker.max_consecutive_errors = expect_u32(cv, ck)?;
                             }
                             "max_exfiltration_attempts" | "maxExfiltrationAttempts" => {
-                                env.circuit_breaker.max_exfiltration_attempts =
-                                    expect_u32(cv, ck)?;
+                                env.circuit_breaker.max_exfiltration_attempts = expect_u32(cv, ck)?;
                             }
                             "thrash_max_repeats" | "thrashMaxRepeats" => {
                                 env.circuit_breaker.thrash_max_repeats = expect_u32(cv, ck)?;
@@ -622,9 +631,7 @@ impl AutonomousEnvelope {
         if let Some(parent_exp) = self.expires_at_unix {
             match child.expires_at_unix {
                 None => {
-                    bail!(
-                        "Attenuation denied: child cannot remove parent expiry ({parent_exp})"
-                    );
+                    bail!("Attenuation denied: child cannot remove parent expiry ({parent_exp})");
                 }
                 Some(child_exp) if child_exp > parent_exp => {
                     bail!(
@@ -637,7 +644,9 @@ impl AutonomousEnvelope {
 
         // 3. Network axis
         if child.network.allow_loopback && !self.network.allow_loopback {
-            bail!("Attenuation denied: child cannot enable allow_loopback when parent disallows it");
+            bail!(
+                "Attenuation denied: child cannot enable allow_loopback when parent disallows it"
+            );
         }
 
         for ch in &child.network.allowed_hosts {
@@ -686,9 +695,7 @@ impl AutonomousEnvelope {
                 !c_norm.is_empty() && path_matches_prefix(&p_norm, &c_norm)
             });
             if !retained {
-                bail!(
-                    "Attenuation denied: child dropped parent denied_path_prefix \"{p_denied}\""
-                );
+                bail!("Attenuation denied: child dropped parent denied_path_prefix \"{p_denied}\"");
             }
         }
 
@@ -703,9 +710,7 @@ impl AutonomousEnvelope {
                 .iter()
                 .any(|c_pat| c_pat == p_pat)
             {
-                bail!(
-                    "Attenuation denied: child dropped a required parent dlp_block_pattern"
-                );
+                bail!("Attenuation denied: child dropped a required parent dlp_block_pattern");
             }
         }
 
@@ -748,6 +753,14 @@ impl AutonomousEnvelope {
         {
             bail!(
                 "Attenuation denied: child cannot enable allow_destructive_writes when parent disallows it"
+            );
+        }
+        if child.reputation_risk.require_approval_for_destructive
+            && !self.reputation_risk.require_approval_for_destructive
+            && !self.reputation_risk.allow_destructive_writes
+        {
+            bail!(
+                "Attenuation denied: child cannot add destructive approval authority when parent denies destructive writes"
             );
         }
 
@@ -847,6 +860,106 @@ impl AutonomousEnvelope {
             .ok_or_else(|| anyhow!("Parent spent_cents overflow during budget reservation"))?;
         Ok(attenuated)
     }
+}
+
+/// Verifies a base64url-encoded signed capability envelope against a pinned Ed25519 issuer key.
+///
+/// The token may contain either a bare `AutonomousEnvelope` JSON object or
+/// `{ "attenuationChain": [...], "envelope": {...} }`. Every chain member must be signed by
+/// the trusted issuer, unexpired, and a strict monotonic attenuation of its parent.
+pub fn verify_capability_token(
+    token_b64: &str,
+    trusted_pubkey_hex: &str,
+    now_unix: u64,
+) -> Result<AutonomousEnvelope> {
+    let trusted = hex_decode(trusted_pubkey_hex)
+        .filter(|bytes| bytes.len() == 32)
+        .ok_or_else(|| anyhow!("Trusted issuer key must be exactly 32 bytes of hex"))?;
+    let token = token_b64.trim();
+    if token.is_empty() {
+        bail!("Capability token is empty");
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(token)
+        .or_else(|_| URL_SAFE.decode(token))
+        .context("Capability token is not valid base64url")?;
+    let value: Value =
+        serde_json::from_slice(&decoded).context("Capability token JSON is invalid")?;
+
+    let parse_envelope = |value: &Value| -> Result<AutonomousEnvelope> {
+        AutonomousEnvelope::from_json_strict(&serde_json::to_string(value)?)
+    };
+
+    let mut chain = Vec::new();
+    let envelope = if value.get("envelope").is_some() {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| anyhow!("Capability token document must be an object"))?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "envelope" | "attenuationChain" | "attenuation_chain"
+            ) {
+                bail!("Unknown capability token field: {key}");
+            }
+        }
+        if let Some(items) = obj
+            .get("attenuationChain")
+            .or_else(|| obj.get("attenuation_chain"))
+        {
+            let items = items
+                .as_array()
+                .ok_or_else(|| anyhow!("attenuationChain must be an array"))?;
+            if items.len() > MAX_ATTENUATION_DEPTH as usize {
+                bail!("Capability attenuation chain exceeds maximum depth");
+            }
+            for item in items {
+                chain.push(parse_envelope(item)?);
+            }
+        }
+        parse_envelope(
+            obj.get("envelope")
+                .ok_or_else(|| anyhow!("Capability token is missing envelope"))?,
+        )?
+    } else {
+        parse_envelope(&value)?
+    };
+    chain.push(envelope);
+
+    for item in &chain {
+        let signer = item
+            .signer_public_key
+            .as_deref()
+            .ok_or_else(|| anyhow!("Capability envelope is missing signer_public_key"))?;
+        let signer_bytes = decode_fixed_key_or_sig(signer, 32)?;
+        if signer_bytes != trusted {
+            bail!("Capability envelope signer is not the trusted issuer");
+        }
+        item.verify_envelope_signature()?;
+        let expires = item
+            .expires_at_unix
+            .ok_or_else(|| anyhow!("Capability envelope must have an expiry"))?;
+        if now_unix >= expires {
+            bail!("Capability envelope has expired");
+        }
+    }
+
+    for pair in chain.windows(2) {
+        let parent = &pair[0];
+        let child = &pair[1];
+        if child.parent_envelope_id.as_deref() != Some(parent.id.as_str())
+            || child.attenuation_depth != parent.attenuation_depth.saturating_add(1)
+        {
+            bail!("Capability attenuation chain linkage is invalid");
+        }
+        parent
+            .attenuate(child)
+            .context("Capability attenuation chain widens authority")?;
+    }
+
+    chain
+        .pop()
+        .ok_or_else(|| anyhow!("Capability token has no envelope"))
 }
 
 fn canonicalize_json_value(val: Value) -> Value {
@@ -1004,11 +1117,22 @@ pub struct PhantomTokenBinding {
     pub inject_prefix: String,
     pub allowed_methods: Vec<String>,
     pub allowed_path_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_hub_url: Option<String>,
+    #[serde(skip_serializing)]
+    pub oauth_hub_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_expires_at: Option<u64>,
 }
 
 impl Drop for PhantomTokenBinding {
     fn drop(&mut self) {
         self.real_secret.zeroize();
+        if let Some(token) = self.oauth_hub_token.as_mut() {
+            token.zeroize();
+        }
     }
 }
 
@@ -1026,6 +1150,13 @@ impl fmt::Debug for PhantomTokenBinding {
             .field("inject_prefix", &self.inject_prefix)
             .field("allowed_methods", &self.allowed_methods)
             .field("allowed_path_prefixes", &self.allowed_path_prefixes)
+            .field("oauth_connection_id", &self.oauth_connection_id)
+            .field("oauth_hub_url", &self.oauth_hub_url)
+            .field(
+                "oauth_hub_token",
+                &self.oauth_hub_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("oauth_expires_at", &self.oauth_expires_at)
             .finish()
     }
 }
@@ -1039,10 +1170,53 @@ impl PhantomTokenBinding {
         real_secret: impl Into<String>,
         upstream_base_url: impl Into<String>,
     ) -> Result<Self> {
-        let service = service.into().trim().to_string();
-        let env_var = env_var.into().trim().to_string();
-        let mut real_secret = zeroize::Zeroizing::new(real_secret.into());
-        let upstream_base_url = upstream_base_url.into().trim().to_string();
+        Self::build(
+            service.into(),
+            env_var.into(),
+            real_secret.into(),
+            upstream_base_url.into(),
+            false,
+        )
+    }
+
+    /// Creates an OAuth-backed binding whose access token is obtained lazily from Loop Hub.
+    pub fn new_oauth(
+        service: impl Into<String>,
+        env_var: impl Into<String>,
+        upstream_base_url: impl Into<String>,
+        connection_id: impl Into<String>,
+        hub_url: impl Into<String>,
+        hub_token: Option<String>,
+    ) -> Result<Self> {
+        let mut binding = Self::build(
+            service.into(),
+            env_var.into(),
+            String::new(),
+            upstream_base_url.into(),
+            true,
+        )?;
+        let connection_id = connection_id.into().trim().to_string();
+        let hub_url = hub_url.into().trim().to_string();
+        if connection_id.is_empty() || hub_url.is_empty() {
+            bail!("OAuth binding requires connection_id and hub_url");
+        }
+        binding.oauth_connection_id = Some(connection_id);
+        binding.oauth_hub_url = Some(hub_url);
+        binding.oauth_hub_token = hub_token.filter(|token| !token.trim().is_empty());
+        Ok(binding)
+    }
+
+    fn build(
+        service: String,
+        env_var: String,
+        real_secret: String,
+        upstream_base_url: String,
+        allow_empty_secret: bool,
+    ) -> Result<Self> {
+        let service = service.trim().to_string();
+        let env_var = env_var.trim().to_string();
+        let mut real_secret = zeroize::Zeroizing::new(real_secret);
+        let upstream_base_url = upstream_base_url.trim().to_string();
 
         if service.is_empty() {
             bail!("Phantom token binding requires a non-empty service name");
@@ -1062,7 +1236,7 @@ impl PhantomTokenBinding {
         {
             bail!("Invalid environment variable name \"{env_var}\"");
         }
-        if real_secret.is_empty() {
+        if real_secret.is_empty() && !allow_empty_secret {
             bail!("Phantom token binding requires a non-empty secret value");
         }
 
@@ -1082,6 +1256,10 @@ impl PhantomTokenBinding {
             inject_prefix: "Bearer ".into(),
             allowed_methods: Vec::new(),
             allowed_path_prefixes: Vec::new(),
+            oauth_connection_id: None,
+            oauth_hub_url: None,
+            oauth_hub_token: None,
+            oauth_expires_at: None,
         })
     }
 
@@ -1308,9 +1486,7 @@ pub fn normalize_host(raw: &str) -> String {
     } else {
         trimmed
     };
-    without_brackets
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    without_brackets.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Parses non-standard `inet_aton`-style numeric IPv4 forms (`0x7f000001`, `2130706433`,
@@ -1771,16 +1947,81 @@ fn redact_bytes_with_variants(input: &[u8], variants: &[Vec<u8>]) -> Vec<u8> {
 
 fn redact_str_with_variants(input: &str, variants: &[Vec<u8>]) -> String {
     let redacted = redact_bytes_with_variants(input.as_bytes(), variants);
-    String::from_utf8(redacted).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    String::from_utf8(redacted)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Bounded sliding-window streaming redactor backed by a shared precompiled `AhoCorasick`.
+struct RedactionMatcher {
+    base_variants: Vec<Vec<u8>>,
+    oauth_secrets: HashMap<String, Zeroizing<String>>,
+    variants: Vec<Vec<u8>>,
+    ac: Option<Arc<AhoCorasick>>,
+    max_variant_len: usize,
+    variants_have_newline: bool,
+}
+
+impl RedactionMatcher {
+    fn new(mut variants: Vec<Vec<u8>>) -> Self {
+        variants.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        variants.dedup();
+        let base_variants = variants.clone();
+        let max_variant_len = variants.iter().map(Vec::len).max().unwrap_or(0);
+        let variants_have_newline = variants.iter().any(|v| v.contains(&b'\n'));
+        let ac = build_leftmost_longest_ac(&variants).map(Arc::new);
+        Self {
+            base_variants,
+            oauth_secrets: HashMap::new(),
+            variants,
+            ac,
+            max_variant_len,
+            variants_have_newline,
+        }
+    }
+
+    fn replace_oauth_secret(&mut self, connection_id: String, secret: String) {
+        self.oauth_secrets
+            .insert(connection_id, Zeroizing::new(secret));
+        self.rebuild();
+    }
+
+    fn remove_oauth_secret(&mut self, connection_id: &str) {
+        if self.oauth_secrets.remove(connection_id).is_some() {
+            self.rebuild();
+        }
+    }
+
+    fn rebuild(&mut self) {
+        for variant in &mut self.variants {
+            variant.zeroize();
+        }
+        self.variants = self.base_variants.clone();
+        for secret in self.oauth_secrets.values() {
+            self.variants.extend(secret_variants(secret));
+        }
+        self.variants.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        self.variants.dedup();
+        self.max_variant_len = self.variants.iter().map(Vec::len).max().unwrap_or(0);
+        self.variants_have_newline = self.variants.iter().any(|v| v.contains(&b'\n'));
+        self.ac = build_leftmost_longest_ac(&self.variants).map(Arc::new);
+    }
+}
+
+impl Drop for RedactionMatcher {
+    fn drop(&mut self) {
+        for variant in &mut self.base_variants {
+            variant.zeroize();
+        }
+        for variant in &mut self.variants {
+            variant.zeroize();
+        }
+    }
+}
+
+/// Bounded sliding-window streaming redactor backed by a live shared `AhoCorasick` matcher.
 /// Guarantees cross-chunk secret redaction (with `overlap = max_secret_len - 1`) while
 /// flushing immediately on `\n` boundaries when no secret variant contains `\n` (zero-stall SSE!).
 pub struct StreamRedactor {
-    ac: Option<Arc<AhoCorasick>>,
-    overlap: usize,
-    flush_on_newline: bool,
+    matcher: Arc<RwLock<RedactionMatcher>>,
     enabled: bool,
     pending: Vec<u8>,
 }
@@ -1791,7 +2032,8 @@ impl StreamRedactor {
         if !self.enabled {
             return chunk.to_vec();
         }
-        let Some(ref ac) = self.ac else {
+        let matcher = self.matcher.read().unwrap_or_else(|e| e.into_inner());
+        let Some(ref ac) = matcher.ac else {
             return chunk.to_vec();
         };
         if chunk.is_empty() {
@@ -1799,8 +2041,9 @@ impl StreamRedactor {
         }
         self.pending.extend_from_slice(chunk);
 
-        let mut safe_cutoff = self.pending.len().saturating_sub(self.overlap);
-        if self.flush_on_newline {
+        let overlap = matcher.max_variant_len.saturating_sub(1);
+        let mut safe_cutoff = self.pending.len().saturating_sub(overlap);
+        if !matcher.variants_have_newline {
             if let Some(nl_pos) = self.pending.iter().rposition(|&b| b == b'\n') {
                 safe_cutoff = safe_cutoff.max(nl_pos + 1);
             }
@@ -1851,8 +2094,9 @@ impl StreamRedactor {
         if !self.enabled {
             return tail;
         }
-        match self.ac {
-            Some(ref ac) => redact_bytes_with_ac(&zeroize::Zeroizing::new(tail), ac),
+        let matcher = self.matcher.read().unwrap_or_else(|e| e.into_inner());
+        match matcher.ac {
+            Some(ref ac) => redact_bytes_with_ac(&Zeroizing::new(tail), ac),
             None => tail,
         }
     }
@@ -2150,6 +2394,14 @@ pub enum Decision {
         code: String,
         reason: String,
     },
+    RequireApproval {
+        event_id: u64,
+        reason: String,
+        method: String,
+        host: String,
+        path: String,
+        risk_class: String,
+    },
 }
 
 impl Decision {
@@ -2175,6 +2427,12 @@ struct RuntimeState {
     denied_requests: u64,
 }
 
+struct OAuthCacheEntry {
+    access_token: Zeroizing<String>,
+    expires_at: Option<u64>,
+    token_type: Option<String>,
+}
+
 impl RuntimeState {
     fn push_event(&mut self, ev: ProxyAuditEvent) {
         if self.events.len() >= MAX_AUDIT_EVENTS {
@@ -2196,10 +2454,8 @@ impl RuntimeState {
 pub struct EnvelopeRuntime {
     envelope: AutonomousEnvelope,
     bindings: Vec<PhantomTokenBinding>,
-    secret_redaction_variants: Vec<Vec<u8>>,
-    secret_redaction_ac: Option<Arc<AhoCorasick>>,
-    secret_max_variant_len: usize,
-    secret_variants_have_newline: bool,
+    redaction_matcher: Arc<RwLock<RedactionMatcher>>,
+    oauth_cache: AsyncMutex<HashMap<String, OAuthCacheEntry>>,
     phantom_scan_ac: Option<AhoCorasick>,
     phantom_pattern_to_binding: Vec<usize>,
     dlp_scan_ac: Option<AhoCorasick>,
@@ -2208,39 +2464,45 @@ pub struct EnvelopeRuntime {
     state: Mutex<RuntimeState>,
 }
 
-impl Drop for EnvelopeRuntime {
-    fn drop(&mut self) {
-        for v in &mut self.secret_redaction_variants {
-            v.zeroize();
-        }
-    }
-}
-
 impl EnvelopeRuntime {
-    pub fn new(envelope: AutonomousEnvelope, bindings: Vec<PhantomTokenBinding>) -> Self {
+    pub fn new(envelope: AutonomousEnvelope, mut bindings: Vec<PhantomTokenBinding>) -> Self {
         let mut all_secret_variants = Vec::new();
         let mut phantom_patterns: Vec<Vec<u8>> = Vec::new();
         let mut phantom_pattern_to_binding: Vec<usize> = Vec::new();
+        let mut oauth_cache = HashMap::new();
+        let mut oauth_redaction_secrets = Vec::new();
 
         for (idx, b) in bindings.iter().enumerate() {
-            all_secret_variants.extend(secret_variants(&b.real_secret));
+            if let Some(connection_id) = b.oauth_connection_id.as_ref() {
+                if !b.real_secret.is_empty() {
+                    oauth_redaction_secrets.push((connection_id.clone(), b.real_secret.clone()));
+                    oauth_cache.insert(
+                        connection_id.clone(),
+                        OAuthCacheEntry {
+                            access_token: Zeroizing::new(b.real_secret.clone()),
+                            expires_at: b.oauth_expires_at,
+                            token_type: None,
+                        },
+                    );
+                }
+            } else {
+                all_secret_variants.extend(secret_variants(&b.real_secret));
+            }
             for pv in secret_variants(&b.phantom_token) {
                 phantom_patterns.push(pv);
                 phantom_pattern_to_binding.push(idx);
             }
         }
-        all_secret_variants.sort_by_key(|a| std::cmp::Reverse(a.len()));
-        all_secret_variants.dedup();
-
-        let secret_max_variant_len = all_secret_variants
-            .iter()
-            .map(Vec::len)
-            .max()
-            .unwrap_or(0);
-        let secret_variants_have_newline = all_secret_variants
-            .iter()
-            .any(|v| v.contains(&b'\n'));
-        let secret_redaction_ac = build_leftmost_longest_ac(&all_secret_variants).map(Arc::new);
+        for binding in &mut bindings {
+            if binding.oauth_connection_id.is_some() {
+                binding.real_secret.zeroize();
+            }
+        }
+        let mut matcher = RedactionMatcher::new(all_secret_variants);
+        for (connection_id, secret) in oauth_redaction_secrets {
+            matcher.replace_oauth_secret(connection_id, secret);
+        }
+        let redaction_matcher = Arc::new(RwLock::new(matcher));
 
         let phantom_scan_ac = if phantom_patterns.is_empty() {
             None
@@ -2272,10 +2534,8 @@ impl EnvelopeRuntime {
         Self {
             envelope,
             bindings,
-            secret_redaction_variants: all_secret_variants,
-            secret_redaction_ac,
-            secret_max_variant_len,
-            secret_variants_have_newline,
+            redaction_matcher,
+            oauth_cache: AsyncMutex::new(oauth_cache),
             phantom_scan_ac,
             phantom_pattern_to_binding,
             dlp_scan_ac,
@@ -2329,12 +2589,58 @@ impl EnvelopeRuntime {
     /// Creates a bounded sliding-window `StreamRedactor` sharing this runtime's precompiled Aho-Corasick.
     pub fn stream_redactor(&self) -> StreamRedactor {
         StreamRedactor {
-            ac: self.secret_redaction_ac.clone(),
-            overlap: self.secret_max_variant_len.saturating_sub(1),
-            flush_on_newline: !self.secret_variants_have_newline,
+            matcher: self.redaction_matcher.clone(),
             enabled: self.envelope.data_security.redact_secrets,
             pending: Vec::new(),
         }
+    }
+
+    /// Returns a still-valid cached OAuth token. A token within 60 seconds of expiry is stale.
+    pub async fn cached_oauth_token(
+        &self,
+        connection_id: &str,
+        now_unix: u64,
+    ) -> Option<(Zeroizing<String>, Option<String>)> {
+        let cache = self.oauth_cache.lock().await;
+        let entry = cache.get(connection_id)?;
+        if entry
+            .expires_at
+            .is_some_and(|expires| now_unix.saturating_add(60) >= expires)
+        {
+            return None;
+        }
+        Some((entry.access_token.clone(), entry.token_type.clone()))
+    }
+
+    /// Replaces a cached OAuth token and immediately adds it to every live redactor.
+    pub async fn cache_oauth_token(
+        &self,
+        connection_id: String,
+        access_token: String,
+        expires_at: Option<u64>,
+        token_type: Option<String>,
+    ) {
+        self.redaction_matcher
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace_oauth_secret(connection_id.clone(), access_token.clone());
+        self.oauth_cache.lock().await.insert(
+            connection_id,
+            OAuthCacheEntry {
+                access_token: Zeroizing::new(access_token),
+                expires_at,
+                token_type,
+            },
+        );
+    }
+
+    /// Drops the cached OAuth token so the next request must refresh it.
+    pub async fn invalidate_oauth_token(&self, connection_id: &str) {
+        self.oauth_cache.lock().await.remove(connection_id);
+        self.redaction_matcher
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_oauth_secret(connection_id);
     }
 
     pub fn breaker_notify(&self) -> Arc<Notify> {
@@ -2452,7 +2758,11 @@ impl EnvelopeRuntime {
         if !self.envelope.data_security.redact_secrets {
             return input.to_string();
         }
-        let Some(ref ac) = self.secret_redaction_ac else {
+        let matcher = self
+            .redaction_matcher
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(ref ac) = matcher.ac else {
             return input.to_string();
         };
         let redacted = redact_bytes_with_ac(input.as_bytes(), ac);
@@ -2465,7 +2775,11 @@ impl EnvelopeRuntime {
         if !self.envelope.data_security.redact_secrets {
             return input.to_vec();
         }
-        let Some(ref ac) = self.secret_redaction_ac else {
+        let matcher = self
+            .redaction_matcher
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(ref ac) = matcher.ac else {
             return input.to_vec();
         };
         redact_bytes_with_ac(input, ac)
@@ -2487,6 +2801,23 @@ impl EnvelopeRuntime {
         let safe_path = self.redact_text(path);
         let now_unix = now_unix_secs();
         let now_inst = Instant::now();
+        let approval_requirement = if self
+            .envelope
+            .reputation_risk
+            .require_approval_for_destructive
+            && !self.envelope.reputation_risk.allow_destructive_writes
+        {
+            destructive_request_reason(&upper_method, path, headers_and_body)
+        } else {
+            None
+        };
+        let reputation_denial = self.check_reputation_risk(
+            &norm_host,
+            &upper_method,
+            path,
+            headers_and_body,
+            service_hint,
+        );
 
         let mut should_notify = false;
         let decision = {
@@ -2598,19 +2929,18 @@ impl EnvelopeRuntime {
                             &mut st,
                             403,
                             "HOST_NOT_ALLOWED",
-                            format!("Destination host \"{norm_host}\" is not permitted by envelope"),
+                            format!(
+                                "Destination host \"{norm_host}\" is not permitted by envelope"
+                            ),
                         )
                     }
                     // 6. Reputation risk & method gate.
-                    else if let Some((code, reason)) = self.check_reputation_risk(
-                        &norm_host,
-                        &upper_method,
-                        path,
-                        headers_and_body,
-                        service_hint,
-                    ) {
+                    else if let Some((code, reason)) = reputation_denial.filter(|(code, _)| {
+                        approval_requirement.is_none() || *code != "DESTRUCTIVE_WRITE_BLOCKED"
+                    }) {
                         deny(&mut st, 403, code, reason)
                     } else if upper_method != "CONNECT"
+                        && approval_requirement.is_none()
                         && !self
                             .envelope
                             .network
@@ -2625,6 +2955,7 @@ impl EnvelopeRuntime {
                             format!("HTTP method \"{upper_method}\" is not permitted by envelope"),
                         )
                     } else if upper_method != "CONNECT"
+                        && approval_requirement.is_none()
                         && service_binding.is_some_and(|b| {
                             !b.allowed_methods.is_empty()
                                 && !b
@@ -2727,7 +3058,32 @@ impl EnvelopeRuntime {
                             ),
                         )
                     }
-                    // 11. Allow and atomically reserve spend.
+                    // 11. Pause a destructive action for wire approval after all other guards.
+                    else if let Some(reason) = approval_requirement.clone() {
+                        let event_id = st.alloc_event_id();
+                        st.push_event(ProxyAuditEvent {
+                            event_id,
+                            timestamp_unix: now_unix,
+                            method: upper_method.clone(),
+                            host: norm_host.clone(),
+                            path: safe_path.clone(),
+                            service: service_hint.map(ToString::to_string),
+                            allowed: false,
+                            status_code: 0,
+                            code: "APPROVAL_REQUIRED".into(),
+                            reason: Some(reason.clone()),
+                            cost_cents: declared_cost_cents,
+                        });
+                        Decision::RequireApproval {
+                            event_id,
+                            reason,
+                            method: upper_method.clone(),
+                            host: norm_host.clone(),
+                            path: safe_path.clone(),
+                            risk_class: "destructive_write".into(),
+                        }
+                    }
+                    // 12. Allow and atomically reserve spend.
                     else {
                         st.spent_cents = st.spent_cents.saturating_add(declared_cost_cents);
                         st.allowed_requests += 1;
@@ -2759,6 +3115,53 @@ impl EnvelopeRuntime {
             self.breaker_notify.notify_waiters();
         }
         decision
+    }
+
+    /// Marks a paused destructive request as approved and reserves its already-validated cost.
+    pub fn record_approval_allowed(&self, event_id: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(idx) = st
+            .events
+            .iter()
+            .position(|event| event.event_id == event_id && event.code == "APPROVAL_REQUIRED")
+        else {
+            bail!("Unknown or completed approval event");
+        };
+        let cost = st.events[idx].cost_cents;
+        if cost > 0
+            && st
+                .spent_cents
+                .checked_add(cost)
+                .is_none_or(|next| next > self.envelope.capital.max_budget_cents)
+        {
+            bail!("Budget changed while request awaited approval");
+        }
+        st.spent_cents = st.spent_cents.saturating_add(cost);
+        st.allowed_requests = st.allowed_requests.saturating_add(1);
+        let event = &mut st.events[idx];
+        event.allowed = true;
+        event.status_code = 200;
+        event.code = "approved_wire_action".into();
+        event.reason = None;
+        Ok(())
+    }
+
+    /// Marks a paused destructive request as denied, timed out, or unavailable.
+    pub fn record_approval_denied(&self, event_id: u64, code: &str, reason: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(idx) = st
+            .events
+            .iter()
+            .position(|event| event.event_id == event_id && event.code == "APPROVAL_REQUIRED")
+        else {
+            return;
+        };
+        st.denied_requests = st.denied_requests.saturating_add(1);
+        let safe_reason = self.redact_text(reason);
+        let event = &mut st.events[idx];
+        event.status_code = 403;
+        event.code = code.to_string();
+        event.reason = Some(safe_reason);
     }
 
     /// Race-free upstream status recorder keyed by `event_id` from `Decision::Allow`.
@@ -2971,8 +3374,10 @@ impl EnvelopeRuntime {
                     ),
                 ));
             }
-            if matches!(lower.as_str(), "destructive_write" | "destructive" | "delete")
-                && !self.envelope.reputation_risk.allow_destructive_writes
+            if matches!(
+                lower.as_str(),
+                "destructive_write" | "destructive" | "delete"
+            ) && !self.envelope.reputation_risk.allow_destructive_writes
             {
                 return Some((
                     "DESTRUCTIVE_WRITE_BLOCKED",
@@ -3045,6 +3450,44 @@ impl EnvelopeRuntime {
 
         None
     }
+}
+
+fn destructive_request_reason(
+    upper_method: &str,
+    path: &str,
+    headers_and_body: &[u8],
+) -> Option<String> {
+    if upper_method == "DELETE" {
+        return Some("DELETE request requires explicit wire approval".into());
+    }
+    if !matches!(upper_method, "POST" | "PUT" | "PATCH") {
+        return None;
+    }
+    if extract_risk_header(headers_and_body).is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "destructive_write" | "destructive" | "delete"
+        )
+    }) {
+        return Some("Destructive action class requires explicit wire approval".into());
+    }
+    let normalized = normalize_http_path(path).to_ascii_lowercase();
+    let destructive_route = [
+        "/delete",
+        "/destroy",
+        "/remove",
+        "/revoke",
+        "/terminate",
+        "/purge",
+    ]
+    .iter()
+    .any(|needle| {
+        path_matches_prefix(&normalized, needle)
+            || normalized.contains(&format!("{needle}/"))
+            || normalized.ends_with(needle)
+    });
+    destructive_route
+        .then(|| format!("Destructive {upper_method} route requires explicit wire approval"))
 }
 
 fn extract_risk_header(headers_and_body: &[u8]) -> Option<String> {
@@ -3150,7 +3593,10 @@ mod tests {
             "*.sub.example.com",
             "*.example.com"
         ));
-        assert!(!host_pattern_subsumed_by("*.example.com", "api.example.com"));
+        assert!(!host_pattern_subsumed_by(
+            "*.example.com",
+            "api.example.com"
+        ));
         assert!(!host_pattern_subsumed_by("*", "*.example.com"));
         assert!(host_pattern_subsumed_by("*.example.com", "*"));
         assert!(!host_pattern_subsumed_by("*.com", "*"));
@@ -3179,8 +3625,8 @@ mod tests {
     #[test]
     fn redact_text_scrubs_raw_base64_hex_shifted_b64_and_url_encoded() {
         let secret = "sk+live/secret=42&token";
-        let b = PhantomTokenBinding::new("demo", "DEMO_KEY", secret, "http://127.0.0.1:8080")
-            .unwrap();
+        let b =
+            PhantomTokenBinding::new("demo", "DEMO_KEY", secret, "http://127.0.0.1:8080").unwrap();
         let b64 = STANDARD.encode(secret.as_bytes());
         let url_enc = percent_encode(secret, true);
         let hex_enc = hex_encode(secret.as_bytes());
@@ -3323,7 +3769,10 @@ mod tests {
         out.extend_from_slice(&redactor.finish());
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains(secret), "leaked secret: {text}");
-        assert!(text.contains(REDACTED_PLACEHOLDER), "missing placeholder: {text}");
+        assert!(
+            text.contains(REDACTED_PLACEHOLDER),
+            "missing placeholder: {text}"
+        );
     }
 
     #[test]

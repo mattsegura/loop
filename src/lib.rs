@@ -5,6 +5,7 @@ pub mod audit;
 pub mod client;
 pub mod daemon;
 pub mod discover;
+pub mod discovery_search;
 pub mod envelope;
 pub mod exec;
 pub mod identity;

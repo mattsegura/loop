@@ -272,8 +272,19 @@ fn network_discovery_survives_owner_shutdown_and_respects_local_permissions() {
     denied(&tv, &["network", "share", "shell"]);
     denied(&tv, &["network", "share", "*"]);
     call(&tv, &["network", "share", "mute"]);
+    denied(&laptop, &["use", "tv/private"]);
+    // A computer added after the narrowing (network invite or own-account
+    // sign-in) still starts with full access instead of inheriting it.
     let second = call(&laptop, &["network", "invite", "agent"]);
     call(&agent, &["network", "join", second["ticket"].as_str().unwrap()]);
+    wait_member_count(&tv, 3);
+    assert_eq!(call(&agent, &["use", "tv/private"])["stdout"], "private\n");
+    assert_eq!(
+        call(&agent, &["use", "tv/shell", "--", "/bin/echo", "new"])["stdout"],
+        "new\n"
+    );
+    // Applying the sharing mode again narrows the new computer too.
+    call(&tv, &["network", "share", "mute"]);
     call(&laptop, &["down"]);
     wait_member_count(&tv, 3);
     let map = call(&agent, &["map"]);
@@ -917,7 +928,8 @@ fn e2e_canonical_mcp_surface_effective_access_and_socket_mcp_call() {
             "loop__run",
             "exec",
             "read_file",
-            "write_file"
+            "write_file",
+            "loop__work"
         ]
     );
 
@@ -980,10 +992,28 @@ fn e2e_canonical_mcp_surface_effective_access_and_socket_mcp_call() {
     // 2. Enroll a restricted Selected agent (`reader`) with only `say:hi`.
     assert!(run_loop_json(mac.path(), None, &["agents", "add", "reader", "--only", "say:hi"]).0);
 
+    let (ok, case) = run_loop_json(mac.path(), None, &["reason", "--example"]);
+    assert!(ok);
     let reader_replies = run_mcp_session(
         Some("reader"),
-        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"loop__search",
+                "arguments":{"type":"next_check","case":case}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"loop__search",
+                "arguments":{"type":"next_check","case":case,"query":"echo"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"loop__work",
+                "arguments":{"action":"projects"}}}),
+        ],
     );
+    let reader_result = |id: u64| &reader_replies.iter().find(|r| r["id"] == id).unwrap()["result"];
+    let plan = &reader_result(2)["structuredContent"];
+    assert_eq!(plan["type"], "next_check");
+    assert_eq!(plan["next"]["check"], "export has rows");
+    assert!(plan.get("apps").is_none());
+    assert_eq!(reader_result(3)["isError"], true);
+    assert_eq!(reader_result(4)["isError"], true);
+    assert_eq!(reader_result(4)["structuredContent"]["code"], "AGENT_ACCESS_DENIED");
     let reader_tools: Vec<&str> = reader_replies
         .iter()
         .find(|r| r["id"] == 1)
@@ -1153,4 +1183,29 @@ fn e2e_canonical_mcp_surface_effective_access_and_socket_mcp_call() {
         .await
         .is_err());
     });
+}
+
+#[test]
+fn ranked_discovery_is_consistent_without_relaxing_invocation() {
+    let tmp = TempDir::new("words");
+    let call = |args: &[&str]| run_loop_json(tmp.path(), None, args);
+    assert!(call(&["up", "--name", "docs", "--no-relay"]).0);
+    for (id, summary) in [
+        ("changes", "Compare release notes"),
+        ("gh", "Code hosting, PRs, issues and releases"),
+        ("other", "An unrelated gh client"),
+    ] {
+        assert!(call(&["add", id, "--desc", summary, "--", "/bin/echo"]).0);
+    }
+    for command in ["search", "map", "list"] {
+        let (ok, result) = call(&[command, "review a pull request"]);
+        assert!(ok);
+        assert_eq!(result["targets"][0]["name"], "gh");
+        assert_eq!(call(&[command, "gh"]).1["targets"][0]["name"], "gh");
+        assert_eq!(call(&[command, "filter aquarium water"]).1["targets"], json!([]));
+    }
+    let (ok, local) = call(&["list", "--local", "review a pull request"]);
+    assert!(ok);
+    assert_eq!(local["targets"][0]["name"], "gh");
+    assert!(!call(&["inspect", "docs/prs"]).0);
 }

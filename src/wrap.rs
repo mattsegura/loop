@@ -20,7 +20,7 @@ use crate::envelope::{
     AutonomousEnvelope, DaemonMetadata, EnvelopeRuntime, FlightReceipt, PhantomTokenBinding,
 };
 use crate::identity::{hex_encode, now_unix_secs, random_bytes};
-use crate::proxy::RunningProxy;
+use crate::proxy::{request_hub_json, ProxyOptions, RunningProxy, WireApprovalConfig};
 use crate::sys::{kill_process_group, set_private_file_mode};
 
 pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per stream
@@ -48,6 +48,8 @@ const AMBIENT_PROXY_VARS: &[&str] = &[
     "LOOP_DEVICE_NAME",
     "LOOP_DAEMON_TARGETS",
     "LOOP_HUB_DATA",
+    "LOOP_HUB_URL",
+    "LOOP_HUB_TOKEN",
     "LOOP_RECEIPT_TOKEN",
 ];
 
@@ -68,6 +70,8 @@ pub struct WrapConfig {
     pub timeout: Option<Duration>,
     /// When true, captures and redacts child stdout/stderr instead of inheriting stdio.
     pub capture_output: bool,
+    /// Optional Loop Hub destructive-action approval broker.
+    pub wire_approval: Option<WireApprovalConfig>,
 }
 
 /// Result of running a wrapped child process under an `AutonomousEnvelope`.
@@ -382,6 +386,147 @@ pub fn resolve_bindings(
     Ok((bindings, hosts))
 }
 
+/// Discovers OAuth and Vault bindings authorized for this run by Loop Hub.
+pub async fn fetch_hub_bindings(
+    hub_url: &str,
+    hub_token: Option<&str>,
+) -> Result<(Vec<PhantomTokenBinding>, Vec<String>)> {
+    let endpoint = format!("{}/api/wrap/bindings", hub_url.trim().trim_end_matches('/'));
+    let (status, value) =
+        request_hub_json("GET", &endpoint, hub_token, None, Duration::from_secs(30))
+            .await
+            .context("Failed to discover Loop Hub bindings")?;
+    if !(200..300).contains(&status) {
+        bail!("Loop Hub binding discovery returned HTTP {status}");
+    }
+    let items = value
+        .as_array()
+        .or_else(|| value.get("bindings").and_then(serde_json::Value::as_array))
+        .ok_or_else(|| anyhow!("Loop Hub bindings response must contain a bindings array"))?;
+    let mut bindings = Vec::with_capacity(items.len());
+    let mut hosts = Vec::new();
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| anyhow!("Loop Hub binding entry must be an object"))?;
+        let string = |names: &[&str]| {
+            names
+                .iter()
+                .find_map(|name| obj.get(*name).and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        let service = string(&["service", "name"])
+            .ok_or_else(|| anyhow!("Loop Hub binding is missing service"))?;
+        let upstream = string(&["upstreamBaseUrl", "upstream_base_url", "upstreamUrl", "url"])
+            .ok_or_else(|| anyhow!("Loop Hub binding for {service} is missing upstream URL"))?;
+        let env_default = service_preset(service)
+            .and_then(|preset| preset.secret_env_vars.first().copied())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let clean: String = service
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() {
+                            ch.to_ascii_uppercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("LOOP_{clean}_TOKEN")
+            });
+        let env_var = string(&["envVar", "env_var"])
+            .map(str::to_string)
+            .unwrap_or(env_default);
+        let oauth = obj.get("oauth").and_then(serde_json::Value::as_object);
+        let connection_id = string(&["oauthConnectionId", "oauth_connection_id", "connectionId"])
+            .or_else(|| {
+                oauth.and_then(|nested| {
+                    nested
+                        .get("connectionId")
+                        .or_else(|| nested.get("connection_id"))
+                        .and_then(serde_json::Value::as_str)
+                })
+            });
+        let real_secret =
+            string(&["realSecret", "real_secret", "secret", "accessToken"]).unwrap_or_default();
+        let mut binding = if let Some(connection_id) = connection_id {
+            let mut binding = PhantomTokenBinding::new_oauth(
+                service,
+                &env_var,
+                upstream,
+                connection_id,
+                hub_url,
+                hub_token.map(str::to_string),
+            )?;
+            binding.real_secret = real_secret.to_string();
+            binding.oauth_expires_at = obj
+                .get("oauthExpiresAt")
+                .or_else(|| obj.get("oauth_expires_at"))
+                .or_else(|| obj.get("expiresAt"))
+                .and_then(serde_json::Value::as_u64);
+            binding
+        } else {
+            if real_secret.is_empty() {
+                bail!("Vault binding for {service} did not include a secret");
+            }
+            PhantomTokenBinding::new(service, &env_var, real_secret, upstream)?
+        };
+        let header = string(&["injectHeader", "inject_header"])
+            .or_else(|| service_preset(service).map(|preset| preset.inject_header))
+            .unwrap_or("Authorization");
+        let prefix = obj
+            .get("injectPrefix")
+            .or_else(|| obj.get("inject_prefix"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| service_preset(service).map(|preset| preset.inject_prefix.to_string()))
+            .unwrap_or_else(|| "Bearer ".into());
+        binding.inject_header = header.to_string();
+        binding.inject_prefix = prefix;
+        if let Some(values) = obj
+            .get("pinnedHosts")
+            .or_else(|| obj.get("pinned_hosts"))
+            .and_then(serde_json::Value::as_array)
+        {
+            let pins: Vec<String> = values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !pins.is_empty() {
+                binding.pinned_hosts = pins;
+            }
+        }
+        if let Some(scheme) = string(&["pinnedScheme", "pinned_scheme"]) {
+            binding.pinned_scheme = Some(scheme.to_ascii_lowercase());
+        }
+        let string_array = |camel: &str, snake: &str| -> Vec<String> {
+            obj.get(camel)
+                .or_else(|| obj.get(snake))
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        binding.allowed_methods = string_array("allowedMethods", "allowed_methods");
+        binding.allowed_path_prefixes =
+            string_array("allowedPathPrefixes", "allowed_path_prefixes");
+        hosts.extend(binding.pinned_hosts.iter().cloned());
+        bindings.push(binding);
+    }
+    hosts.sort();
+    hosts.dedup();
+    Ok((bindings, hosts))
+}
+
 /// Parses `--secret-env <SVC:ENV_VAR@UPSTREAM_URL>` by reading the real secret from
 /// the parent process environment so raw secrets never appear on the command line.
 pub fn parse_secret_env_spec(spec: &str) -> Result<PhantomTokenBinding> {
@@ -451,9 +596,9 @@ pub fn parse_secret_spec(spec: &str) -> Result<PhantomTokenBinding> {
     let (service, env_and_val) = left.split_once(':').ok_or_else(|| {
         anyhow!("Invalid --secret format: missing ':' between service and ENV_VAR=VALUE")
     })?;
-    let (env_var, value) = env_and_val.split_once('=').ok_or_else(|| {
-        anyhow!("Invalid --secret format: missing '=' between ENV_VAR and VALUE")
-    })?;
+    let (env_var, value) = env_and_val
+        .split_once('=')
+        .ok_or_else(|| anyhow!("Invalid --secret format: missing '=' between ENV_VAR and VALUE"))?;
 
     let mut binding = PhantomTokenBinding::new(service, env_var, value, upstream_url)?;
     if let Some(preset) = service_preset(service) {
@@ -717,9 +862,7 @@ fn write_private_file_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let rand = hex_encode(&random_bytes::<8>()?);
     let tmp = parent.join(format!(
         ".{}.tmp.{}.{rand}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("loop"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("loop"),
         std::process::id()
     ));
 
@@ -744,8 +887,8 @@ fn write_private_file_atomic(path: &Path, data: &[u8]) -> Result<()> {
         return Err(err);
     }
 
-    if let Err(err) = std::fs::rename(&tmp, path)
-        .with_context(|| format!("Failed to replace {}", path.display()))
+    if let Err(err) =
+        std::fs::rename(&tmp, path).with_context(|| format!("Failed to replace {}", path.display()))
     {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -967,7 +1110,14 @@ pub async fn run_wrapped_with_context(
         })
     });
 
-    let proxy = RunningProxy::start(runtime.clone()).await?;
+    let proxy = RunningProxy::start_with_options(
+        runtime.clone(),
+        ProxyOptions {
+            wire_approval: config.wire_approval.clone(),
+            ..ProxyOptions::default()
+        },
+    )
+    .await?;
     let proxy_port = proxy.addr.port();
     let proxy_url = proxy.base_url.clone();
 
@@ -1048,8 +1198,9 @@ pub async fn run_wrapped_with_context(
                 t.abort();
             }
             proxy.shutdown().await;
-            return Err(err)
-                .with_context(|| format!("Failed to spawn wrapped command \"{}\"", config.program));
+            return Err(err).with_context(|| {
+                format!("Failed to spawn wrapped command \"{}\"", config.program)
+            });
         }
     };
 
@@ -1215,10 +1366,9 @@ mod tests {
 
     #[test]
     fn parse_secret_spec_handles_colons_equals_and_at_in_value() {
-        let b = parse_secret_spec(
-            "stripe:STRIPE_API_KEY=sk_live_abc=def@123@http://127.0.0.1:8080/v1",
-        )
-        .unwrap();
+        let b =
+            parse_secret_spec("stripe:STRIPE_API_KEY=sk_live_abc=def@123@http://127.0.0.1:8080/v1")
+                .unwrap();
         assert_eq!(b.service, "stripe");
         assert_eq!(b.env_var, "STRIPE_API_KEY");
         assert_eq!(b.real_secret, "sk_live_abc=def@123");

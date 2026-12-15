@@ -159,7 +159,7 @@ async fn share(dir: &Path) -> Result<()> {
             format!("Selected: {}", n.shared.join(", "))
         }
     );
-    println!("This changes what your own computers can use here. Access that you gave to single computers and agents does not change.");
+    println!("This changes what your own computers can use here now. A computer you add later starts with full access; use this choice again to narrow it. Access that you gave to single computers and agents does not change.");
     if !n.individual.is_empty() {
         println!("Separate access for {}", n.individual.join(", "));
     }
@@ -200,7 +200,7 @@ async fn step(dir: &Path, choice: &str) -> Result<()> {
                     println!("In the loop: your computers can use everything you add here.")
                 }
                 Ok(Data::Network(n)) => println!(
-                    "Your computers can use only: {}",
+                    "Your computers can use only: {}. The computer you add now starts with full access.",
                     if n.shared.is_empty() {
                         "nothing".to_string()
                     } else {

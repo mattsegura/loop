@@ -289,6 +289,16 @@ fn schema(topic: &[&str]) -> Result<Value> {
                 }
                 entry["example"] = json!(format!("loop --json {name} --peer studio"));
             }
+            "work" => {
+                entry["options"] = json!({"--example":"print a request to list recent shared projects"});
+                entry["example"] = json!("loop work --example | loop work");
+                entry["stdin"] = crate::work::spec()["inputSchema"].clone();
+            }
+            "reason" => {
+                entry["options"] = json!({"--example":"print a sample case as JSON and exit"});
+                entry["example"] = json!("loop reason --example | loop --json reason");
+                entry["stdin"] = crate::reason::schema();
+            }
             "inspect" => {
                 entry["arguments"] = json!({"target":"app name (found on any of your computers) or computer/name"});
                 entry["example"] = json!("loop --json inspect git");
@@ -407,6 +417,13 @@ pub fn help(args: &[String], json_mode: bool) -> Result<bool> {
             }
         }
         println!("Global options: --dir <path> --json");
+        if topic == ["work"] {
+            println!("Read one JSON request on stdin. Start with recall and use the returned revision on changes. See loop schema work.");
+        }
+        if topic == ["reason"] {
+            println!("Read one JSON case (up to 64 KiB) on stdin. Choose the next check without running it. See loop schema reason for the fields.");
+            println!("Add observations with check, result (yes, no or unknown) and source. Subtract spent cost from budget before resubmitting.");
+        }
         if topic == ["update"] {
             println!("Install the latest stable GitHub release for installer-managed copies. --check only reports availability. Homebrew users should run brew upgrade mattsegura/tap/loop.");
         }

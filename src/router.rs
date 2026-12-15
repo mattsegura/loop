@@ -15,6 +15,7 @@ use crate::protocol::{
 use crate::state::{ExposedTarget, PeerRecord};
 use crate::store::StateStore;
 use crate::transport::PeerTransport;
+use crate::discovery_search::Search;
 use crate::whitelist::glob_match;
 
 pub enum ResolvedRoute {
@@ -387,9 +388,6 @@ where
             error: None,
         });
         for t in local_targets {
-            if !matches_query(&query_lower, &my_name, &t) {
-                continue;
-            }
             let share_mode = Some(if t.kind == "shell" {
                 "manual".into()
             } else {
@@ -481,9 +479,6 @@ where
                         error,
                     });
                     for t in remote_targets {
-                        if !matches_query(&query_lower, &pinned_name, &t) {
-                            continue;
-                        }
                         entries.push(MapTargetEntry {
                             endpoint_id: peer.endpoint_id.clone(),
                             share_mode: None,
@@ -520,9 +515,6 @@ where
                         .into_iter()
                         .filter(|t| t.expires_at.is_none_or(|exp| exp > now))
                     {
-                        if !matches_query(&query_lower, &pinned_name, &t) {
-                            continue;
-                        }
                         entries.push(MapTargetEntry {
                             endpoint_id: peer.endpoint_id.clone(),
                             share_mode: None,
@@ -566,6 +558,26 @@ where
                 Ok((changed, ()))
             })
             .await;
+    }
+
+    if let Some(q) = &query_lower {
+        let search = Search::new(q);
+        let mut ranked: Vec<_> = entries
+            .into_iter()
+            .filter_map(|t| {
+                let actions = if t.kind == "mcp" {
+                    &t.allowed_tools
+                } else {
+                    &t.allowed_subcommands
+                };
+                let score = search
+                    .score(&t.target, &t.summary, actions)
+                    .or_else(|| glob_match(q, &t.target).then_some(0))?;
+                Some((score, t))
+            })
+            .collect();
+        ranked.sort_by_key(|(score, t)| (std::cmp::Reverse(*score), !t.online));
+        entries = ranked.into_iter().map(|(_, t)| t).collect();
     }
 
     MapReplyData {
@@ -627,15 +639,4 @@ where
         }
         _ => Err(anyhow!("Unexpected answer from the other computer")),
     }
-}
-
-fn matches_query(query: &Option<String>, machine: &str, t: &TargetSummary) -> bool {
-    let Some(ref q) = query else {
-        return true;
-    };
-    let full = format!("{machine}/{}", t.name).to_lowercase();
-    full.contains(q)
-        || t.name.to_lowercase().contains(q)
-        || t.summary.to_lowercase().contains(q)
-        || glob_match(q, &full)
 }

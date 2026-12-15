@@ -5,6 +5,7 @@
 //! `loop agents revoke <name>` to block one, or `loop agents allow <name>` to restore default access.
 //! No MCP request can choose an agent name or change permissions.
 use anyhow::{bail, ensure, Context, Result};
+use loop_pipe::envelope::{normalize_http_path, parse_http_url, AutonomousEnvelope};
 use loop_pipe::{
     client::{effective_access as rpc_effective_access, rpc_call},
     identity::{atomic_write_private, hex_encode, now_unix_secs, random_bytes, short_device_id},
@@ -43,11 +44,13 @@ fn deserialize_scope<'de, D>(deserializer: D) -> std::result::Result<Scope, D::E
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(Option::<Scope>::deserialize(deserializer)?.unwrap_or(Scope {
-        mode: AccessMode::Revoked,
-        grants: Vec::new(),
-        expires: None,
-    }))
+    Ok(
+        Option::<Scope>::deserialize(deserializer)?.unwrap_or(Scope {
+            mode: AccessMode::Revoked,
+            grants: Vec::new(),
+            expires: None,
+        }),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +107,97 @@ pub fn validate(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn capability_pattern_matches(value: &str, pattern: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    let pattern = pattern.trim().to_ascii_lowercase();
+    if pattern == "*" || value == pattern {
+        return true;
+    }
+    pattern
+        .strip_prefix("*.")
+        .is_some_and(|suffix| value.ends_with(&format!(".{suffix}")))
+}
+
+/// Applies a signed capability envelope to an MCP tool call before any daemon/network work.
+pub fn enforce_capability_call(
+    envelope: &AutonomousEnvelope,
+    name: &str,
+    args: &Value,
+) -> Result<()> {
+    if matches!(
+        name,
+        "loop__search"
+            | "loop_search"
+            | "status"
+            | "find_apps"
+            | "loop__inspect"
+            | "loop_inspect"
+            | "get_app"
+    ) {
+        return Ok(());
+    }
+    let nested = args.get("arguments").unwrap_or(args);
+    let tool = args
+        .get("tool")
+        .or_else(|| args.get("app"))
+        .or_else(|| args.get("target"))
+        .and_then(Value::as_str)
+        .unwrap_or(name);
+    let app = tool.split_once("__").map_or(tool, |(app, _)| app);
+    let short_app = app.rsplit('/').next().unwrap_or(app);
+
+    let mut destination_host = nested
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if destination_host.is_none() {
+        for key in ["url", "path"] {
+            if let Some(raw) = nested.get(key).and_then(Value::as_str) {
+                if raw.starts_with("http://") || raw.starts_with("https://") {
+                    destination_host = Some(parse_http_url(raw)?.host);
+                    break;
+                }
+            }
+        }
+    }
+    let permitted = envelope.network.allowed_hosts.iter().any(|pattern| {
+        capability_pattern_matches(tool, pattern)
+            || capability_pattern_matches(app, pattern)
+            || capability_pattern_matches(short_app, pattern)
+            || destination_host
+                .as_deref()
+                .is_some_and(|host| capability_pattern_matches(host, pattern))
+    });
+    ensure!(
+        permitted,
+        "Signed capability token does not allow tool or host \"{tool}\""
+    );
+
+    if let Some(method) = nested.get("method").and_then(Value::as_str) {
+        ensure!(
+            envelope
+                .network
+                .allowed_methods
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(method)),
+            "Signed capability token does not allow HTTP method {method}"
+        );
+    }
+    if let Some(path) = nested.get("path").and_then(Value::as_str) {
+        let normalized = normalize_http_path(path);
+        ensure!(
+            !envelope
+                .network
+                .denied_path_prefixes
+                .iter()
+                .any(|denied| normalized == *denied
+                    || normalized.starts_with(&format!("{}/", denied.trim_end_matches('/')))),
+            "Signed capability token denies request path"
+        );
+    }
+    Ok(())
+}
+
 fn file(root: &Path, name: &str) -> PathBuf {
     root.join("agents").join(format!("{name}.json"))
 }
@@ -122,9 +216,7 @@ impl Profile {
     }
 
     pub fn expired(&self) -> bool {
-        self.scope
-            .expires
-            .is_some_and(|t| t <= now_unix_secs())
+        self.scope.expires.is_some_and(|t| t <= now_unix_secs())
     }
 
     pub fn mode(&self) -> &'static str {
@@ -239,11 +331,7 @@ pub fn evaluate_effective_access(
                     expires: p.scope.expires,
                     reason: format!("Access for agent \"{agent}\" has expired."),
                 }
-            } else if p
-                .owner
-                .as_deref()
-                .is_some_and(|owner| owner != endpoint_id)
-            {
+            } else if p.owner.as_deref().is_some_and(|owner| owner != endpoint_id) {
                 ProfileState::Blocked {
                     mode: "owner_mismatch",
                     expires: p.scope.expires,
@@ -466,7 +554,9 @@ fn resolve_grants(available: &[Grant], names: &str, owner: &str) -> Result<Vec<G
             g.tool == name
                 && match machine {
                     None => g.endpoint == owner,
-                    Some(m) if m.eq_ignore_ascii_case("local") || m.eq_ignore_ascii_case("self") => {
+                    Some(m)
+                        if m.eq_ignore_ascii_case("local") || m.eq_ignore_ascii_case("self") =>
+                    {
                         g.endpoint == owner
                     }
                     Some(m) => {
@@ -476,9 +566,7 @@ fn resolve_grants(available: &[Grant], names: &str, owner: &str) -> Result<Vec<G
                 }
         });
         let g = matches.next().ok_or_else(|| {
-            anyhow::anyhow!(
-                "Choose an app that is on now. {raw} cannot be shared."
-            )
+            anyhow::anyhow!("Choose an app that is on now. {raw} cannot be shared.")
         })?;
         ensure!(
             matches.next().is_none(),
@@ -750,7 +838,9 @@ async fn update_grants_delta(
             grants.retain_mut(|g| {
                 let machine_matches = match machine {
                     None => g.endpoint == host.endpoint_id,
-                    Some(m) if m.eq_ignore_ascii_case("local") || m.eq_ignore_ascii_case("self") => {
+                    Some(m)
+                        if m.eq_ignore_ascii_case("local") || m.eq_ignore_ascii_case("self") =>
+                    {
                         g.endpoint == host.endpoint_id
                     }
                     Some(m) => {
@@ -879,9 +969,7 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
             let check_name = explicit_name.unwrap_or("assistant");
             Profile::active(root, check_name)?;
             let cmd = std::env::current_exe()?.canonicalize()?;
-            let dir = root
-                .canonicalize()
-                .or_else(|_| std::path::absolute(root))?;
+            let dir = root.canonicalize().or_else(|_| std::path::absolute(root))?;
             let args = match explicit_name {
                 Some(name) => json!(["--dir", dir, "mcp", "--agent", name]),
                 None => json!(["--dir", dir, "mcp"]),
@@ -915,7 +1003,11 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
                 println!("Mode:  {}{}", reply.mode, exp);
                 println!(
                     "Computer tools (exec/read_file/write_file): {}",
-                    if reply.computer_tools { "allow" } else { "deny" }
+                    if reply.computer_tools {
+                        "allow"
+                    } else {
+                        "deny"
+                    }
                 );
                 if reply.targets.is_empty() {
                     println!("Targets: none");
@@ -972,16 +1064,16 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
                         i += 2;
                     }
                     "--remove" => {
-                        let val = rest
-                            .get(i + 1)
-                            .ok_or_else(|| anyhow::anyhow!("--remove needs comma-separated apps"))?;
+                        let val = rest.get(i + 1).ok_or_else(|| {
+                            anyhow::anyhow!("--remove needs comma-separated apps")
+                        })?;
                         remove_apps = Some(*val);
                         i += 2;
                     }
                     "--ttl" => {
-                        let val = rest
-                            .get(i + 1)
-                            .ok_or_else(|| anyhow::anyhow!("--ttl requires a duration (e.g. 1h)"))?;
+                        let val = rest.get(i + 1).ok_or_else(|| {
+                            anyhow::anyhow!("--ttl requires a duration (e.g. 1h)")
+                        })?;
                         ttl = Some(parse_duration_secs(val)?);
                         i += 2;
                     }
@@ -1038,9 +1130,9 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
             while i < rest.len() {
                 match rest[i] {
                     "--ttl" => {
-                        let val = rest
-                            .get(i + 1)
-                            .ok_or_else(|| anyhow::anyhow!("--ttl requires a duration (e.g. 1h)"))?;
+                        let val = rest.get(i + 1).ok_or_else(|| {
+                            anyhow::anyhow!("--ttl requires a duration (e.g. 1h)")
+                        })?;
                         ttl = Some(parse_duration_secs(val)?);
                         i += 2;
                     }
@@ -1057,9 +1149,8 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
                     }
                 }
             }
-            let name = name.ok_or_else(|| {
-                anyhow::anyhow!("Usage: loop agents allow <name> [--ttl <dur>]")
-            })?;
+            let name = name
+                .ok_or_else(|| anyhow::anyhow!("Usage: loop agents allow <name> [--ttl <dur>]"))?;
             let expires_at = allow_agent(root, name, ttl).await?;
             json!({"agent":name,"access":"My Loop","expiresAt":expires_at})
         }
@@ -1255,7 +1346,11 @@ mod tests {
         let hosted = evaluate_effective_access(&root, &owner, "hosted", sample_map()).unwrap();
         let hosted_greet = hosted.targets.iter().find(|t| t.name == "greet").unwrap();
         assert_eq!(hosted_greet.effect, "deny");
-        assert!(hosted_greet.reason.as_deref().unwrap().contains("this computer"));
+        assert!(hosted_greet
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("this computer"));
 
         // Selected agent with action intersection
         let selected_profile = json!({
@@ -1281,7 +1376,11 @@ mod tests {
         let selected = evaluate_effective_access(&root, &owner, "reader", sample_map()).unwrap();
         assert_eq!(selected.mode, "selected");
         assert!(!selected.computer_tools);
-        let sel_notion = selected.targets.iter().find(|t| t.name == "notion").unwrap();
+        let sel_notion = selected
+            .targets
+            .iter()
+            .find(|t| t.name == "notion")
+            .unwrap();
         assert_eq!(sel_notion.effect, "allow");
         assert_eq!(sel_notion.allowed_actions, vec!["search"]);
         let sel_greet = selected.targets.iter().find(|t| t.name == "greet").unwrap();

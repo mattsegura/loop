@@ -10,19 +10,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 
 use loop_pipe::envelope::{
-    generate_ed25519_pkcs8, AutonomousEnvelope, BreakerTrip, CircuitBreakerConfig, EnvelopeRuntime,
-    PhantomTokenBinding, PHANTOM_TOKEN_PREFIX, REDACTED_PLACEHOLDER,
+    generate_ed25519_pkcs8, verify_capability_token, AutonomousEnvelope, BreakerTrip,
+    CircuitBreakerConfig, EnvelopeRuntime, PhantomTokenBinding, PHANTOM_TOKEN_PREFIX,
+    REDACTED_PLACEHOLDER,
 };
 use loop_pipe::identity::now_unix_secs;
-use loop_pipe::proxy::{ProxyOptions, RunningProxy};
-use loop_pipe::wrap::{run_wrapped, WrapConfig};
+use loop_pipe::proxy::{ProxyOptions, RunningProxy, WireApprovalConfig};
+use loop_pipe::wrap::{fetch_hub_bindings, run_wrapped, WrapConfig};
 
 #[derive(Debug, Clone)]
 struct RecordedRequest {
@@ -167,6 +168,18 @@ async fn raw_http_call(addr: SocketAddr, request_bytes: &[u8]) -> (u16, String, 
     (status, head.to_string(), body.to_string())
 }
 
+fn json_http_response(status: u16, value: &serde_json::Value) -> Vec<u8> {
+    let body = serde_json::to_vec(value).unwrap();
+    let reason = if status == 200 { "OK" } else { "Error" };
+    let mut response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&body);
+    response
+}
+
 // ============================================================================
 // Scenario 1: Base-URL reverse proxy injects real secret to pinned upstream
 //             while child only sees `loop_tok_...`, and upstream echoes of
@@ -305,7 +318,9 @@ async fn scenario_2_phantom_token_exfiltration_blocked_and_trips_breaker() {
     assert!(body.contains("PHANTOM_TOKEN_EXFILTRATION_BLOCKED"));
     assert!(!body.contains(real_secret));
 
-    let trip = runtime.is_tripped().expect("circuit breaker must trip on exfil");
+    let trip = runtime
+        .is_tripped()
+        .expect("circuit breaker must trip on exfil");
     assert!(matches!(
         trip,
         BreakerTrip::ExfiltrationAttempt {
@@ -429,8 +444,14 @@ async fn scenario_3_upstream_secret_echo_is_redacted_in_headers_body_and_chunked
         let (status, head, body) = raw_http_call(proxy.addr, req.as_bytes()).await;
         assert_eq!(status, 200, "path={path}, body={body}");
         assert!(!head.contains(real_secret), "header leaked secret: {head}");
-        assert!(!body.contains(real_secret), "body leaked raw secret: {body}");
-        assert!(!body.contains(&b64_secret), "body leaked b64 secret: {body}");
+        assert!(
+            !body.contains(real_secret),
+            "body leaked raw secret: {body}"
+        );
+        assert!(
+            !body.contains(&b64_secret),
+            "body leaked b64 secret: {body}"
+        );
         assert!(!body.contains(url_secret), "body leaked url secret: {body}");
         assert!(
             head.contains(REDACTED_PLACEHOLDER),
@@ -477,9 +498,7 @@ async fn scenario_4_dlp_taint_guard_blocks_untrusted_allows_trusted() {
         .dlp_block_patterns
         .push("CONFIDENTIAL_SSN_999_00_1234".into());
     // Trust `localhost` for DLP, while `127.0.0.1` is NOT trusted for DLP.
-    env.data_security
-        .trusted_dlp_hosts
-        .push("localhost".into());
+    env.data_security.trusted_dlp_hosts.push("localhost".into());
 
     let runtime = Arc::new(EnvelopeRuntime::new(env, vec![]));
     let proxy = RunningProxy::start(runtime).await.unwrap();
@@ -614,7 +633,9 @@ fn scenario_5_monotonic_sub_agent_attenuation() {
         ..Default::default()
     };
 
-    let attenuated = parent.attenuate(&valid_child).expect("strict child must pass");
+    let attenuated = parent
+        .attenuate(&valid_child)
+        .expect("strict child must pass");
     assert_eq!(attenuated.parent_envelope_id.as_deref(), Some("env_parent"));
     assert_eq!(attenuated.capital.max_budget_cents, 250);
 
@@ -885,9 +906,15 @@ async fn scenario_6_capital_ceiling_breakers_and_connect_gate() {
         err_upstream.addr.port(),
         err_upstream.addr.port()
     );
-    assert_eq!(raw_http_call(proxy_err.addr, err_req.as_bytes()).await.0, 500);
+    assert_eq!(
+        raw_http_call(proxy_err.addr, err_req.as_bytes()).await.0,
+        500
+    );
     assert!(rt_err.is_tripped().is_none());
-    assert_eq!(raw_http_call(proxy_err.addr, err_req.as_bytes()).await.0, 500);
+    assert_eq!(
+        raw_http_call(proxy_err.addr, err_req.as_bytes()).await.0,
+        500
+    );
     assert!(matches!(
         rt_err.is_tripped(),
         Some(BreakerTrip::ConsecutiveErrors {
@@ -1034,6 +1061,7 @@ with urllib.request.urlopen(req, timeout=5) as resp:
         sandbox: false,
         timeout: Some(Duration::from_secs(15)),
         capture_output: true,
+        wire_approval: None,
     })
     .await
     .unwrap();
@@ -1075,10 +1103,8 @@ with urllib.request.urlopen(req, timeout=5) as resp:
     // 7b. Triggered exfiltration immediately kills the entire child process group
     //     (including a 30s background sleeper grandchild) in well under 3s
     //     and emits a clean JSON FlightReceipt.
-    let grandchild_pid_path = std::env::temp_dir().join(format!(
-        "loop-e2e-grandchild-{}.pid",
-        std::process::id()
-    ));
+    let grandchild_pid_path =
+        std::env::temp_dir().join(format!("loop-e2e-grandchild-{}.pid", std::process::id()));
     let _ = std::fs::remove_file(&grandchild_pid_path);
 
     let py_exfil = format!(
@@ -1113,6 +1139,7 @@ time.sleep(30)
         sandbox: false,
         timeout: Some(Duration::from_secs(20)),
         capture_output: true,
+        wire_approval: None,
     })
     .await
     .unwrap();
@@ -1162,10 +1189,8 @@ time.sleep(30)
     //     - Scrubs ambient copies of the real secret and ambient HTTP_PROXY even without `--clean-env`
     //     - Injects real secret upstream and returns redacted body to child
     //     - Writes clean JSON FlightReceipt to stdout and `--receipt-out`
-    let receipt_path = std::env::temp_dir().join(format!(
-        "loop-run-receipt-{}.json",
-        std::process::id()
-    ));
+    let receipt_path =
+        std::env::temp_dir().join(format!("loop-run-receipt-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&receipt_path);
 
     let cli_secret = "sk_cli_live_SECRET_888";
@@ -1267,9 +1292,11 @@ time.sleep(30)
     assert_eq!(cli_exfil_out.status.code(), Some(137));
     let cli_exfil_stdout = String::from_utf8_lossy(&cli_exfil_out.stdout);
     assert!(!cli_exfil_stdout.contains(cli_secret));
-    let cli_exfil_json: serde_json::Value =
-        serde_json::from_str(cli_exfil_stdout.trim()).unwrap_or_else(|e| {
-            panic!("Expected JSON receipt on breaker-killed CLI run, got err={e}\n{cli_exfil_stdout}")
+    let cli_exfil_json: serde_json::Value = serde_json::from_str(cli_exfil_stdout.trim())
+        .unwrap_or_else(|e| {
+            panic!(
+                "Expected JSON receipt on breaker-killed CLI run, got err={e}\n{cli_exfil_stdout}"
+            )
         });
     assert_eq!(cli_exfil_json["killed_by_breaker"], true);
     assert_eq!(cli_exfil_json["exfiltration_attempts"], 1);
@@ -1304,6 +1331,7 @@ except urllib.error.HTTPError as e:
             sandbox: true,
             timeout: Some(Duration::from_secs(10)),
             capture_output: true,
+            wire_approval: None,
         })
         .await
         .unwrap();
@@ -1572,6 +1600,7 @@ async fn scenario_8_tls_upstream_and_connect_sni_verification() {
             auth_token: None,
             tls_config: Some(Arc::new(client_cfg)),
             max_connections: 32,
+            wire_approval: None,
         },
     )
     .await
@@ -1690,7 +1719,11 @@ async fn scenario_8_tls_upstream_and_connect_sni_verification() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
-        received_payloads.lock().unwrap().iter().all(|p| p.is_empty()),
+        received_payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.is_empty()),
         "upstream must receive ZERO bytes for mismatched or missing SNI"
     );
 
@@ -1723,7 +1756,10 @@ async fn scenario_8_tls_upstream_and_connect_sni_verification() {
         .iter()
         .filter(|e| e.code == "SNI_MISMATCH_BLOCKED")
         .count();
-    assert_eq!(sni_blocks, 2, "expected 2 SNI_MISMATCH_BLOCKED audit events");
+    assert_eq!(
+        sni_blocks, 2,
+        "expected 2 SNI_MISMATCH_BLOCKED audit events"
+    );
 
     sni_sink_handle.abort();
     proxy.shutdown().await;
@@ -1784,7 +1820,9 @@ async fn scenario_9_anti_ssrf_and_proxy_loop_defense() {
         format!("http://0.0.0.0:{self_port}/loop"),
         format!("http://[::ffff:127.0.0.1]:{self_port}/loop"),
     ] {
-        let raw = format!("GET {url} HTTP/1.1\r\nHost: 127.0.0.1:{self_port}\r\nConnection: close\r\n\r\n");
+        let raw = format!(
+            "GET {url} HTTP/1.1\r\nHost: 127.0.0.1:{self_port}\r\nConnection: close\r\n\r\n"
+        );
         let resp = send_raw_http(proxy2.addr, &raw).await;
         assert!(
             resp.starts_with("HTTP/1.1 400") || resp.starts_with("HTTP/1.1 403"),
@@ -1792,9 +1830,8 @@ async fn scenario_9_anti_ssrf_and_proxy_loop_defense() {
         );
     }
 
-    let connect_self = format!(
-        "CONNECT 0.0.0.0:{self_port} HTTP/1.1\r\nHost: 0.0.0.0:{self_port}\r\n\r\n"
-    );
+    let connect_self =
+        format!("CONNECT 0.0.0.0:{self_port} HTTP/1.1\r\nHost: 0.0.0.0:{self_port}\r\n\r\n");
     let resp_conn = send_raw_http(proxy2.addr, &connect_self).await;
     assert!(
         resp_conn.starts_with("HTTP/1.1 400") || resp_conn.starts_with("HTTP/1.1 403"),
@@ -1818,7 +1855,8 @@ async fn scenario_10_sse_streaming_cross_chunk_redaction_and_llm_metering() {
     let server_handle = tokio::spawn(async move {
         if let Ok((mut stream, _)) = listener.accept().await {
             if let Some(req) = read_simple_http_request(&mut stream).await {
-                *seen_clone.lock().unwrap() = req.header("accept-encoding").map(ToString::to_string);
+                *seen_clone.lock().unwrap() =
+                    req.header("accept-encoding").map(ToString::to_string);
             }
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(head.as_bytes()).await;
@@ -2084,6 +2122,7 @@ async fn scenario_12_proxy_auth_and_connection_semaphore_cap() {
             auth_token: Some(token.into()),
             tls_config: None,
             max_connections: 2,
+            wire_approval: None,
         },
     )
     .await
@@ -2232,8 +2271,7 @@ async fn scenario_13_ed25519_signing_strict_cloud_json_atomic_fanout_and_breaker
     // 13d. fail_closed_on_unknown_cost + reputation risk + 4xx thrash breaker over wire proxy
     let upstream = spawn_mock_upstream(|req| {
         if req.path == "/missing" {
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
-                .to_vec()
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope".to_vec()
         } else {
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
         }
@@ -2346,6 +2384,7 @@ async fn scenario_14_active_expiry_timer_cli_narrow_only_and_schema_run() {
         sandbox: false,
         timeout: Some(Duration::from_secs(15)),
         capture_output: true,
+        wire_approval: None,
     })
     .await
     .unwrap();
@@ -2390,10 +2429,40 @@ async fn scenario_14_active_expiry_timer_cli_narrow_only_and_schema_run() {
 
     // Widening flags MUST fail when `--envelope` is loaded without `--allow-widen`
     for bad_args in [
-        vec!["run", "--envelope", env_file.to_str().unwrap(), "--budget-cents", "500", "--", "/usr/bin/true"],
-        vec!["run", "--envelope", env_file.to_str().unwrap(), "--allow-loopback", "--", "/usr/bin/true"],
-        vec!["run", "--envelope", env_file.to_str().unwrap(), "--allow-destructive", "--", "/usr/bin/true"],
-        vec!["run", "--envelope", env_file.to_str().unwrap(), "--allow-host", "evil.com", "--", "/usr/bin/true"],
+        vec![
+            "run",
+            "--envelope",
+            env_file.to_str().unwrap(),
+            "--budget-cents",
+            "500",
+            "--",
+            "/usr/bin/true",
+        ],
+        vec![
+            "run",
+            "--envelope",
+            env_file.to_str().unwrap(),
+            "--allow-loopback",
+            "--",
+            "/usr/bin/true",
+        ],
+        vec![
+            "run",
+            "--envelope",
+            env_file.to_str().unwrap(),
+            "--allow-destructive",
+            "--",
+            "/usr/bin/true",
+        ],
+        vec![
+            "run",
+            "--envelope",
+            env_file.to_str().unwrap(),
+            "--allow-host",
+            "evil.com",
+            "--",
+            "/usr/bin/true",
+        ],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_loop"))
             .args(&bad_args)
@@ -2543,6 +2612,7 @@ except PermissionError:
             sandbox: true,
             timeout: Some(Duration::from_secs(10)),
             capture_output: true,
+            wire_approval: None,
         })
         .await
         .unwrap();
@@ -2611,6 +2681,7 @@ except urllib.error.HTTPError as e:
         sandbox: false,
         timeout: Some(Duration::from_secs(10)),
         capture_output: true,
+        wire_approval: None,
     })
     .await
     .unwrap();
@@ -2641,6 +2712,306 @@ except urllib.error.HTTPError as e:
         "expected exfiltration attempt recorded in receipt: {:?}",
         out.receipt
     );
+}
+
+#[tokio::test]
+async fn scenario_16_wire_approval_pause_allow_deny_timeout() {
+    const SECRET: &str = "synthetic-wire-approved-secret";
+    let upstream = spawn_mock_upstream(|req| {
+        assert_eq!(req.method, "DELETE");
+        assert_eq!(
+            req.header("authorization"),
+            Some("Bearer synthetic-wire-approved-secret")
+        );
+        json_http_response(200, &serde_json::json!({"ok": true}))
+    })
+    .await;
+
+    let mut envelope = AutonomousEnvelope::new("env_wire_approval", "task_wire_approval");
+    envelope.network.allow_loopback = true;
+    envelope.network.allowed_hosts = vec!["127.0.0.1".into()];
+    envelope.reputation_risk.require_approval_for_destructive = true;
+    let binding = PhantomTokenBinding::new(
+        "approval",
+        "APPROVAL_TOKEN",
+        SECRET,
+        format!("http://{}", upstream.addr),
+    )
+    .unwrap();
+    let phantom = binding.phantom_token.clone();
+
+    let allow_broker = spawn_mock_upstream(|req| {
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/wrap/approval");
+        assert_eq!(req.header("authorization"), Some("Bearer synthetic-hub-auth"));
+        assert!(!req.body.contains(SECRET));
+        assert!(!req.body.contains(PHANTOM_TOKEN_PREFIX));
+        let payload: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(payload["riskClass"], "destructive_write");
+        assert_eq!(payload["envelopeId"], "env_wire_approval");
+        json_http_response(
+            200,
+            &serde_json::json!({"decision":"allow","approvalId":"approve-1"}),
+        )
+    })
+    .await;
+    let runtime = Arc::new(EnvelopeRuntime::new(
+        envelope.clone(),
+        vec![binding.clone()],
+    ));
+    let proxy = RunningProxy::start_with_options(
+        runtime.clone(),
+        ProxyOptions {
+            wire_approval: Some(WireApprovalConfig {
+                broker_url: format!("http://{}", allow_broker.addr),
+                auth_token: Some("synthetic-hub-auth".into()),
+                timeout_secs: 2,
+            }),
+            ..ProxyOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let request = format!(
+        "DELETE /s/approval/resource/42 HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {phantom}\r\nConnection: close\r\n\r\n",
+        proxy.addr
+    );
+    let started = Instant::now();
+    let (status, _, _) = raw_http_call(proxy.addr, request.as_bytes()).await;
+    assert_eq!(status, 200);
+    assert!(started.elapsed() >= Duration::from_millis(110));
+    assert_eq!(upstream.recorded.lock().unwrap().len(), 1);
+    assert!(runtime
+        .flight_receipt()
+        .events
+        .iter()
+        .any(|event| event.code == "approved_wire_action" && event.allowed));
+    proxy.shutdown().await;
+
+    let deny_broker = spawn_mock_upstream(|_| {
+        json_http_response(
+            200,
+            &serde_json::json!({
+                "decision":"deny",
+                "approvalId":"deny-1",
+                "approvalUrl":"https://hub.example/approvals/deny-1",
+                "reason":"Owner denied the action"
+            }),
+        )
+    })
+    .await;
+    let deny_runtime = Arc::new(EnvelopeRuntime::new(
+        envelope.clone(),
+        vec![binding.clone()],
+    ));
+    let deny_proxy = RunningProxy::start_with_options(
+        deny_runtime,
+        ProxyOptions {
+            wire_approval: Some(WireApprovalConfig {
+                broker_url: format!("http://{}", deny_broker.addr),
+                auth_token: None,
+                timeout_secs: 2,
+            }),
+            ..ProxyOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (status, _, body) = raw_http_call(deny_proxy.addr, request.as_bytes()).await;
+    assert_eq!(status, 403);
+    assert!(body.contains("APPROVAL_DENIED") && body.contains("deny-1"));
+    assert_eq!(upstream.recorded.lock().unwrap().len(), 1);
+    deny_proxy.shutdown().await;
+
+    let timeout_broker = spawn_mock_upstream(|_| {
+        json_http_response(
+            200,
+            &serde_json::json!({"decision":"timeout","approvalId":"timeout-1"}),
+        )
+    })
+    .await;
+    let timeout_runtime = Arc::new(EnvelopeRuntime::new(envelope, vec![binding]));
+    let timeout_proxy = RunningProxy::start_with_options(
+        timeout_runtime,
+        ProxyOptions {
+            wire_approval: Some(WireApprovalConfig {
+                broker_url: format!("http://{}", timeout_broker.addr),
+                auth_token: None,
+                timeout_secs: 1,
+            }),
+            ..ProxyOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (status, _, body) = raw_http_call(timeout_proxy.addr, request.as_bytes()).await;
+    assert_eq!(status, 403);
+    assert!(body.contains("APPROVAL_TIMEOUT") && body.contains("timeout-1"));
+    assert_eq!(upstream.recorded.lock().unwrap().len(), 1);
+    timeout_proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn scenario_17_live_oauth_refresh_and_401_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TOKEN_V1: &str = "oauth-access-token-v1-synthetic";
+    const TOKEN_V2: &str = "oauth-access-token-v2-synthetic";
+    const HUB_AUTH: &str = "hub-auth-synthetic";
+    let upstream = spawn_mock_upstream(|req| match req.header("authorization") {
+        Some("Bearer oauth-access-token-v1-synthetic") => {
+            json_http_response(401, &serde_json::json!({"error":"expired"}))
+        }
+        Some("Bearer oauth-access-token-v2-synthetic") => {
+            json_http_response(200, &serde_json::json!({"ok":true,"echo":TOKEN_V2}))
+        }
+        other => panic!("unexpected OAuth authorization: {other:?}"),
+    })
+    .await;
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let calls = token_calls.clone();
+    let upstream_url = format!("http://{}", upstream.addr);
+    let hub = spawn_mock_upstream(move |req| {
+        assert_eq!(
+            req.header("authorization"),
+            Some("Bearer hub-auth-synthetic")
+        );
+        match req.path.as_str() {
+            "/api/wrap/bindings" => json_http_response(
+                200,
+                &serde_json::json!({"bindings":[{
+                    "service":"oauthdemo",
+                    "envVar":"OAUTH_DEMO_TOKEN",
+                    "upstreamBaseUrl":upstream_url,
+                    "oauthConnectionId":"conn-oauth-17",
+                    "injectHeader":"Authorization",
+                    "injectPrefix":"Bearer "
+                }]}),
+            ),
+            "/api/wrap/oauth-token" => {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&req.body).unwrap(),
+                    serde_json::json!({"connectionId":"conn-oauth-17"})
+                );
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                let token = if call == 0 { TOKEN_V1 } else { TOKEN_V2 };
+                json_http_response(
+                    200,
+                    &serde_json::json!({
+                        "accessToken":token,
+                        "expiresAt":now_unix_secs() + 3600,
+                        "tokenType":"Bearer"
+                    }),
+                )
+            }
+            other => panic!("unexpected Hub route: {other}"),
+        }
+    })
+    .await;
+
+    let (bindings, hosts) = fetch_hub_bindings(&format!("http://{}", hub.addr), Some(HUB_AUTH))
+        .await
+        .unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert!(bindings[0].real_secret.is_empty());
+    let mut envelope = AutonomousEnvelope::new("env_oauth_17", "task_oauth_17");
+    envelope.network.allow_loopback = true;
+    envelope.network.allowed_hosts = hosts;
+    let python = r#"
+import os, urllib.request
+assert os.environ['OAUTH_DEMO_TOKEN'].startswith('loop_tok_')
+assert not any('oauth-access-token-v' in value for value in os.environ.values())
+body = urllib.request.urlopen(os.environ['LOOP_SERVICE_OAUTHDEMO_URL'] + '/resource', timeout=5).read().decode()
+print(body)
+"#;
+    let outcome = run_wrapped(WrapConfig {
+        program: "/usr/bin/python3".into(),
+        args: vec!["-c".into(), python.into()],
+        cwd: None,
+        envelope,
+        bindings,
+        clean_env: true,
+        sandbox: false,
+        timeout: Some(Duration::from_secs(10)),
+        capture_output: true,
+        wire_approval: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.exit_code, 0, "stderr={:?}", outcome.stderr);
+    assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+    let seen = upstream.recorded.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some(format!("Bearer {TOKEN_V1}").as_str())
+    );
+    assert_eq!(
+        seen[1].header("authorization"),
+        Some(format!("Bearer {TOKEN_V2}").as_str())
+    );
+    let output = outcome.stdout.as_deref().unwrap_or_default();
+    assert!(output.contains(REDACTED_PLACEHOLDER), "output={output}");
+    assert!(!output.contains(TOKEN_V1) && !output.contains(TOKEN_V2));
+    let receipt = serde_json::to_string(&outcome.receipt).unwrap();
+    assert!(!receipt.contains(TOKEN_V1) && !receipt.contains(TOKEN_V2));
+}
+
+#[test]
+fn scenario_18_signed_capability_token_local_verify_and_attenuation() {
+    let pkcs8 = generate_ed25519_pkcs8().unwrap();
+    let now = now_unix_secs();
+    let mut root = AutonomousEnvelope::new("cap-root", "cap-task");
+    root.expires_at_unix = Some(now + 600);
+    root.capital.max_budget_cents = 100;
+    root.capital.max_single_tx_cents = 50;
+    root.network.allowed_hosts = vec!["*.example.com".into()];
+    root.sign_envelope(&pkcs8).unwrap();
+    let trusted_key = root.signer_public_key.clone().unwrap();
+
+    let mut child_template = root.clone();
+    child_template.id = "cap-child".into();
+    child_template.expires_at_unix = Some(now + 300);
+    child_template.capital.max_budget_cents = 50;
+    child_template.capital.max_single_tx_cents = 25;
+    child_template.network.allowed_hosts = vec!["api.example.com".into()];
+    let mut child = root.attenuate(&child_template).unwrap();
+    child.sign_envelope(&pkcs8).unwrap();
+
+    let document = serde_json::json!({
+        "attenuationChain": [root],
+        "envelope": child,
+    });
+    let token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&document).unwrap());
+    let started = Instant::now();
+    let verified = verify_capability_token(&token, &trusted_key, now).unwrap();
+    assert!(started.elapsed() < Duration::from_millis(50));
+    assert_eq!(verified.id, "cap-child");
+
+    let mut tampered = document.clone();
+    tampered["envelope"]["capital"]["max_budget_cents"] = 51.into();
+    let tampered_token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&tampered).unwrap());
+    assert!(verify_capability_token(&tampered_token, &trusted_key, now).is_err());
+
+    let mut expired = AutonomousEnvelope::new("cap-expired", "cap-task");
+    expired.expires_at_unix = Some(now);
+    expired.sign_envelope(&pkcs8).unwrap();
+    let expired_token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&expired).unwrap());
+    assert!(verify_capability_token(&expired_token, &trusted_key, now).is_err());
+
+    let root: AutonomousEnvelope =
+        serde_json::from_value(document["attenuationChain"][0].clone()).unwrap();
+    let mut widened = root.clone();
+    widened.id = "cap-widened".into();
+    widened.parent_envelope_id = Some(root.id.clone());
+    widened.attenuation_depth = root.attenuation_depth + 1;
+    widened.expires_at_unix = Some(now + 300);
+    widened.network.allowed_hosts = vec!["evil.example.net".into()];
+    widened.sign_envelope(&pkcs8).unwrap();
+    let widened_doc = serde_json::json!({"attenuationChain":[root],"envelope":widened});
+    let widened_token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&widened_doc).unwrap());
+    assert!(verify_capability_token(&widened_token, &trusted_key, now).is_err());
 }
 
 struct VaultFixture(PathBuf);
@@ -2872,7 +3243,6 @@ urllib.request.urlopen(os.environ['OPENAI_BASE_URL']+'/check',timeout=4).read()
     assert!(!String::from_utf8_lossy(&bad.stderr).contains("synthetic-in-sealed-vault"));
 }
 
-
 #[tokio::test]
 async fn scenario_18_unresponsive_daemon_does_not_block_wrap() {
     let fixture = VaultFixture::new("unused.example", "unused-synthetic-key");
@@ -2881,10 +3251,19 @@ async fn scenario_18_unresponsive_daemon_does_not_block_wrap() {
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let output = tokio::time::timeout(
         Duration::from_secs(4),
-        fixture.command().kill_on_drop(true).args([
-            "--json", "wrap", "--no-auto", "--", "/bin/sh", "-c",
-            r#"test -z "$LOOP_DAEMON_ONLINE$LOOP_DEVICE_NAME$LOOP_DAEMON_TARGETS""#,
-        ]).output(),
+        fixture
+            .command()
+            .kill_on_drop(true)
+            .args([
+                "--json",
+                "wrap",
+                "--no-auto",
+                "--",
+                "/bin/sh",
+                "-c",
+                r#"test -z "$LOOP_DAEMON_ONLINE$LOOP_DEVICE_NAME$LOOP_DAEMON_TARGETS""#,
+            ])
+            .output(),
     )
     .await
     .expect("daemon timeout must be bounded")

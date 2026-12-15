@@ -180,20 +180,17 @@ pub async fn use_server(
 }
 
 /// Returns allowed `(action_name, description)` pairs for an MCP app, using the 60s
-/// in-memory index or a fast bounded probe (2s timeout) so `find_apps` never stalls.
+/// in-memory index or a bounded probe. None means discovery was incomplete.
 pub async fn action_summaries(
     dir: &Path,
     generation: &str,
     route: &str,
     policy: &ActionPolicy,
-) -> Vec<ActionSummary> {
+) -> Option<Vec<ActionSummary>> {
     let key = (generation.to_owned(), route.to_owned());
     if let Some((at, list)) = ACTION_INDEX.lock().unwrap().get(&key).cloned() {
         if at.elapsed() < IDLE {
-            return list
-                .into_iter()
-                .filter(|(n, _)| policy.allows(n))
-                .collect();
+            return Some(list.into_iter().filter(|(n, _)| policy.allows(n)).collect());
         }
     }
     let Ok(Ok(val)) = tokio::time::timeout(
@@ -202,7 +199,7 @@ pub async fn action_summaries(
     )
     .await
     else {
-        return Vec::new();
+        return None;
     };
     val.as_array()
         .map(|arr| {
@@ -214,7 +211,6 @@ pub async fn action_summaries(
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 async fn handshake(mut io: RawTunnel) -> Result<RawTunnel> {

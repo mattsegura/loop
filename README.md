@@ -150,7 +150,7 @@ loop network join <loopnet1_ticket>
 loop list
 ```
 
-Limit what a computer shares with `loop network share <t1,t2>` or `loop network unshare`. Give full **In the loop** access again with `loop network share --all`. Remove a computer from your network with `loop network remove <peer>`.
+Limit what a computer shares with `loop network share <t1,t2>` or `loop network unshare`. Give full **In the loop** access again with `loop network share --all`. A computer you add afterwards starts with full access even if you narrowed the computers already in the Loop; run `loop network share` again to narrow the newcomer too. Remove a computer from your network with `loop network remove <peer>`.
 
 ### Selected access — share with a person you choose
 
@@ -195,10 +195,94 @@ Remove local items with `loop remove <name>`.
 
 | Name | What it does |
 | --- | --- |
-| `status` | Check sign-in, Loop readiness, your computers (including offline ones), and this agent’s access |
-| `find_apps` | Search your apps and their actions across computers |
-| `get_app` | Inspect one app and list the actions you can run on it |
-| `run` | Run an action on an app, run a command, or send an HTTP request to a service on a computer |
+| `loop__search` | Find apps and actions. Use `type: "status"` for readiness and access or `type: "next_check"` to compare checks offline. |
+| `loop__inspect` | Inspect a computer, app or action and its inputs. |
+| `loop__run` | Run an action on an app, run a command, or send an HTTP request to a service on a computer. |
+
+Older builds may advertise `status`, `find_apps`, `get_app` and `run`. Check the active server's action list.
+
+### Continue work with another agent
+
+The local `loop__work` action shares project notes, checks and job progress among trusted agents using the same Loop data directory. A paired computer can advertise `work` and `next_check` to a signed full-owner caller. A restricted profile cannot open shared work. A project ID separates records for convenience. Every full-access caller can read them, so keep different trust boundaries in separate installations.
+
+To try it in the terminal, use `loop work --example | loop work` to list recently updated projects. To find the machine-readable request schema, run `loop schema work`. An agent can send the same JSON directly to the work action.
+
+For example, suppose one agent is preparing a test file and another may need to finish. This example expects exactly the three bytes `abc` and uses a new project with revision 0. Replace the sample path and give the agent a reference digest that was known before work began.
+
+```json
+{
+  "action": "start", "project": "example", "job": "draft1", "revision": 0,
+  "plan": {
+    "goal": "Prepare the three-byte fixture", "constraints": ["Keep the file local"],
+    "steps": [{"id":"draft", "task":"Prepare the file", "seconds":10}]
+  },
+  "checks": {
+    "draft": {"path":"/tmp/loop-example.txt", "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+  }
+}
+```
+
+| Action | What to send and what happens |
+| --- | --- |
+| `projects`, `recall` | List up to 64 recent project IDs and counts. Recall one `project` for sourced facts, job IDs, saved workflow names and the current revision. |
+| `remember`, `forget` | Add or correct a short fact with `key`, `text`, `source` and optional `ttlSeconds` (30 days by default). Forget by `kind` of `fact`, `job` or `workflow` and `key`. Expired facts drop out of recall and are pruned on the next change. |
+| `start` | Provide a job ID, a plan of 1–12 steps, optional checks and an optional fixed `deadlineUnixSeconds`. Use `needs` to list earlier step IDs. |
+| `claim` | Supply `job` and a ready `step`. Loop records the attempt and returns an operation ID. Use that ID for the authorized action. Claims coordinate agents that follow the protocol. |
+| `resume` | Supply `job`. Loop rechecks the current files, skips matching work and suggests the quickest ready step that fits. Pass an optional `case` for a diagnostic check within the job deadline. |
+| `report` | Supply `job`, `step` and an evidence reference in `source` for an external result. These reports are marked as reported. They cannot override a file check. |
+| `reconcile` | Only after confirming that an earlier attempt stopped and had no effect, supply `job`, `step` and a `source` for that finding. The agent must claim again. Two unsuccessful attempts block further claims. |
+| `save` | Supply `job` and `key` for a plan with matching checks on every step. Use `start` with a new job, `workflow` set to that key and fresh checks. Only the goal, constraints and step descriptions carry over. |
+
+Include `project` on every request except `projects` and the latest `revision` on each change. After a revision conflict, read again before acting. A second agent can resume the example with `{"action":"resume","project":"example","job":"draft1"}`. If the file matches, the agent can skip the write. If a claimed step is unresolved, inspect the outcome first. Loop never automatically replays a change.
+
+Each check compares the bytes of a local regular file up to 8 MiB. A matching digest identifies content. It cannot prove who wrote the file, evaluate meaning or verify an external service. The built-in `write_file` action also reads back the written bytes immediately. For an append, this checks only the appended bytes and final length.
+
+Keep secrets and customer records out of shared work. Records are private files under `work-v1` in the Loop data directory. They are stored in plain text. Each project allows up to 32 notes, jobs and workflows per category, 512 KiB total.
+
+### When an agent gets stuck
+
+For a nonempty search, `selection` flags tied apps, incomplete discovery or a query to refine. An exact app name skips extra action lookups on unrelated apps. Use a computer-qualified ID when two computers have apps with the same name. The local agent interface gives search up to 8 seconds and inspection up to 15 seconds. Actions keep their own execution limits.
+
+Within a `loop mcp` session, a second failed attempt or unchanged lookup returns `progress` with elapsed work time and a suggested next step. A third suggests stopping that line of work. A failure taking at least 15 seconds gets immediate feedback. Uncertain changes always require checking the target before retrying. Three identical successful action responses prompt verification. Feedback is advisory and never replays, cancels or authorizes an action.
+
+Loop keeps fingerprints and timing for up to 32 requests in memory, dropping a request after two minutes of inactivity. A different operation ID alone doesn't count as progress. The timer counts time spent inside Loop calls. It cannot limit how long an external AI spends thinking.
+
+## Choose the next check
+
+Suppose a chart is blank. The source could be empty, the export stale, the filter wrong, or the chart broken. Loop can work out which check to make first and how much it could cost to narrow the list. Try the built-in example on this computer.
+
+```sh
+loop reason --example | loop reason
+loop reason --example | loop --json reason
+loop schema reason
+```
+
+Loop recommends checking whether the export has rows. If it does, look at the filtered rows next. If it doesn't, check the source. Either path takes two checks under the example's assumptions.
+
+For your own case, pipe one JSON object into `loop --json reason`. An agent can pass the same object as `case` to `loop__search` with `type: "next_check"` when advertised. The planner reads only that input. It runs no actions, opens no connections and saves no case history.
+
+```json
+{
+  "hypotheses": ["empty source", "stale export", "wrong filter", "render error"],
+  "checks": [
+    {"id":"export has rows", "yes":["wrong filter","render error"], "no":["empty source","stale export"]},
+    {"id":"source has rows", "yes":["stale export","wrong filter","render error"], "no":["empty source"]},
+    {"id":"filtered rows exist", "yes":["render error"], "no":["empty source","stale export","wrong filter"]}
+  ],
+  "observations": [
+    {"check":"export has rows", "result":"yes", "source":"fixture/export.csv@v2"}
+  ],
+  "budget": 1
+}
+```
+
+- Supply 2–12 competing explanations and up to 32 checks. A name omitted from both prediction lists stays possible for either answer. Use short labels and evidence references without secrets. Input is limited to 64 KiB.
+- Use the same units for each check's `cost` (default 1) and the remaining `budget` (optional). Loop looks ahead across possible yes/no answers. It minimizes the largest number of explanations that could remain, then the worst total cost. Equal plans favor the cheaper first check, then input order.
+- To time-box an investigation, set `deadlineUnixSeconds` once to the end time in Unix seconds. Express cost and budget in seconds and keep that deadline across calls. Loop uses the smaller of the remaining time and the supplied budget. At `state: "deadline"` it suggests no further checks. This bounds recommendations only.
+- For `state: "check"`, inspect the proposed action and permissions separately. Append the observed result with a source for the same target and revision, update the remaining budget and resubmit. Use `unknown` for an inconclusive check. It rules nothing out and Loop skips that check on the next pass. Up to 64 observations are supported.
+- For `conflict`, reconcile the flagged observations. For `need_check`, supply a check that distinguishes the indicated pair. For `budget`, stop or find a cheaper check. A `candidate` is the only listed explanation consistent with the supplied evidence. Confirm it independently before acting.
+
+The cost and coverage estimates assume accurate predictions and conclusive answers. Loop cannot tell whether the list is exhaustive or the evidence is correct.
 
 ## Automation and help for agents
 

@@ -285,16 +285,25 @@ impl Network {
     }
 }
 
+// Existing members follow the network's current sharing mode. A computer
+// joining the network is a new trusted device and always starts with full
+// access, even when the owner narrowed the computers that were already there.
+fn grant_full_access(peer: &mut PeerRecord) {
+    peer.allow_targets = None;
+    peer.full_access = true;
+    peer.expires_at = None;
+    peer.pending_grant_ttl_secs = None;
+}
+
 fn apply_network_policy(net: &Network, peer: &mut PeerRecord) {
     if net.restricted {
         peer.allow_targets = Some(net.shared.clone());
         peer.full_access = false;
+        peer.expires_at = None;
+        peer.pending_grant_ttl_secs = None;
     } else {
-        peer.allow_targets = None;
-        peer.full_access = true;
+        grant_full_access(peer);
     }
-    peer.expires_at = None;
-    peer.pending_grant_ttl_secs = None;
 }
 
 // When this device restricts network access to an explicit target list, replacing a target
@@ -439,7 +448,7 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
                 if enrolling {
                     net.managed.insert(id.clone());
                     p.status = PeerStatus::Allowed;
-                    apply_network_policy(&net, p);
+                    grant_full_access(p);
                     p.updated_at = now_unix_secs();
                 }
             }
@@ -468,7 +477,7 @@ fn install(st: &mut NodeState, me: &str, signed: SignedRoster) -> Result<Vec<Str
             cached_targets_at: None,
             updated_at: now_unix_secs(),
         };
-        apply_network_policy(&net, &mut peer);
+        grant_full_access(&mut peer);
         st.peers.insert(id.clone(), peer);
     }
     net.confirmed.clear();
@@ -1316,17 +1325,17 @@ pub(crate) async fn handle(s: &SharedDaemon, action: Action) -> Result<DaemonDat
                         );
                     }
                     let net = st.network.as_mut().context("Not in a network")?;
-                    let narrowing =
-                        !net.restricted || net.shared.iter().any(|n| !targets.contains(n));
                     net.restricted = true;
                     net.shared = targets.clone();
                     let mut changed = vec![];
                     for id in &net.managed {
                         if let Some(p) = st.peers.get_mut(id) {
                             if p.status == PeerStatus::Allowed {
+                                let changed_peer = p.full_access
+                                    || p.allow_targets.as_deref() != Some(targets.as_slice());
                                 p.allow_targets = Some(targets.clone());
                                 p.full_access = false;
-                                if narrowing {
+                                if changed_peer {
                                     changed.push(id.clone());
                                 }
                             }
@@ -1593,6 +1602,78 @@ mod tests {
         assert_eq!(state.peers[&owner].allow_targets, Some(vec![]));
         state.network.as_mut().unwrap().managed.remove(&owner);
         assert!(network(&state).unwrap().contains_member(&owner));
+    }
+
+    #[test]
+    fn new_member_starts_with_full_access_after_existing_members_were_narrowed() {
+        let key = SecretKey::from_bytes(&[1; 32]);
+        let owner = key.public().to_string();
+        let existing = SecretKey::from_bytes(&[2; 32]).public().to_string();
+        let added = SecretKey::from_bytes(&[3; 32]).public().to_string();
+        let device = |name: &str| Device {
+            name: name.into(),
+            contact: Contact {
+                addrs: vec![],
+                relay: None,
+            },
+        };
+        let roster = |revision, members| Roster {
+            generation: "fixture".into(),
+            transfers: vec![],
+            owner: owner.clone(),
+            revision,
+            members,
+            departed: BTreeSet::new(),
+        };
+        let mut state = NodeState::new(Some("home".into()));
+        install(
+            &mut state,
+            &owner,
+            roster(
+                1,
+                BTreeMap::from([
+                    (owner.clone(), device("home")),
+                    (existing.clone(), device("laptop")),
+                ]),
+            )
+            .sign(&key)
+            .unwrap(),
+        )
+        .unwrap();
+        // The owner narrows the computers already in the Loop.
+        {
+            let net = state.network.as_mut().unwrap();
+            net.restricted = true;
+            net.shared = vec!["ping".into()];
+            apply_network_policy(net, state.peers.get_mut(&existing).unwrap());
+        }
+        assert!(!state.peers[&existing].full_access);
+        // A computer added by an invite or own-account sign-in afterwards must
+        // start with full access instead of inheriting the old narrowing.
+        install(
+            &mut state,
+            &owner,
+            roster(
+                2,
+                BTreeMap::from([
+                    (owner.clone(), device("home")),
+                    (existing.clone(), device("laptop")),
+                    (added.clone(), device("phone")),
+                ]),
+            )
+            .sign(&key)
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(state.peers[&added].full_access);
+        assert_eq!(state.peers[&added].allow_targets, None);
+        assert!(network(&state).unwrap().restricted);
+        assert_eq!(network(&state).unwrap().shared, vec!["ping".to_string()]);
+        assert!(!state.peers[&existing].full_access);
+        assert_eq!(
+            state.peers[&existing].allow_targets,
+            Some(vec!["ping".to_string()])
+        );
     }
 
     #[test]

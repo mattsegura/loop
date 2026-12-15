@@ -17,13 +17,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rustls_pki_types::ServerName;
+use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::envelope::{
     extract_llm_token_usage, is_loopback_host, normalize_host, normalize_request_target,
@@ -50,6 +51,27 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Loop Hub wire-approval broker configuration. The bearer credential is never logged.
+#[derive(Clone)]
+pub struct WireApprovalConfig {
+    pub broker_url: String,
+    pub auth_token: Option<String>,
+    pub timeout_secs: u64,
+}
+
+impl std::fmt::Debug for WireApprovalConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireApprovalConfig")
+            .field("broker_url", &self.broker_url)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
     "proxy-connection",
@@ -72,6 +94,8 @@ pub struct ProxyOptions {
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
     /// Maximum concurrent client connections (defaults to `DEFAULT_MAX_CONNECTIONS = 256`).
     pub max_connections: usize,
+    /// Optional Loop Hub broker used for destructive wire-action approval pauses.
+    pub wire_approval: Option<WireApprovalConfig>,
 }
 
 impl Default for ProxyOptions {
@@ -80,6 +104,7 @@ impl Default for ProxyOptions {
             auth_token: None,
             tls_config: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            wire_approval: None,
         }
     }
 }
@@ -112,6 +137,7 @@ pub struct RunningProxy {
     pub shutdown_tx: watch::Sender<bool>,
     pub runtime: Arc<EnvelopeRuntime>,
     pub breaker_notify: Arc<Notify>,
+    pub wire_approval: Option<WireApprovalConfig>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -121,6 +147,7 @@ struct ProxyState {
     runtime: Arc<EnvelopeRuntime>,
     tls_config: Arc<rustls::ClientConfig>,
     auth_token: Option<Arc<String>>,
+    wire_approval: Option<WireApprovalConfig>,
 }
 
 impl RunningProxy {
@@ -142,13 +169,10 @@ impl RunningProxy {
         let breaker_notify = runtime.breaker_notify();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        let tls_config = options
-            .tls_config
-            .unwrap_or_else(default_tls_client_config);
-        let auth_token = options
-            .auth_token
-            .filter(|s| !s.is_empty());
+        let tls_config = options.tls_config.unwrap_or_else(default_tls_client_config);
+        let auth_token = options.auth_token.filter(|s| !s.is_empty());
         let max_conns = options.max_connections.max(1);
+        let wire_approval = options.wire_approval;
         let conn_sem = Arc::new(Semaphore::new(max_conns));
 
         let shared = ProxyState {
@@ -156,6 +180,7 @@ impl RunningProxy {
             runtime: runtime.clone(),
             tls_config,
             auth_token: auth_token.clone().map(Arc::new),
+            wire_approval: wire_approval.clone(),
         };
 
         let task = tokio::spawn(async move {
@@ -204,6 +229,7 @@ impl RunningProxy {
             shutdown_tx,
             runtime,
             breaker_notify,
+            wire_approval,
             task: Some(task),
         })
     }
@@ -281,6 +307,104 @@ impl AsyncWrite for UpstreamStream {
     }
 }
 
+/// Small dependency-free JSON HTTP client used only for authenticated Loop Hub control-plane
+/// calls. Plain HTTP is restricted to loopback; remote brokers must use TLS.
+pub async fn request_hub_json(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> Result<(u16, serde_json::Value)> {
+    let parsed = parse_http_url(url).context("Invalid Loop Hub URL")?;
+    if parsed.scheme != "https" && !(parsed.scheme == "http" && is_loopback_host(&parsed.host)) {
+        bail!("Loop Hub URLs must use https:// (http:// is allowed only on loopback)");
+    }
+    let method = method.trim().to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "POST") {
+        bail!("Unsupported Loop Hub HTTP method");
+    }
+    let payload = match body {
+        Some(value) => serde_json::to_vec(value).context("Failed to serialize Loop Hub request")?,
+        None => Vec::new(),
+    };
+    let operation = async {
+        let tcp = connect_validated_tcp(
+            &parsed.host,
+            parsed.port,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            true,
+        )
+        .await
+        .map_err(|err| match err {
+            ConnectError::ProxyLoop(msg)
+            | ConnectError::SsrfBlocked(msg)
+            | ConnectError::Timeout(msg)
+            | ConnectError::Failed(msg) => anyhow!(msg),
+        })?;
+        let mut stream = if parsed.scheme == "https" {
+            let server_name = ServerName::try_from(parsed.host.clone())
+                .map_err(|_| anyhow!("Invalid Loop Hub TLS server name"))?;
+            let connector = TlsConnector::from(default_tls_client_config());
+            let tls = connector
+                .connect(server_name, tcp)
+                .await
+                .context("Loop Hub TLS handshake failed")?;
+            UpstreamStream::Tls(Box::new(tls))
+        } else {
+            UpstreamStream::Plain(tcp)
+        };
+
+        let mut wire = Zeroizing::new(Vec::with_capacity(512 + payload.len()));
+        wire.extend_from_slice(method.as_bytes());
+        wire.extend_from_slice(b" ");
+        wire.extend_from_slice(normalize_request_target(&parsed.path_and_query).as_bytes());
+        wire.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        wire.extend_from_slice(parsed.host_header().as_bytes());
+        wire.extend_from_slice(b"\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n");
+        if let Some(token) = bearer_token
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+        {
+            let token = sanitize_header_value(token);
+            wire.extend_from_slice(b"Authorization: Bearer ");
+            wire.extend_from_slice(token.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        if body.is_some() {
+            wire.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
+            wire.extend_from_slice(payload.len().to_string().as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"Connection: close\r\n\r\n");
+        wire.extend_from_slice(&payload);
+        stream.write_all(&wire).await?;
+        stream.flush().await?;
+        drop(wire);
+
+        let mut head = read_http_response_head(&mut stream).await?;
+        let bytes = if head.is_chunked {
+            read_chunked_body(&mut stream, &mut head.leftover).await?
+        } else if let Some(len) = head.content_length {
+            if len > MAX_BODY_BYTES {
+                bail!("Loop Hub response exceeds size limit");
+            }
+            read_exact_body(&mut stream, &mut head.leftover, len).await?
+        } else {
+            read_eof_body(&mut stream, &mut head.leftover).await?
+        };
+        let value = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).context("Loop Hub returned invalid JSON")?
+        };
+        Ok::<_, anyhow::Error>((head.status, value))
+    };
+    tokio::time::timeout(timeout.max(Duration::from_millis(1)), operation)
+        .await
+        .map_err(|_| anyhow!("Loop Hub request timed out"))?
+}
+
 #[derive(Debug)]
 enum ConnectError {
     ProxyLoop(String),
@@ -337,7 +461,12 @@ pub fn is_ssrf_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                 return is_ssrf_blocked_ipv4(v4, allow_loopback);
             }
             // IPv4-compatible IPv6 ::w.x.y.z (non-:: and non-::1)
-            if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
             {
                 let v4 = Ipv4Addr::new(
                     (seg[6] >> 8) as u8,
@@ -393,9 +522,9 @@ fn is_local_self_loop_addr(addr: SocketAddr, proxy_addr: SocketAddr) -> bool {
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified() || v4.octets()[0] == 0)
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_unspecified() || v4.octets()[0] == 0
+                })
         }
     }
 }
@@ -784,6 +913,157 @@ async fn handle_client_connection(
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalReply {
+    decision: String,
+    #[serde(default)]
+    approval_id: Option<String>,
+    #[serde(default)]
+    approval_url: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn authorize_decision(
+    client: &mut TcpStream,
+    decision: Decision,
+    service: Option<&str>,
+    state: &ProxyState,
+) -> Result<Option<u64>> {
+    let Decision::RequireApproval {
+        event_id,
+        reason,
+        method,
+        host,
+        path,
+        risk_class,
+    } = decision
+    else {
+        return match decision {
+            Decision::Allow { event_id, .. } => Ok(Some(event_id)),
+            Decision::Deny {
+                status,
+                code,
+                reason,
+            } => {
+                write_json_error(client, status, &code, &reason).await?;
+                Ok(None)
+            }
+            Decision::RequireApproval { .. } => unreachable!(),
+        };
+    };
+
+    let Some(config) = state.wire_approval.as_ref() else {
+        state.runtime.record_approval_denied(
+            event_id,
+            "APPROVAL_REQUIRED",
+            "Destructive request requires wire approval, but no approval broker is configured",
+        );
+        write_approval_error(
+            client,
+            "APPROVAL_REQUIRED",
+            "Destructive request requires wire approval",
+            None,
+            None,
+        )
+        .await?;
+        return Ok(None);
+    };
+
+    let wait_ms = config.timeout_secs.saturating_mul(1000);
+    let payload = json!({
+        "method": method,
+        "host": host,
+        "path": path,
+        "service": service,
+        "riskClass": risk_class,
+        "envelopeId": state.runtime.envelope().id,
+        "waitMs": wait_ms,
+    });
+    let endpoint = format!(
+        "{}/api/wrap/approval",
+        config.broker_url.trim_end_matches('/')
+    );
+    let reply = request_hub_json(
+        "POST",
+        &endpoint,
+        config.auth_token.as_deref(),
+        Some(&payload),
+        Duration::from_secs(config.timeout_secs.max(1)),
+    )
+    .await
+    .and_then(|(status, value)| {
+        if !(200..300).contains(&status) {
+            bail!("Approval broker returned HTTP {status}");
+        }
+        serde_json::from_value::<ApprovalReply>(value)
+            .context("Approval broker returned an invalid response")
+    });
+
+    match reply {
+        Ok(reply) if reply.decision.eq_ignore_ascii_case("allow") => {
+            if let Err(err) = state.runtime.record_approval_allowed(event_id) {
+                let message = state.runtime.redact_text(&err.to_string());
+                state
+                    .runtime
+                    .record_approval_denied(event_id, "APPROVAL_DENIED", &message);
+                write_approval_error(
+                    client,
+                    "APPROVAL_DENIED",
+                    &message,
+                    reply.approval_id.as_deref(),
+                    reply.approval_url.as_deref(),
+                )
+                .await?;
+                return Ok(None);
+            }
+            Ok(Some(event_id))
+        }
+        Ok(reply) if reply.decision.eq_ignore_ascii_case("deny") => {
+            let message = reply.reason.as_deref().unwrap_or(&reason);
+            state
+                .runtime
+                .record_approval_denied(event_id, "APPROVAL_DENIED", message);
+            write_approval_error(
+                client,
+                "APPROVAL_DENIED",
+                message,
+                reply.approval_id.as_deref(),
+                reply.approval_url.as_deref(),
+            )
+            .await?;
+            Ok(None)
+        }
+        Ok(reply) => {
+            let message = reply
+                .reason
+                .as_deref()
+                .unwrap_or("Approval request timed out");
+            state
+                .runtime
+                .record_approval_denied(event_id, "APPROVAL_TIMEOUT", message);
+            write_approval_error(
+                client,
+                "APPROVAL_TIMEOUT",
+                message,
+                reply.approval_id.as_deref(),
+                reply.approval_url.as_deref(),
+            )
+            .await?;
+            Ok(None)
+        }
+        Err(err) => {
+            let message = format!("Approval broker unavailable or timed out: {err}");
+            state
+                .runtime
+                .record_approval_denied(event_id, "APPROVAL_TIMEOUT", &message);
+            write_approval_error(client, "APPROVAL_TIMEOUT", &message, None, None).await?;
+            Ok(None)
+        }
+    }
+}
+
 /// Mode C: HTTP `CONNECT host:port` gate with Post-DNS Anti-SSRF, TLS ClientHello SNI verification
 /// (blocking domain fronting), and instant tunnel teardown on circuit breaker trip.
 async fn handle_connect(
@@ -818,19 +1098,11 @@ async fn handle_connect(
         format!("{host}:{port}")
     };
 
-    let event_id = match state
+    let decision = state
         .runtime
-        .check_request(&host_with_port, "CONNECT", "", &scan_buf, 0, None)
-    {
-        Decision::Deny {
-            status,
-            code,
-            reason,
-        } => {
-            write_json_error(&mut client, status, &code, &reason).await?;
-            return Ok(());
-        }
-        Decision::Allow { event_id, .. } => event_id,
+        .check_request(&host_with_port, "CONNECT", "", &scan_buf, 0, None);
+    let Some(event_id) = authorize_decision(&mut client, decision, None, &state).await? else {
+        return Ok(());
     };
 
     let mut upstream = match connect_validated_tcp(
@@ -1117,23 +1389,18 @@ async fn handle_reverse_proxy(
     let scan_buf = serialize_headers_and_body_for_scan(&req.headers, &req.body);
     let check_host = parsed.connect_addr();
 
-    let event_id = match state.runtime.check_request(
+    let decision = state.runtime.check_request(
         &check_host,
         &req.method,
         &raw_upstream_path,
         &scan_buf,
         cost_cents,
         Some(&binding.service),
-    ) {
-        Decision::Deny {
-            status,
-            code,
-            reason,
-        } => {
-            write_json_error(&mut client, status, &code, &reason).await?;
-            return Ok(());
-        }
-        Decision::Allow { event_id, .. } => event_id,
+    );
+    let Some(event_id) =
+        authorize_decision(&mut client, decision, Some(&binding.service), &state).await?
+    else {
+        return Ok(());
     };
 
     // Build outbound headers: swap phantom token -> real secret (or inject auth header)
@@ -1155,7 +1422,21 @@ async fn handle_reverse_proxy(
         out_headers.push((name.clone(), Zeroizing::new(sanitize_header_value(val))));
     }
     if is_pinned && !binding.inject_header.is_empty() {
-        out_headers.push((binding.inject_header.clone(), credential_header(&binding)));
+        let credential = match credential_header(&binding, &state, false).await {
+            Ok(value) => value,
+            Err(err) => {
+                state.runtime.record_upstream_status_for(event_id, 0);
+                write_json_error(
+                    &mut client,
+                    502,
+                    "OAUTH_TOKEN_UNAVAILABLE",
+                    &state.runtime.redact_text(&err.to_string()),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        out_headers.push((binding.inject_header.clone(), credential));
     }
 
     let is_llm_service = matches!(
@@ -1172,6 +1453,10 @@ async fn handle_reverse_proxy(
         &req.body,
         event_id,
         is_llm_service,
+        binding
+            .oauth_connection_id
+            .as_ref()
+            .map(|_| binding.clone()),
         &state,
         shutdown_rx,
     )
@@ -1207,41 +1492,71 @@ async fn handle_forward_proxy(
         &req.body,
     );
 
-    let event_id = match state.runtime.check_request(
+    let decision = state.runtime.check_request(
         &check_host,
         &req.method,
         &parsed.path_and_query,
         &scan_buf,
         cost_cents,
         matched_service.as_deref(),
-    ) {
-        Decision::Deny {
-            status,
-            code,
-            reason,
-        } => {
-            write_json_error(&mut client, status, &code, &reason).await?;
-            return Ok(());
-        }
-        Decision::Allow { event_id, .. } => event_id,
+    );
+    let Some(event_id) =
+        authorize_decision(&mut client, decision, matched_service.as_deref(), &state).await?
+    else {
+        return Ok(());
     };
 
     let forward_path = normalize_request_target(&parsed.path_and_query);
 
     // Swap phantom token -> real secret ONLY for bindings whose pinned scheme + host:port match.
+    let matched_binding = matched_service.as_deref().and_then(|service| {
+        state
+            .runtime
+            .find_binding(service)
+            .filter(|binding| binding.is_pinned_target(&parsed.scheme, &check_host))
+            .cloned()
+    });
+    let should_inject = matched_binding.as_ref().is_some_and(|binding| {
+        req.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case(&binding.inject_header)
+                || value.contains(&binding.phantom_token)
+        })
+    });
+    let credential = if should_inject {
+        match credential_header(matched_binding.as_ref().expect("checked"), &state, false).await {
+            Ok(value) => Some(value),
+            Err(err) => {
+                state.runtime.record_upstream_status_for(event_id, 0);
+                write_json_error(
+                    &mut client,
+                    502,
+                    "OAUTH_TOKEN_UNAVAILABLE",
+                    &state.runtime.redact_text(&err.to_string()),
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let mut out_headers = Vec::with_capacity(req.headers.len() + 2);
     for (name, val) in &req.headers {
         if is_stripped_forward_header(name) {
             continue;
         }
-        let binding = state.runtime.bindings().iter().find(|b| {
-            b.is_pinned_target(&parsed.scheme, &check_host) && val.contains(&b.phantom_token)
-        });
-        if let Some(binding) = binding {
-            out_headers.push((binding.inject_header.clone(), credential_header(binding)));
-        } else {
-            out_headers.push((name.clone(), Zeroizing::new(sanitize_header_value(val))));
+        if should_inject
+            && matched_binding.as_ref().is_some_and(|binding| {
+                name.eq_ignore_ascii_case(&binding.inject_header)
+                    || val.contains(&binding.phantom_token)
+            })
+        {
+            continue;
         }
+        out_headers.push((name.clone(), Zeroizing::new(sanitize_header_value(val))));
+    }
+    if let (Some(binding), Some(credential)) = (matched_binding.as_ref(), credential) {
+        out_headers.push((binding.inject_header.clone(), credential));
     }
 
     forward_http_request(
@@ -1253,16 +1568,95 @@ async fn handle_forward_proxy(
         &req.body,
         event_id,
         false,
+        matched_binding.filter(|binding| should_inject && binding.oauth_connection_id.is_some()),
         &state,
         shutdown_rx,
     )
     .await
 }
 
-fn credential_header(binding: &crate::envelope::PhantomTokenBinding) -> Zeroizing<String> {
-    let mut value = Zeroizing::new(format!("{}{}", binding.inject_prefix, binding.real_secret));
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OAuthTokenReply {
+    access_token: String,
+    #[serde(default)]
+    expires_at: Option<u64>,
+    #[serde(default)]
+    token_type: Option<String>,
+}
+
+impl Drop for OAuthTokenReply {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+    }
+}
+
+async fn credential_header(
+    binding: &crate::envelope::PhantomTokenBinding,
+    state: &ProxyState,
+    force_refresh: bool,
+) -> Result<Zeroizing<String>> {
+    let Some(connection_id) = binding.oauth_connection_id.as_deref() else {
+        let mut value = Zeroizing::new(format!("{}{}", binding.inject_prefix, binding.real_secret));
+        value.retain(|c| !matches!(c, '\r' | '\n' | '\0'));
+        return Ok(value);
+    };
+    if force_refresh {
+        state.runtime.invalidate_oauth_token(connection_id).await;
+    }
+    let now = crate::identity::now_unix_secs();
+    let (token, token_type) = match state.runtime.cached_oauth_token(connection_id, now).await {
+        Some(cached) => cached,
+        None => {
+            let hub_url = binding
+                .oauth_hub_url
+                .as_deref()
+                .ok_or_else(|| anyhow!("OAuth binding is missing oauth_hub_url"))?;
+            let endpoint = format!("{}/api/wrap/oauth-token", hub_url.trim_end_matches('/'));
+            let payload = json!({ "connectionId": connection_id });
+            let (status, value) = request_hub_json(
+                "POST",
+                &endpoint,
+                binding.oauth_hub_token.as_deref(),
+                Some(&payload),
+                IO_TIMEOUT,
+            )
+            .await
+            .context("Failed to refresh OAuth access token")?;
+            if !(200..300).contains(&status) {
+                bail!("OAuth token broker returned HTTP {status}");
+            }
+            let mut reply: OAuthTokenReply = serde_json::from_value(value)
+                .context("OAuth token broker returned an invalid response")?;
+            if reply.access_token.trim().is_empty() {
+                bail!("OAuth token broker returned an empty access token");
+            }
+            let token = Zeroizing::new(reply.access_token.clone());
+            let token_type = reply.token_type.clone();
+            state
+                .runtime
+                .cache_oauth_token(
+                    connection_id.to_string(),
+                    std::mem::take(&mut reply.access_token),
+                    reply.expires_at,
+                    token_type.clone(),
+                )
+                .await;
+            (token, token_type)
+        }
+    };
+    let prefix = if binding.inject_prefix.is_empty() {
+        token_type
+            .as_deref()
+            .filter(|kind| !kind.trim().is_empty())
+            .map(|kind| format!("{} ", kind.trim()))
+            .unwrap_or_default()
+    } else {
+        binding.inject_prefix.clone()
+    };
+    let mut value = Zeroizing::new(format!("{prefix}{}", token.as_str()));
     value.retain(|c| !matches!(c, '\r' | '\n' | '\0'));
-    value
+    Ok(value)
 }
 
 fn find_mode_b_service_hint(
@@ -1275,9 +1669,7 @@ fn find_mode_b_service_hint(
     // 1. Prefer a binding pinned to this destination whose phantom token appears in the request.
     for b in bindings {
         if b.is_pinned_target(scheme, check_host) {
-            let in_headers = headers
-                .iter()
-                .any(|(_, v)| v.contains(&b.phantom_token));
+            let in_headers = headers.iter().any(|(_, v)| v.contains(&b.phantom_token));
             let in_body = find_subslice(body, b.phantom_token.as_bytes()).is_some();
             if in_headers || in_body {
                 return Some(b.service.clone());
@@ -1302,100 +1694,154 @@ async fn forward_http_request(
     parsed: &ParsedHttpUrl,
     method: &str,
     upstream_path: &str,
-    headers: Vec<(String, Zeroizing<String>)>,
+    mut headers: Vec<(String, Zeroizing<String>)>,
     body: &[u8],
     event_id: u64,
     meter_llm_usage: bool,
+    oauth_binding: Option<crate::envelope::PhantomTokenBinding>,
     state: &ProxyState,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut upstream = match connect_validated_upstream(parsed, state).await {
-        Ok(s) => s,
-        Err(ConnectError::ProxyLoop(msg)) => {
-            state.runtime.record_upstream_status_for(event_id, 400);
-            write_json_error(client, 400, "PROXY_LOOP_BLOCKED", &msg).await?;
-            return Ok(());
-        }
-        Err(ConnectError::SsrfBlocked(msg)) => {
-            state.runtime.record_upstream_status_for(event_id, 403);
-            write_json_error(client, 403, "SSRF_IP_BLOCKED", &msg).await?;
-            return Ok(());
-        }
-        Err(ConnectError::Timeout(msg)) => {
-            state.runtime.record_upstream_status_for(event_id, 0);
-            write_json_error(client, 504, "UPSTREAM_CONNECT_TIMEOUT", &msg).await?;
-            return Ok(());
-        }
-        Err(ConnectError::Failed(msg)) => {
-            state.runtime.record_upstream_status_for(event_id, 0);
-            write_json_error(client, 502, "UPSTREAM_CONNECT_FAILED", &msg).await?;
-            return Ok(());
-        }
-    };
+    let can_retry_oauth = oauth_binding.is_some()
+        && matches!(
+            method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS"
+        );
+    let mut retried_oauth = false;
+    let (mut upstream, mut head) = loop {
+        let mut upstream = match connect_validated_upstream(parsed, state).await {
+            Ok(s) => s,
+            Err(ConnectError::ProxyLoop(msg)) => {
+                state.runtime.record_upstream_status_for(event_id, 400);
+                write_json_error(client, 400, "PROXY_LOOP_BLOCKED", &msg).await?;
+                return Ok(());
+            }
+            Err(ConnectError::SsrfBlocked(msg)) => {
+                state.runtime.record_upstream_status_for(event_id, 403);
+                write_json_error(client, 403, "SSRF_IP_BLOCKED", &msg).await?;
+                return Ok(());
+            }
+            Err(ConnectError::Timeout(msg)) => {
+                state.runtime.record_upstream_status_for(event_id, 0);
+                write_json_error(client, 504, "UPSTREAM_CONNECT_TIMEOUT", &msg).await?;
+                return Ok(());
+            }
+            Err(ConnectError::Failed(msg)) => {
+                state.runtime.record_upstream_status_for(event_id, 0);
+                write_json_error(client, 502, "UPSTREAM_CONNECT_FAILED", &msg).await?;
+                return Ok(());
+            }
+        };
 
-    // Assemble HTTP/1.1 request wire bytes, forcing `Accept-Encoding: identity` so compressed
-    // gzip/br responses can NEVER bypass secret redaction.
-    let header_len: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
-    let mut wire = Zeroizing::new(Vec::with_capacity(
-        256 + header_len + body.len() + method.len() + upstream_path.len() + parsed.host.len(),
-    ));
-    wire.extend_from_slice(method.as_bytes());
-    wire.extend_from_slice(b" ");
-    wire.extend_from_slice(upstream_path.as_bytes());
-    wire.extend_from_slice(b" HTTP/1.1\r\n");
-    wire.extend_from_slice(b"Host: ");
-    wire.extend_from_slice(parsed.host_header().as_bytes());
-    wire.extend_from_slice(b"\r\n");
-    wire.extend_from_slice(b"Accept-Encoding: identity\r\n");
-    for (name, val) in &headers {
-        wire.extend_from_slice(name.as_bytes());
-        wire.extend_from_slice(b": ");
-        wire.extend_from_slice(val.as_bytes());
-        wire.extend_from_slice(b"\r\n");
-    }
-    if !body.is_empty()
-        || method.eq_ignore_ascii_case("POST")
-        || method.eq_ignore_ascii_case("PUT")
-        || method.eq_ignore_ascii_case("PATCH")
-    {
-        wire.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    }
-    wire.extend_from_slice(b"Connection: close\r\n\r\n");
-    wire.extend_from_slice(body);
-
-    drop(headers);
-    let write = tokio::time::timeout(IO_TIMEOUT, upstream.write_all(&wire)).await;
-    drop(wire);
-    if let Err(err) = write {
-        state.runtime.record_upstream_status_for(event_id, 0);
-        write_json_error(
-            client,
-            502,
-            "UPSTREAM_WRITE_FAILED",
-            &format!("Upstream write failed: {err}"),
-        )
-        .await?;
-        return Ok(());
-    }
-    let _ = upstream.flush().await;
-
-    let mut head = match read_http_response_head(&mut upstream).await {
-        Ok(h) => h,
-        Err(err) => {
-            state.runtime.record_upstream_status_for(event_id, 0);
-            write_json_error(
-                client,
-                502,
-                "UPSTREAM_READ_FAILED",
-                &format!("Failed to read upstream response headers: {err}"),
-            )
-            .await?;
-            return Ok(());
+        // Assemble HTTP/1.1 request wire bytes, forcing identity encoding so compressed
+        // responses can never bypass token redaction.
+        let header_len: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+        let mut wire = Zeroizing::new(Vec::with_capacity(
+            256 + header_len + body.len() + method.len() + upstream_path.len() + parsed.host.len(),
+        ));
+        wire.extend_from_slice(method.as_bytes());
+        wire.extend_from_slice(b" ");
+        wire.extend_from_slice(upstream_path.as_bytes());
+        wire.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        wire.extend_from_slice(parsed.host_header().as_bytes());
+        wire.extend_from_slice(b"\r\nAccept-Encoding: identity\r\n");
+        for (name, val) in &headers {
+            wire.extend_from_slice(name.as_bytes());
+            wire.extend_from_slice(b": ");
+            wire.extend_from_slice(val.as_bytes());
+            wire.extend_from_slice(b"\r\n");
         }
+        if !body.is_empty()
+            || method.eq_ignore_ascii_case("POST")
+            || method.eq_ignore_ascii_case("PUT")
+            || method.eq_ignore_ascii_case("PATCH")
+        {
+            wire.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        wire.extend_from_slice(b"Connection: close\r\n\r\n");
+        wire.extend_from_slice(body);
+
+        let write = tokio::time::timeout(IO_TIMEOUT, upstream.write_all(&wire)).await;
+        drop(wire);
+        match write {
+            Err(_) => {
+                state.runtime.record_upstream_status_for(event_id, 0);
+                write_json_error(
+                    client,
+                    504,
+                    "UPSTREAM_WRITE_TIMEOUT",
+                    "Upstream write timed out",
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Err(err)) => {
+                state.runtime.record_upstream_status_for(event_id, 0);
+                write_json_error(
+                    client,
+                    502,
+                    "UPSTREAM_WRITE_FAILED",
+                    &format!("Upstream write failed: {err}"),
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Ok(())) => {}
+        }
+        let _ = upstream.flush().await;
+
+        let head = match read_http_response_head(&mut upstream).await {
+            Ok(h) => h,
+            Err(err) => {
+                state.runtime.record_upstream_status_for(event_id, 0);
+                write_json_error(
+                    client,
+                    502,
+                    "UPSTREAM_READ_FAILED",
+                    &format!("Failed to read upstream response headers: {err}"),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let content_type = head
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.to_ascii_lowercase())
+            .unwrap_or_default();
+        let streaming = content_type.contains("text/event-stream")
+            || (head.is_chunked && !content_type.contains("application/json"));
+        if head.status == 401 && can_retry_oauth && !retried_oauth && !streaming {
+            let binding = oauth_binding
+                .as_ref()
+                .expect("OAuth retry requires a binding");
+            let credential = match credential_header(binding, state, true).await {
+                Ok(value) => value,
+                Err(err) => {
+                    state.runtime.record_upstream_status_for(event_id, 0);
+                    write_json_error(
+                        client,
+                        502,
+                        "OAUTH_TOKEN_UNAVAILABLE",
+                        &state.runtime.redact_text(&err.to_string()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case(&binding.inject_header));
+            headers.push((binding.inject_header.clone(), credential));
+            retried_oauth = true;
+            continue;
+        }
+        break (upstream, head);
     };
 
     head.reason = state.runtime.redact_text(&head.reason);
-    state.runtime.record_upstream_status_for(event_id, head.status);
+    state
+        .runtime
+        .record_upstream_status_for(event_id, head.status);
 
     let no_body =
         method.eq_ignore_ascii_case("HEAD") || matches!(head.status, 100..=199 | 204 | 304);
@@ -1579,17 +2025,13 @@ async fn stream_redacted_response<S: AsyncRead + Unpin>(
 
     if head.is_chunked {
         loop {
-            let line_bytes = match read_crlf_line_stream(
-                upstream,
-                &mut head.leftover,
-                runtime,
-                shutdown_rx,
-            )
-            .await
-            {
-                Ok(l) => l,
-                Err(_) => break,
-            };
+            let line_bytes =
+                match read_crlf_line_stream(upstream, &mut head.leftover, runtime, shutdown_rx)
+                    .await
+                {
+                    Ok(l) => l,
+                    Err(_) => break,
+                };
             let Ok(line_str) = std::str::from_utf8(&line_bytes) else {
                 break;
             };
@@ -2084,8 +2526,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
     let mut decoded = Vec::new();
     loop {
         let line_bytes = read_crlf_line(stream, buf).await?;
-        let line_str =
-            std::str::from_utf8(&line_bytes).context("Chunk size line must be UTF-8")?;
+        let line_str = std::str::from_utf8(&line_bytes).context("Chunk size line must be UTF-8")?;
         let size_hex = line_str.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| anyhow!("Invalid chunk size \"{size_hex}\""))?;
@@ -2121,7 +2562,10 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
     }
 }
 
-async fn read_crlf_line<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> Result<Vec<u8>> {
+async fn read_crlf_line<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+) -> Result<Vec<u8>> {
     let mut tmp = [0u8; 2048];
     loop {
         if let Some(pos) = find_subslice(buf, b"\r\n") {
@@ -2261,6 +2705,31 @@ async fn write_json_error(
     Ok(())
 }
 
+async fn write_approval_error(
+    stream: &mut TcpStream,
+    code: &str,
+    message: &str,
+    approval_id: Option<&str>,
+    approval_url: Option<&str>,
+) -> Result<()> {
+    let body = serde_json::to_vec(&json!({
+        "error": message,
+        "code": code,
+        "approvalId": approval_id,
+        "approvalUrl": approval_url,
+    }))
+    .unwrap_or_else(|_| b"{\"code\":\"APPROVAL_TIMEOUT\"}".to_vec());
+    let head = format!(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 fn default_reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -2351,8 +2820,14 @@ mod tests {
     #[test]
     fn ssrf_ip_filter_blocks_private_imds_cgnat_ula_unspecified_and_mapped_loopback() {
         // Loopback
-        assert!(is_ssrf_blocked_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), false));
-        assert!(!is_ssrf_blocked_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), true));
+        assert!(is_ssrf_blocked_ip(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            false
+        ));
+        assert!(!is_ssrf_blocked_ip(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            true
+        ));
         assert!(is_ssrf_blocked_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), false));
         assert!(!is_ssrf_blocked_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), true));
         let mapped_lo: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
@@ -2386,7 +2861,10 @@ mod tests {
         // Public IPs allowed
         assert!(!is_ssrf_blocked_ip("1.1.1.1".parse().unwrap(), false));
         assert!(!is_ssrf_blocked_ip("8.8.8.8".parse().unwrap(), false));
-        assert!(!is_ssrf_blocked_ip("2606:4700:4700::1111".parse().unwrap(), false));
+        assert!(!is_ssrf_blocked_ip(
+            "2606:4700:4700::1111".parse().unwrap(),
+            false
+        ));
     }
 
     #[test]
