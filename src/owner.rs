@@ -534,10 +534,17 @@ pub async fn cmd_digest(data_dir: &Path, args: &[String], json_mode: bool) -> Re
     let earned = leverage["activeEarnedEnvelopes"].as_u64().unwrap_or(0);
     let ratio = leverage["autonomyRatio"].as_f64().unwrap_or(1.0);
 
-    println!(
-        "Autonomy leverage: {:.1}% ({silent} silent verified runs, {pending_exc} pending exception(s), {earned} active earned envelope(s))",
-        ratio * 100.0
-    );
+    // An idle workspace reports a ratio of 1 even when nothing has run: say so instead of 100%.
+    if silent == 0 && pending_exc == 0 {
+        println!(
+            "Autonomy leverage: n/a (no verified runs yet, {earned} active earned envelope(s))"
+        );
+    } else {
+        println!(
+            "Autonomy leverage: {:.1}% ({silent} silent verified runs, {pending_exc} pending exception(s), {earned} active earned envelope(s))",
+            ratio * 100.0
+        );
+    }
 
     if unlocks.is_empty() && approvals.is_empty() && alerts.is_empty() {
         println!("All clear — no pending unlocks, approvals, or alerts.");
