@@ -490,6 +490,11 @@ done
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    let init_res = &replies
+        .iter()
+        .find(|r| r["id"] == 1)
+        .unwrap()["result"];
+    assert_eq!(init_res["capabilities"]["tools"], json!({}));
     let get_res = &replies
         .iter()
         .find(|r| r["id"] == 2)

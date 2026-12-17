@@ -2890,11 +2890,16 @@ async fn scenario_17_live_oauth_refresh_and_401_retry() {
                 }]}),
             ),
             "/api/wrap/oauth-token" => {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                let expected_req = if call == 0 {
+                    serde_json::json!({"connectionId":"conn-oauth-17"})
+                } else {
+                    serde_json::json!({"connectionId":"conn-oauth-17","forceRefresh":true})
+                };
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&req.body).unwrap(),
-                    serde_json::json!({"connectionId":"conn-oauth-17"})
+                    expected_req
                 );
-                let call = calls.fetch_add(1, Ordering::SeqCst);
                 let token = if call == 0 { TOKEN_V1 } else { TOKEN_V2 };
                 json_http_response(
                     200,

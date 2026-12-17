@@ -1118,6 +1118,8 @@ pub struct PhantomTokenBinding {
     pub allowed_methods: Vec<String>,
     pub allowed_path_prefixes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_connection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_hub_url: Option<String>,
@@ -1150,6 +1152,7 @@ impl fmt::Debug for PhantomTokenBinding {
             .field("inject_prefix", &self.inject_prefix)
             .field("allowed_methods", &self.allowed_methods)
             .field("allowed_path_prefixes", &self.allowed_path_prefixes)
+            .field("hub_connection_id", &self.hub_connection_id)
             .field("oauth_connection_id", &self.oauth_connection_id)
             .field("oauth_hub_url", &self.oauth_hub_url)
             .field(
@@ -1200,6 +1203,7 @@ impl PhantomTokenBinding {
         if connection_id.is_empty() || hub_url.is_empty() {
             bail!("OAuth binding requires connection_id and hub_url");
         }
+        binding.hub_connection_id = Some(connection_id.clone());
         binding.oauth_connection_id = Some(connection_id);
         binding.oauth_hub_url = Some(hub_url);
         binding.oauth_hub_token = hub_token.filter(|token| !token.trim().is_empty());
@@ -1256,6 +1260,7 @@ impl PhantomTokenBinding {
             inject_prefix: "Bearer ".into(),
             allowed_methods: Vec::new(),
             allowed_path_prefixes: Vec::new(),
+            hub_connection_id: None,
             oauth_connection_id: None,
             oauth_hub_url: None,
             oauth_hub_token: None,
@@ -1754,18 +1759,56 @@ pub fn normalize_http_path(raw: &str) -> String {
     }
 }
 
-/// Normalizes an HTTP request target (`path[?query]`) for safe upstream forwarding,
-/// eliminating raw-vs-normalized differentials (`/v1/../admin`, `/admin;x=1`, `%2561dmin`)
-/// while preserving any query string.
+/// Normalizes an OAuth expiry timestamp to Unix seconds, converting millisecond
+/// timestamps (`> 10_000_000_000`) defensively to seconds.
+pub fn normalize_unix_timestamp_secs(exp: u64) -> u64 {
+    if exp > 10_000_000_000 {
+        exp / 1000
+    } else {
+        exp
+    }
+}
+
+/// Normalizes an HTTP request target (`path[?query]`) for safe HTTP/1.1 request-line
+/// serialization without percent-decoding:
+/// - strips fragment (`#`)
+/// - strips control characters (including CR/LF/NUL) and whitespace
+/// - normalizes `\` to `/` and resolves `.` / `..` segments
+/// - preserves percent-encoded path segments (such as `%2F` or `%20`) intact
 pub fn normalize_request_target(raw: &str) -> String {
     let no_frag = raw.split('#').next().unwrap_or(raw);
     let (path_part, query_part) = match no_frag.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (no_frag, None),
     };
-    let norm_path = normalize_http_path(path_part);
+    let clean_path: String = path_part
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in clean_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let norm_path = if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
     match query_part {
-        Some(q) => format!("{norm_path}?{q}"),
+        Some(q) => {
+            let clean_query: String = q
+                .chars()
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+                .collect();
+            format!("{norm_path}?{clean_query}")
+        }
         None => norm_path,
     }
 }
@@ -2480,7 +2523,7 @@ impl EnvelopeRuntime {
                         connection_id.clone(),
                         OAuthCacheEntry {
                             access_token: Zeroizing::new(b.real_secret.clone()),
-                            expires_at: b.oauth_expires_at,
+                            expires_at: b.oauth_expires_at.map(normalize_unix_timestamp_secs),
                             token_type: None,
                         },
                     );
@@ -2628,7 +2671,7 @@ impl EnvelopeRuntime {
             connection_id,
             OAuthCacheEntry {
                 access_token: Zeroizing::new(access_token),
-                expires_at,
+                expires_at: expires_at.map(normalize_unix_timestamp_secs),
                 token_type,
             },
         );
@@ -3649,6 +3692,43 @@ mod tests {
         assert!(path_matches_prefix("/admin/secret", "/admin"));
         assert!(path_matches_prefix("/ADMIN/secret", "/admin"));
         assert!(!path_matches_prefix("/administrator", "/admin"));
+    }
+
+    #[test]
+    fn normalize_request_target_preserves_percent_encoding_and_strips_control_chars() {
+        assert_eq!(
+            normalize_request_target("/v1/foo/../safe/ok?x=1"),
+            "/v1/safe/ok?x=1"
+        );
+        // Encoded segments MUST NOT be decoded into raw slashes, spaces, or CRLF!
+        assert_eq!(
+            normalize_request_target("/api/approvals/foo%2Fbar%20baz/approve"),
+            "/api/approvals/foo%2Fbar%20baz/approve"
+        );
+        assert_eq!(
+            normalize_request_target("/api/approvals/id%0D%0AEvil%3A%201/approve"),
+            "/api/approvals/id%0D%0AEvil%3A%201/approve"
+        );
+        assert_eq!(
+            normalize_request_target("/api/items/%2520double?q=a%20b"),
+            "/api/items/%2520double?q=a%20b"
+        );
+        // Raw CR/LF/control/whitespace cannot reach the request line.
+        let cleaned = normalize_request_target("/api/items/a\r\nX-Injected: 1?k=v\r\n");
+        assert!(!cleaned.contains('\r'));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains(' '));
+    }
+
+    #[test]
+    fn normalize_unix_timestamp_secs_converts_milliseconds_to_seconds() {
+        assert_eq!(normalize_unix_timestamp_secs(1_700_000_000), 1_700_000_000);
+        assert_eq!(
+            normalize_unix_timestamp_secs(1_700_000_000_000),
+            1_700_000_000
+        );
+        assert_eq!(normalize_unix_timestamp_secs(10_000_000_000), 10_000_000_000);
+        assert_eq!(normalize_unix_timestamp_secs(10_000_000_001), 10_000_000);
     }
 
     #[test]

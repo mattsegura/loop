@@ -23,6 +23,7 @@ mod auth;
 mod autostart;
 mod connect;
 mod mcp;
+mod owner;
 mod profiles;
 mod reason;
 mod setup;
@@ -76,9 +77,21 @@ Usage:
   loop login [--origin <url>] [--device] [--no-open] [--no-relay] [--agents <names>] [--only <tools>] [--ttl <dur>]
   loop logout
   loop account status|login|logout
+  loop digest [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop approvals [list | allow <id> | deny <id> | allow-all | deny-all] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop alerts [list | dismiss <id> | clear] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop policy [show | auto | ask] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop connections [list] [--broken] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop connections prune-broken [--dry-run] [--include-disabled] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop connections delete <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop settings [show] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop settings set [--tool-mode code_first|gateway] [--auto-provision on|off] [--shared-api-keys on|off] [--draft-first on|off] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop setup [--check | --no-relay]
   loop mcp [--agent <name>] [--capability-token <b64>] [--trusted-issuer-key <hex>]
-  loop agents list
+  loop agents list [--hub] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop agents dedupe [--dry-run] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop agents delete <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop agents config [name]
   loop agents inspect [name]
   loop agents add <name> [--only <app[:action],...> | --add <...> | --remove <...>] [--ttl <dur>] [--replace]
@@ -363,11 +376,7 @@ fn format_remaining(expires_at: u64) -> String {
 }
 
 fn sanitize_terminal_text(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
+    loop_pipe::proxy::sanitize_terminal_text(s)
 }
 
 fn print_expose_warnings(reply: &loop_pipe::protocol::TargetReply) {
@@ -471,7 +480,15 @@ fn wants_json_from_args(raw: &[String]) -> bool {
                 | "--receipt-post"
                 | "--hub-url"
                 | "--hub-token"
+                | "--owner-token"
+                | "--owner-cookie"
                 | "--approval-timeout"
+                | "--tool-mode"
+                | "--auto-provision"
+                | "--can-manage"
+                | "--profile"
+                | "--shared-api-keys"
+                | "--draft-first"
         ) {
             i += 2;
             continue;
@@ -632,7 +649,19 @@ async fn run_cli() -> Result<i32> {
         "account" => auth::account_command(&data_dir, &args, json).await,
         "login" => auth::cmd_login(&data_dir, &args, json).await,
         "logout" => auth::cmd_logout(&data_dir, &args, json).await,
-        "agents" => profiles::command(&data_dir, &args, json).await,
+        "digest" => owner::cmd_digest(&data_dir, &args, json).await,
+        "approvals" => owner::cmd_approvals(&data_dir, &args, json).await,
+        "alerts" => owner::cmd_alerts(&data_dir, &args, json).await,
+        "policy" => owner::cmd_policy(&data_dir, &args, json).await,
+        "connections" | "apps" => owner::cmd_connections(&data_dir, &args, json).await,
+        "settings" => owner::cmd_settings(&data_dir, &args, json).await,
+        "agents" => {
+            if owner::is_cloud_agents_args(&args) {
+                owner::cmd_agents(&data_dir, &args, json).await
+            } else {
+                profiles::command(&data_dir, &args, json).await
+            }
+        }
         "setup" => setup::wizard(&data_dir, &args, json).await,
         "mcp" => mcp::serve(&data_dir, &args, json).await,
         "up" => {
@@ -2868,10 +2897,12 @@ impl VaultOptions {
         Ok(())
     }
 
-    async fn load(&self) -> Result<(Option<PathBuf>, Vec<loop_pipe::vault::VaultBinding>)> {
+    async fn load(&self, from_hub: bool) -> Result<(Option<PathBuf>, Vec<loop_pipe::vault::VaultBinding>)> {
         if !self.enabled {
-            if self.dir.is_some() {
-                return Err(anyhow!("--vault-dir requires --from-vault or --vault-key"));
+            if self.dir.is_some() && !from_hub {
+                return Err(anyhow!(
+                    "--vault-dir requires --from-vault, --vault-key, or --from-hub"
+                ));
             }
             return Ok((None, Vec::new()));
         }
@@ -2919,6 +2950,7 @@ async fn wrap_daemon_metadata(data_dir: &Path) -> Option<loop_pipe::envelope::Da
 }
 
 fn resolve_wire_approval_config(
+    data_dir: &Path,
     requested: bool,
     hub_url: Option<String>,
     hub_token: Option<String>,
@@ -2930,15 +2962,30 @@ fn resolve_wire_approval_config(
         }
         return Ok(None);
     }
+    let session = auth::load_session(data_dir);
     let broker_url = hub_url
         .or_else(|| std::env::var("LOOP_HUB_URL").ok())
         .map(|value| value.trim().trim_end_matches('/').to_string())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow!("--from-hub requires --hub-url or LOOP_HUB_URL"))?;
+        .or_else(|| {
+            session
+                .as_ref()
+                .map(|s| s.origin.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .ok_or_else(|| {
+            anyhow!("--from-hub requires signing in (`loop login`), --hub-url, or LOOP_HUB_URL")
+        })?;
+    let session_token = session
+        .as_ref()
+        .filter(|s| s.origin.trim().trim_end_matches('/') == broker_url)
+        .map(|s| s.access_token.trim().to_string())
+        .filter(|value| !value.is_empty());
     let auth_token = hub_token
         .or_else(|| std::env::var("LOOP_HUB_TOKEN").ok())
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .or(session_token);
     Ok(Some(loop_pipe::proxy::WireApprovalConfig {
         broker_url,
         auth_token,
@@ -2949,7 +2996,7 @@ fn resolve_wire_approval_config(
 async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {
     use loop_pipe::envelope::{AutonomousEnvelope, PhantomTokenBinding};
     use loop_pipe::wrap::{
-        fetch_hub_bindings, parse_secret_spec, post_receipt_to_hub, resolve_bindings,
+        fetch_hub_bindings_with_vault, parse_secret_spec, post_receipt_to_hub, resolve_bindings,
         run_wrapped_with_context, sign_receipt_with_device_key, write_receipt_file, WrapConfig,
     };
     use std::time::Duration;
@@ -3117,6 +3164,7 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
     };
 
     let wire_approval = resolve_wire_approval_config(
+        data_dir,
         from_hub || hub_url.is_some(),
         hub_url,
         hub_token,
@@ -3124,15 +3172,22 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
     )?;
     let auto_approval = wire_approval.is_some() && !allow_destructive && !read_only;
 
-    let (vault_dir, items) = vault.load().await?;
+    let (mut vault_dir, items) = vault.load(from_hub).await?;
     let (mut bindings, mut service_hosts) =
         resolve_bindings(&services, &secret_envs, items, false, bindings)?;
     if from_hub {
         let config = wire_approval
             .as_ref()
             .ok_or_else(|| anyhow!("--from-hub requires a Loop Hub URL"))?;
-        let (hub_bindings, hub_hosts) =
-            fetch_hub_bindings(&config.broker_url, config.auth_token.as_deref()).await?;
+        let (hub_bindings, hub_hosts, hub_vault_dir) = fetch_hub_bindings_with_vault(
+            &config.broker_url,
+            config.auth_token.as_deref(),
+            vault_dir.as_deref().or(vault.dir.as_deref()),
+        )
+        .await?;
+        if vault_dir.is_none() {
+            vault_dir = hub_vault_dir;
+        }
         for binding in hub_bindings {
             bindings.retain(|existing| !existing.service.eq_ignore_ascii_case(&binding.service));
             bindings.push(binding);
@@ -3355,7 +3410,10 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
         let token = std::env::var("LOOP_RECEIPT_TOKEN").ok();
         if let Err(err) = post_receipt_to_hub(endpoint, token.as_deref(), &outcome.receipt).await {
             if !json {
-                eprintln!("[loop run] warning: failed to post flight receipt: {err}");
+                eprintln!(
+                    "[loop run] warning: failed to post flight receipt: {}",
+                    sanitize_terminal_text(&err.to_string())
+                );
             }
         }
     }
@@ -3612,8 +3670,8 @@ fn parse_wrap_args(lead_json: bool, sub_raw: &[String]) -> Result<ParsedWrapArgs
 async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Result<i32> {
     use loop_pipe::envelope::AutonomousEnvelope;
     use loop_pipe::wrap::{
-        fetch_hub_bindings, post_receipt_to_hub, resolve_bindings, run_wrapped_with_context,
-        sign_receipt_with_device_key, write_receipt_file, WrapConfig,
+        fetch_hub_bindings_with_vault, post_receipt_to_hub, resolve_bindings,
+        run_wrapped_with_context, sign_receipt_with_device_key, write_receipt_file, WrapConfig,
     };
     use std::collections::HashSet;
     use std::time::Duration;
@@ -3621,13 +3679,14 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
     let parsed = parse_wrap_args(lead_json, sub_raw)?;
     let data_dir = parsed.data_dir.as_deref().unwrap_or(data_dir);
     let wire_approval = resolve_wire_approval_config(
+        data_dir,
         parsed.from_hub || parsed.hub_url.is_some(),
         parsed.hub_url.clone(),
         parsed.hub_token.clone(),
         parsed.approval_timeout_secs,
     )?;
     let auto_approval = wire_approval.is_some() && !parsed.allow_destructive && !parsed.read_only;
-    let (vault_dir, items) = parsed.vault.load().await?;
+    let (mut vault_dir, items) = parsed.vault.load(parsed.from_hub).await?;
     let (mut bindings, mut service_hosts) = resolve_bindings(
         &parsed.services,
         &parsed.secret_envs,
@@ -3639,8 +3698,15 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
         let config = wire_approval
             .as_ref()
             .ok_or_else(|| anyhow!("--from-hub requires a Loop Hub URL"))?;
-        let (hub_bindings, hub_hosts) =
-            fetch_hub_bindings(&config.broker_url, config.auth_token.as_deref()).await?;
+        let (hub_bindings, hub_hosts, hub_vault_dir) = fetch_hub_bindings_with_vault(
+            &config.broker_url,
+            config.auth_token.as_deref(),
+            vault_dir.as_deref().or(parsed.vault.dir.as_deref()),
+        )
+        .await?;
+        if vault_dir.is_none() {
+            vault_dir = hub_vault_dir;
+        }
         for binding in hub_bindings {
             bindings.retain(|existing| !existing.service.eq_ignore_ascii_case(&binding.service));
             bindings.push(binding);
@@ -3764,7 +3830,10 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
         let token = std::env::var("LOOP_RECEIPT_TOKEN").ok();
         if let Err(err) = post_receipt_to_hub(endpoint, token.as_deref(), &outcome.receipt).await {
             if !parsed.json {
-                eprintln!("[loop wrap] warning: failed to post flight receipt: {err}");
+                eprintln!(
+                    "[loop wrap] warning: failed to post flight receipt: {}",
+                    sanitize_terminal_text(&err.to_string())
+                );
             }
         }
     }
@@ -3970,5 +4039,71 @@ mod tests {
         assert!(p2.read_only);
         assert_eq!(p2.program, "python3");
         assert_eq!(p2.cmd_args, vec_s(&["agent.py", "--max-spend", "99"]));
+    }
+
+    #[test]
+    fn resolve_wire_approval_config_falls_back_to_saved_login_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "loop-wire-cfg-{}",
+            loop_pipe::identity::hex_encode(&loop_pipe::identity::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let session = auth::AuthSession {
+            origin: "https://useloop.sh".into(),
+            client_id: "cid".into(),
+            access_token: "tok-login-session".into(),
+            refresh_token: None,
+            expires_at: None,
+            token_endpoint: "https://useloop.sh/oauth/token".into(),
+            revocation_endpoint: None,
+            signed_in_at: 1,
+            paired_computer: None,
+        };
+        auth::save_session(&dir, &session).unwrap();
+
+        // Zero-config `--from-hub` picks up origin + access_token from `loop login`.
+        let cfg = resolve_wire_approval_config(&dir, true, None, None, 120)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.broker_url, "https://useloop.sh");
+        assert_eq!(cfg.auth_token.as_deref(), Some("tok-login-session"));
+        assert_eq!(cfg.timeout_secs, 120);
+
+        // Explicit different hub URL does not inherit saved session token for another origin.
+        let other = resolve_wire_approval_config(
+            &dir,
+            true,
+            Some("http://127.0.0.1:8799/".into()),
+            None,
+            60,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(other.broker_url, "http://127.0.0.1:8799");
+        assert!(other.auth_token.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn from_hub_allows_vault_dir_without_from_vault() {
+        let parsed = parse_wrap_args(
+            false,
+            &vec_s(&["--from-hub", "--vault-dir", "/tmp/custom-vault", "--", "agent"]),
+        )
+        .unwrap();
+        assert!(parsed.from_hub);
+        assert!(!parsed.vault.enabled);
+        assert_eq!(
+            parsed.vault.dir.as_deref(),
+            Some(Path::new("/tmp/custom-vault"))
+        );
+        // Allowed when --from-hub is set.
+        let (loaded_dir, items) = parsed.vault.load(true).await.unwrap();
+        assert!(loaded_dir.is_none());
+        assert!(items.is_empty());
+        // Still rejected when neither --from-vault, --vault-key, nor --from-hub is set.
+        assert!(parsed.vault.load(false).await.is_err());
     }
 }

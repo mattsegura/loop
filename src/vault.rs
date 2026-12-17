@@ -21,6 +21,31 @@ use crate::wrap::{ServicePreset, SERVICE_PRESETS};
 type SecretBytes = Zeroizing<Vec<u8>>;
 pub type VaultBinding = (PhantomTokenBinding, Vec<String>);
 
+/// Decrypted local Vault secret paired with the exact `(scheme, host:port)` targets
+/// authorized by the local Vault entry itself.
+pub struct HubVaultSecret {
+    pub secret: Zeroizing<String>,
+    authorized_targets: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for HubVaultSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubVaultSecret")
+            .field("secret", &"[REDACTED]")
+            .field("authorized_targets", &self.authorized_targets)
+            .finish()
+    }
+}
+
+impl HubVaultSecret {
+    /// Returns true iff `(scheme, connect_addr)` is explicitly authorized by this local Vault entry.
+    pub fn is_authorized(&self, scheme: &str, connect_addr: &str) -> bool {
+        self.authorized_targets.iter().any(|(s, addr)| {
+            s.eq_ignore_ascii_case(scheme) && addr.eq_ignore_ascii_case(connect_addr)
+        })
+    }
+}
+
 /// Hub data-dir.mjs uses a separate location from Core's LOOP_DIR.
 pub fn default_dir() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("LOOP_HUB_DATA").filter(|d| !d.is_empty()) {
@@ -277,6 +302,68 @@ fn http_target(
     Ok((url, pins))
 }
 
+fn entry_eligible_for_http(name: &str, entry: &Value) -> bool {
+    let var = normalized(name);
+    !(name.starts_with("__")
+        || var.starts_with("LOOP_INTERNAL_")
+        || entry["kind"] == "explicit_arg_secret"
+        || !entry["source"].is_null()
+        || (!entry["type"].is_null() && entry["type"] != "api_key"))
+}
+
+fn decrypt_entry_secret(key: &[u8], name: &str, entry: &Value) -> Result<Zeroizing<String>> {
+    let aad = match entry.get("aadVersion") {
+        None => String::new(),
+        Some(v) if v == 1 => String::new(),
+        Some(v) if v == 2 || v == 3 => format!("loop:vault:v2:{name}"),
+        _ => bail!("Unsupported Vault AAD version"),
+    };
+    // The decrypted bytes are the value itself, not a JSON wrapper. Never
+    // accept a plaintext "value" field from disk, even for legacy records.
+    let value = open_record(key, entry, aad.as_bytes())?;
+    let secret =
+        std::str::from_utf8(&value).map_err(|_| anyhow!("Invalid Vault secret encoding"))?;
+    ensure!(
+        !secret.trim().is_empty() && !secret.chars().any(char::is_control),
+        "Invalid Vault HTTP secret"
+    );
+    Ok(Zeroizing::new(secret.to_string()))
+}
+
+fn find_hub_secret_entry<'a>(
+    entries: &'a serde_json::Map<String, Value>,
+    vault_key: Option<&str>,
+    service: &str,
+) -> Option<(&'a str, &'a Value)> {
+    if let Some(requested) = vault_key.map(str::trim).filter(|k| !k.is_empty()) {
+        return entries
+            .get_key_value(requested)
+            .filter(|(name, entry)| entry_eligible_for_http(name, entry))
+            .map(|(name, entry)| (name.as_str(), entry));
+    }
+    if let Some((name, entry)) = entries
+        .get_key_value(service)
+        .filter(|(name, entry)| entry_eligible_for_http(name, entry))
+    {
+        return Some((name.as_str(), entry));
+    }
+    let service_norm = normalized(service);
+    if let Some((name, entry)) = entries
+        .iter()
+        .find(|(name, entry)| entry_eligible_for_http(name, entry) && normalized(name) == service_norm)
+    {
+        return Some((name.as_str(), entry));
+    }
+    entries
+        .iter()
+        .find(|(name, entry)| {
+            entry_eligible_for_http(name, entry)
+                && preset_for(&normalized(name))
+                    .is_some_and(|p| p.service.eq_ignore_ascii_case(service))
+        })
+        .map(|(name, entry)| (name.as_str(), entry))
+}
+
 fn bind_entry(
     key: &[u8],
     name: &str,
@@ -319,22 +406,8 @@ fn bind_entry(
         }
         None => env_var.to_ascii_lowercase(),
     };
-    let aad = match entry.get("aadVersion") {
-        None => String::new(),
-        Some(v) if v == 1 => String::new(),
-        Some(v) if v == 2 || v == 3 => format!("loop:vault:v2:{name}"),
-        _ => bail!("Unsupported Vault AAD version"),
-    };
-    // The decrypted bytes are the value itself, not a JSON wrapper. Never
-    // accept a plaintext "value" field from disk, even for legacy records.
-    let value = open_record(key, entry, aad.as_bytes())?;
-    let secret =
-        std::str::from_utf8(&value).map_err(|_| anyhow!("Invalid Vault secret encoding"))?;
-    ensure!(
-        !secret.trim().is_empty() && !secret.chars().any(char::is_control),
-        "Invalid Vault HTTP secret"
-    );
-    let mut binding = PhantomTokenBinding::new(service, env_var, secret, url)
+    let secret = decrypt_entry_secret(key, name, entry)?;
+    let mut binding = PhantomTokenBinding::new(service, env_var, secret.as_str(), url)
         .map_err(|_| anyhow!("Invalid Vault binding"))?
         .with_header(header, prefix);
     binding.pinned_hosts.clone_from(&hosts);
@@ -353,15 +426,10 @@ fn bindings(
     let mut results = Vec::new();
     let mut matched = vec![false; selectors.len() + keys.len()];
     for (name, entry) in entries {
-        let var = normalized(name);
-        if name.starts_with("__")
-            || var.starts_with("LOOP_INTERNAL_")
-            || entry["kind"] == "explicit_arg_secret"
-            || !entry["source"].is_null()
-            || (!entry["type"].is_null() && entry["type"] != "api_key")
-        {
+        if !entry_eligible_for_http(name, entry) {
             continue;
         }
+        let var = normalized(name);
         let preset = preset_for(&var);
         // Labels and allowedSinks describe the item and its connections.
         // Neither grants additional HTTP destinations or names a credential.
@@ -389,6 +457,201 @@ fn bindings(
         "Requested Vault key or service has no eligible HTTP binding"
     );
     Ok(results)
+}
+
+fn push_unique_target(targets: &mut Vec<(String, String)>, target: (String, String)) {
+    if !targets.iter().any(|(s, addr)| {
+        s.eq_ignore_ascii_case(&target.0) && addr.eq_ignore_ascii_case(&target.1)
+    }) {
+        targets.push(target);
+    }
+}
+
+fn parse_authorized_destination(
+    raw: &str,
+    default_scheme: &str,
+    base_host_port: Option<(&str, u16)>,
+) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && !trimmed.contains(['*', '?', '#', '\\'])
+            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Invalid Vault destination"
+    );
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = parse_http_url(trimmed).map_err(|_| anyhow!("Invalid Vault destination URL"))?;
+        let addr = parsed.connect_addr();
+        return Ok((parsed.scheme, addr));
+    }
+    ensure!(
+        !trimmed.contains("://") && !trimmed.contains('/'),
+        "Invalid Vault destination host"
+    );
+    let mut parsed = parse_http_url(&format!("{default_scheme}://{trimmed}"))
+        .map_err(|_| anyhow!("Invalid Vault destination host"))?;
+    ensure!(
+        parsed.host.contains('.')
+            || parsed.host.eq_ignore_ascii_case("localhost")
+            || parsed.host.parse::<std::net::IpAddr>().is_ok(),
+        "Invalid Vault destination host"
+    );
+    if let Some((base_host, base_port)) = base_host_port {
+        if parsed.host.eq_ignore_ascii_case(base_host) && !has_explicit_port(trimmed) {
+            parsed.port = base_port;
+        }
+    }
+    let addr = parsed.connect_addr();
+    Ok((parsed.scheme, addr))
+}
+
+fn entry_authorized_targets(name: &str, entry: &Value) -> Result<Vec<(String, String)>> {
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut has_explicit_dest = false;
+    let mut default_scheme = "https".to_string();
+    let mut base_host_port: Option<(String, u16)> = None;
+
+    let http_val = http_binding(entry);
+    if let Some(hv) = http_val {
+        let http: HttpBinding =
+            HttpBinding::deserialize(hv).map_err(|_| anyhow!("Invalid Vault HTTP binding"))?;
+        if http.base_url.is_some() || !http.hosts.is_empty() {
+            has_explicit_dest = true;
+            let (url, pins) = http_target(&http, None)?;
+            let base = parse_http_url(&url).map_err(|_| anyhow!("Invalid Vault base URL"))?;
+            default_scheme.clone_from(&base.scheme);
+            base_host_port = Some((base.host.clone(), base.port));
+            for pin in pins {
+                push_unique_target(&mut targets, (base.scheme.clone(), pin));
+            }
+        }
+    }
+
+    if let Some(url) = entry
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        has_explicit_dest = true;
+        let target = parse_authorized_destination(url, "https", None)?;
+        if base_host_port.is_none() {
+            if let Ok(parsed) = parse_http_url(url) {
+                default_scheme = parsed.scheme;
+                base_host_port = Some((parsed.host, parsed.port));
+            }
+        }
+        push_unique_target(&mut targets, target);
+    }
+
+    let base_ref = base_host_port
+        .as_ref()
+        .map(|(h, p)| (h.as_str(), *p));
+
+    for hosts_val in [
+        entry.get("allowedHosts"),
+        entry["meta"].get("allowedHosts"),
+        http_val.and_then(|hv| hv.get("allowedHosts")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        has_explicit_dest = true;
+        let arr = hosts_val
+            .as_array()
+            .ok_or_else(|| anyhow!("Invalid Vault allowedHosts"))?;
+        for item in arr {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| anyhow!("Invalid Vault allowedHosts entry"))?;
+            let target = parse_authorized_destination(raw, &default_scheme, base_ref)?;
+            push_unique_target(&mut targets, target);
+        }
+    }
+
+    for sinks_val in [
+        entry.get("allowedSinks"),
+        entry["meta"].get("allowedSinks"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        has_explicit_dest = true;
+        let arr = sinks_val
+            .as_array()
+            .ok_or_else(|| anyhow!("Invalid Vault allowedSinks"))?;
+        for item in arr {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| anyhow!("Invalid Vault allowedSinks entry"))?;
+            let target = parse_authorized_destination(raw, "https", base_ref)?;
+            push_unique_target(&mut targets, target);
+        }
+    }
+
+    if !has_explicit_dest {
+        if let Some(preset) = preset_for(&normalized(name)) {
+            push_unique_target(
+                &mut targets,
+                ("https".to_string(), format!("{}:443", preset.upstream_host)),
+            );
+        }
+    }
+
+    Ok(targets)
+}
+
+/// Resolves an eligible HTTP API-key secret from the local encrypted Loop Vault for a
+/// Hub-discovered `authKind == "vault"` binding whose secret was omitted from the cloud response.
+/// Strictly enforces the local Vault entry's own destination/host authorization
+/// (`allowedSinks`/`allowedHosts`/`baseUrl`/`http` or built-in preset) against `hub_base_url`
+/// before decrypting.
+/// Returns `Ok(None)` when `vault.json` or the matching entry is not present locally.
+pub async fn load_secret_for_hub_binding(
+    dir: &Path,
+    vault_key: Option<&str>,
+    service: &str,
+    hub_base_url: &str,
+) -> Result<Option<HubVaultSecret>> {
+    ensure!(
+        !hub_base_url.contains(['*', '?', '#', '\\'])
+            && !hub_base_url
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace()),
+        "Invalid Hub binding baseUrl"
+    );
+    let hub_parsed =
+        parse_http_url(hub_base_url).map_err(|_| anyhow!("Invalid Hub binding baseUrl"))?;
+    let hub_addr = hub_parsed.connect_addr();
+
+    let bytes = match fs::read(dir.join("vault.json")) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => bail!("Cannot read vault.json"),
+    };
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid vault.json"))?;
+    let entries = doc["entries"].as_object().context("Invalid Vault entries")?;
+    let Some((name, entry)) = find_hub_secret_entry(entries, vault_key, service) else {
+        return Ok(None);
+    };
+
+    let authorized_targets = entry_authorized_targets(name, entry)?;
+    let allowed = authorized_targets.iter().any(|(scheme, addr)| {
+        scheme.eq_ignore_ascii_case(&hub_parsed.scheme) && addr.eq_ignore_ascii_case(&hub_addr)
+    });
+    ensure!(
+        allowed,
+        "Local Vault entry does not authorize Hub destination {}://{}",
+        hub_parsed.scheme,
+        hub_addr
+    );
+
+    let key = data_key(dir).await?;
+    let secret = decrypt_entry_secret(&key, name, entry)?;
+    Ok(Some(HubVaultSecret {
+        secret,
+        authorized_targets,
+    }))
 }
 
 /// Decrypt only the requested items. Empty filters select all eligible entries.
@@ -565,5 +828,174 @@ mod tests {
         assert!(unwrap_dek(&[0x25; 32], &env).is_err());
         env["tag"] = json!("AR17f1sE7qt61zy/RrrdjQ==");
         assert!(unwrap_dek(&[0x24; 32], &env).is_err());
+    }
+
+    #[tokio::test]
+    async fn hub_binding_vault_lookup_enforces_local_destination_authorization_and_strict_vault_key() {
+        let dir = env::temp_dir().join(format!(
+            "loop-vault-hub-dest-{}",
+            crate::identity::hex_encode(&crate::identity::random_bytes::<8>().unwrap())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vault.key"), KEY).unwrap();
+
+        let doc = json!({
+            "version": 1,
+            "entries": {
+                "CUSTOM_KEY": {
+                    "iv": "AgICAgICAgICAgIC",
+                    "tag": "LRWCOYD0BYqivZ2CjOUDzw==",
+                    "data": "noBhY7+FevDUxOdZr5LanOJtdKb5zBk=",
+                    "type": "api_key",
+                    "allowedSinks": ["api.linear.app", "https://alt.linear.app:8443/graphql"]
+                },
+                "HOST_SCOPED_KEY": {
+                    "iv": "AgICAgICAgICAgIC",
+                    "tag": "LRWCOYD0BYqivZ2CjOUDzw==",
+                    "data": "noBhY7+FevDUxOdZr5LanOJtdKb5zBk=",
+                    "type": "api_key",
+                    "allowedHosts": ["one.example:9443"]
+                },
+                "UNSCOPED_KEY": {
+                    "iv": "AgICAgICAgICAgIC",
+                    "tag": "LRWCOYD0BYqivZ2CjOUDzw==",
+                    "data": "noBhY7+FevDUxOdZr5LanOJtdKb5zBk=",
+                    "type": "api_key"
+                },
+                "WILDCARD_KEY": {
+                    "iv": "AgICAgICAgICAgIC",
+                    "tag": "LRWCOYD0BYqivZ2CjOUDzw==",
+                    "data": "noBhY7+FevDUxOdZr5LanOJtdKb5zBk=",
+                    "type": "api_key",
+                    "allowedSinks": ["*.linear.app"]
+                },
+                "OPENAI_API_KEY": {
+                    "iv": "AgICAgICAgICAgIC",
+                    "tag": "LRWCOYD0BYqivZ2CjOUDzw==",
+                    "data": "noBhY7+FevDUxOdZr5LanOJtdKb5zBk=",
+                    "type": "api_key"
+                },
+                "__HIDDEN": {
+                    "iv": "AgICAgICAgICAgIC",
+                    "tag": "LRWCOYD0BYqivZ2CjOUDzw==",
+                    "data": "noBhY7+FevDUxOdZr5LanOJtdKb5zBk=",
+                    "allowedSinks": ["api.linear.app"]
+                }
+            }
+        });
+        fs::write(dir.join("vault.json"), doc.to_string()).unwrap();
+
+        // 1. Authorized via allowedSinks (exact host + scheme + port)
+        let ok = load_secret_for_hub_binding(
+            &dir,
+            Some("CUSTOM_KEY"),
+            "linear",
+            "https://api.linear.app",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.secret.as_str(), "legacy-synthetic-secret");
+        assert!(ok.is_authorized("https", "api.linear.app:443"));
+        assert!(ok.is_authorized("https", "alt.linear.app:8443"));
+        assert!(!ok.is_authorized("https", "evil.example:443"));
+        assert!(!format!("{ok:?}").contains("legacy-synthetic-secret"));
+
+        // 2. Unauthorized host, scheme downgrade, and wrong port MUST be refused!
+        for bad_url in [
+            "https://evil.example",
+            "http://api.linear.app",
+            "https://api.linear.app:8443",
+            "https://alt.linear.app",
+        ] {
+            assert!(
+                load_secret_for_hub_binding(&dir, Some("CUSTOM_KEY"), "linear", bad_url)
+                    .await
+                    .is_err(),
+                "expected refusal for {bad_url}"
+            );
+        }
+
+        // 3. Authorized via allowedHosts with explicit port
+        assert!(load_secret_for_hub_binding(
+            &dir,
+            Some("HOST_SCOPED_KEY"),
+            "custom",
+            "https://one.example:9443/v1",
+        )
+        .await
+        .unwrap()
+        .is_some());
+        assert!(load_secret_for_hub_binding(
+            &dir,
+            Some("HOST_SCOPED_KEY"),
+            "custom",
+            "https://one.example/v1",
+        )
+        .await
+        .is_err());
+
+        // 4. Fail-closed when Vault entry has no destination authorization and no preset
+        assert!(load_secret_for_hub_binding(
+            &dir,
+            Some("UNSCOPED_KEY"),
+            "custom",
+            "https://api.linear.app",
+        )
+        .await
+        .is_err());
+
+        // 5. Wildcard allowedSinks MUST fail closed
+        assert!(load_secret_for_hub_binding(
+            &dir,
+            Some("WILDCARD_KEY"),
+            "linear",
+            "https://api.linear.app",
+        )
+        .await
+        .is_err());
+
+        // 6. Built-in preset authorizes ONLY its canonical upstream host over https
+        assert!(load_secret_for_hub_binding(
+            &dir,
+            None,
+            "openai",
+            "https://api.openai.com",
+        )
+        .await
+        .unwrap()
+        .is_some());
+        assert!(load_secret_for_hub_binding(
+            &dir,
+            None,
+            "openai",
+            "https://evil.example",
+        )
+        .await
+        .is_err());
+
+        // 7. Explicit vaultKey is matched strictly first (missing key does NOT fall back to preset)
+        assert!(load_secret_for_hub_binding(
+            &dir,
+            Some("MISSING_KEY"),
+            "openai",
+            "https://api.openai.com",
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+        // 8. Ineligible internal keys remain blocked
+        assert!(load_secret_for_hub_binding(
+            &dir,
+            Some("__HIDDEN"),
+            "linear",
+            "https://api.linear.app",
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

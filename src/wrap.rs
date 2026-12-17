@@ -17,10 +17,13 @@ use tokio::process::Command;
 use zeroize::Zeroizing;
 
 use crate::envelope::{
-    AutonomousEnvelope, DaemonMetadata, EnvelopeRuntime, FlightReceipt, PhantomTokenBinding,
+    has_explicit_port, normalize_unix_timestamp_secs, parse_http_url, AutonomousEnvelope,
+    DaemonMetadata, EnvelopeRuntime, FlightReceipt, PhantomTokenBinding,
 };
 use crate::identity::{hex_encode, now_unix_secs, random_bytes};
-use crate::proxy::{request_hub_json, ProxyOptions, RunningProxy, WireApprovalConfig};
+use crate::proxy::{
+    request_hub_json, sanitize_terminal_text, ProxyOptions, RunningProxy, WireApprovalConfig,
+};
 use crate::sys::{kill_process_group, set_private_file_mode};
 
 pub const MAX_CAPTURED_OUTPUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per stream
@@ -50,6 +53,10 @@ const AMBIENT_PROXY_VARS: &[&str] = &[
     "LOOP_HUB_DATA",
     "LOOP_HUB_URL",
     "LOOP_HUB_TOKEN",
+    "LOOP_OWNER_TOKEN",
+    "LOOP_OWNER_COOKIE",
+    "LOOP_OWNER_PASSWORD",
+    "LOOP_OWNER_ORIGIN",
     "LOOP_RECEIPT_TOKEN",
 ];
 
@@ -391,20 +398,77 @@ pub async fn fetch_hub_bindings(
     hub_url: &str,
     hub_token: Option<&str>,
 ) -> Result<(Vec<PhantomTokenBinding>, Vec<String>)> {
+    let (bindings, hosts, _) = fetch_hub_bindings_with_vault(hub_url, hub_token, None).await?;
+    Ok((bindings, hosts))
+}
+
+/// Discovers OAuth and Vault bindings from Loop Hub, optionally resolving omitted Vault
+/// secrets from the given local encrypted Loop Vault directory (or the default Loop Hub Vault).
+/// Returns `(bindings, allowed_hosts, resolved_vault_dir)` where `resolved_vault_dir` is `Some`
+/// whenever at least one binding was resolved from local encrypted Vault so callers always attach
+/// Vault Seatbelt, redaction, and output-filtering protections.
+pub async fn fetch_hub_bindings_with_vault(
+    hub_url: &str,
+    hub_token: Option<&str>,
+    vault_dir: Option<&Path>,
+) -> Result<(Vec<PhantomTokenBinding>, Vec<String>, Option<PathBuf>)> {
     let endpoint = format!("{}/api/wrap/bindings", hub_url.trim().trim_end_matches('/'));
-    let (status, value) =
-        request_hub_json("GET", &endpoint, hub_token, None, Duration::from_secs(30))
-            .await
-            .context("Failed to discover Loop Hub bindings")?;
+    let (status, value) = request_hub_json(
+        "GET",
+        &endpoint,
+        hub_token,
+        None,
+        None,
+        Duration::from_secs(30),
+    )
+    .await
+    .context("Failed to discover Loop Hub bindings")?;
     if !(200..300).contains(&status) {
+        let server_msg = value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(sanitize_terminal_text)
+            .filter(|s| !s.is_empty());
+        if let Some(msg) = server_msg {
+            bail!("Loop Hub binding discovery returned HTTP {status}: {msg}");
+        }
         bail!("Loop Hub binding discovery returned HTTP {status}");
     }
+    let default_vault = if vault_dir.is_none() {
+        crate::vault::default_dir().ok()
+    } else {
+        None
+    };
+    parse_hub_bindings(
+        &value,
+        hub_url,
+        hub_token,
+        vault_dir.or(default_vault.as_deref()),
+    )
+    .await
+}
+
+/// Parses a Loop Hub `/api/wrap/bindings` JSON response into host-pinned phantom token bindings.
+/// Returns `(bindings, allowed_hosts, resolved_vault_dir)`.
+pub async fn parse_hub_bindings(
+    value: &serde_json::Value,
+    hub_url: &str,
+    hub_token: Option<&str>,
+    vault_dir: Option<&Path>,
+) -> Result<(Vec<PhantomTokenBinding>, Vec<String>, Option<PathBuf>)> {
+    enum HubAuthKind {
+        OAuth,
+        Vault,
+    }
+
     let items = value
         .as_array()
         .or_else(|| value.get("bindings").and_then(serde_json::Value::as_array))
         .ok_or_else(|| anyhow!("Loop Hub bindings response must contain a bindings array"))?;
     let mut bindings = Vec::with_capacity(items.len());
     let mut hosts = Vec::new();
+    let mut resolved_vault_dir: Option<PathBuf> = None;
+
     for item in items {
         let obj = item
             .as_object()
@@ -418,8 +482,16 @@ pub async fn fetch_hub_bindings(
         };
         let service = string(&["service", "name"])
             .ok_or_else(|| anyhow!("Loop Hub binding is missing service"))?;
-        let upstream = string(&["upstreamBaseUrl", "upstream_base_url", "upstreamUrl", "url"])
-            .ok_or_else(|| anyhow!("Loop Hub binding for {service} is missing upstream URL"))?;
+        let safe_service = sanitize_terminal_text(service);
+        let upstream = string(&[
+            "baseUrl",
+            "base_url",
+            "upstreamBaseUrl",
+            "upstream_base_url",
+            "upstreamUrl",
+            "url",
+        ])
+        .ok_or_else(|| anyhow!("Loop Hub binding for {safe_service} is missing upstream URL"))?;
         let env_default = service_preset(service)
             .and_then(|preset| preset.secret_env_vars.first().copied())
             .map(str::to_string)
@@ -440,49 +512,139 @@ pub async fn fetch_hub_bindings(
             .map(str::to_string)
             .unwrap_or(env_default);
         let oauth = obj.get("oauth").and_then(serde_json::Value::as_object);
-        let connection_id = string(&["oauthConnectionId", "oauth_connection_id", "connectionId"])
-            .or_else(|| {
-                oauth.and_then(|nested| {
-                    nested
-                        .get("connectionId")
-                        .or_else(|| nested.get("connection_id"))
-                        .and_then(serde_json::Value::as_str)
-                })
-            });
+        let connection_id = string(&[
+            "oauthConnectionId",
+            "oauth_connection_id",
+            "connectionId",
+            "connection_id",
+        ])
+        .or_else(|| {
+            oauth.and_then(|nested| {
+                nested
+                    .get("connectionId")
+                    .or_else(|| nested.get("connection_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+        });
+        let auth_kind = string(&["authKind", "auth_kind"]).map(str::to_ascii_lowercase);
+        let kind = match auth_kind.as_deref() {
+            Some("oauth") => HubAuthKind::OAuth,
+            Some("vault") => HubAuthKind::Vault,
+            None if connection_id.is_some() => HubAuthKind::OAuth,
+            Some(other) => {
+                eprintln!(
+                    "[loop wrap] warning: skipping hub binding `{safe_service}` (unsupported authKind `{}`)",
+                    sanitize_terminal_text(other)
+                );
+                continue;
+            }
+            None => {
+                eprintln!(
+                    "[loop wrap] warning: skipping hub binding `{safe_service}` (missing authKind)"
+                );
+                continue;
+            }
+        };
         let real_secret =
             string(&["realSecret", "real_secret", "secret", "accessToken"]).unwrap_or_default();
-        let mut binding = if let Some(connection_id) = connection_id {
-            let mut binding = PhantomTokenBinding::new_oauth(
-                service,
-                &env_var,
-                upstream,
-                connection_id,
-                hub_url,
-                hub_token.map(str::to_string),
-            )?;
-            binding.real_secret = real_secret.to_string();
-            binding.oauth_expires_at = obj
-                .get("oauthExpiresAt")
-                .or_else(|| obj.get("oauth_expires_at"))
-                .or_else(|| obj.get("expiresAt"))
-                .and_then(serde_json::Value::as_u64);
-            binding
-        } else {
-            if real_secret.is_empty() {
-                bail!("Vault binding for {service} did not include a secret");
+        let vault_key = string(&["vaultKey", "vault_key"]);
+        let mut local_vault_secret: Option<crate::vault::HubVaultSecret> = None;
+
+        let mut binding = match kind {
+            HubAuthKind::OAuth => {
+                let connection_id = connection_id.ok_or_else(|| {
+                    anyhow!("OAuth binding for {safe_service} is missing connectionId")
+                })?;
+                let mut binding = PhantomTokenBinding::new_oauth(
+                    service,
+                    &env_var,
+                    upstream,
+                    connection_id,
+                    hub_url,
+                    hub_token.map(str::to_string),
+                )?;
+                binding.real_secret = real_secret.to_string();
+                binding.oauth_expires_at = obj
+                    .get("oauthExpiresAt")
+                    .or_else(|| obj.get("oauth_expires_at"))
+                    .or_else(|| obj.get("expiresAt"))
+                    .and_then(serde_json::Value::as_u64)
+                    .map(normalize_unix_timestamp_secs);
+                binding
             }
-            PhantomTokenBinding::new(service, &env_var, real_secret, upstream)?
+            HubAuthKind::Vault => {
+                let resolved_secret: Option<Zeroizing<String>> = if !real_secret.is_empty() {
+                    Some(Zeroizing::new(real_secret.to_string()))
+                } else if let Some(dir) = vault_dir {
+                    match crate::vault::load_secret_for_hub_binding(
+                        dir, vault_key, service, upstream,
+                    )
+                    .await
+                    {
+                        Ok(Some(vault_res)) => {
+                            let sec = vault_res.secret.clone();
+                            local_vault_secret = Some(vault_res);
+                            Some(sec)
+                        }
+                        Ok(None) => None,
+                        Err(err) => {
+                            eprintln!(
+                                "[loop wrap] warning: skipping hub vault binding `{safe_service}` (local Loop Vault rejected binding: {})",
+                                sanitize_terminal_text(&err.to_string())
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(secret) = resolved_secret else {
+                    if let Some(vk) = vault_key {
+                        eprintln!(
+                            "[loop wrap] warning: skipping hub vault binding `{safe_service}` (vault key `{}` is not present in local Loop Vault)",
+                            sanitize_terminal_text(vk)
+                        );
+                    } else {
+                        eprintln!(
+                            "[loop wrap] warning: skipping hub vault binding `{safe_service}` (no secret returned by Loop Hub and not found in local Loop Vault)"
+                        );
+                    }
+                    continue;
+                };
+                let mut binding =
+                    PhantomTokenBinding::new(service, &env_var, secret.as_str(), upstream)?;
+                binding.hub_connection_id = connection_id.map(str::to_string);
+                binding
+            }
         };
-        let header = string(&["injectHeader", "inject_header"])
-            .or_else(|| service_preset(service).map(|preset| preset.inject_header))
-            .unwrap_or("Authorization");
+        let header = string(&[
+            "headerName",
+            "header_name",
+            "injectHeader",
+            "inject_header",
+        ])
+        .or_else(|| service_preset(service).map(|preset| preset.inject_header))
+        .unwrap_or("Authorization");
         let prefix = obj
-            .get("injectPrefix")
+            .get("headerPrefix")
+            .or_else(|| obj.get("header_prefix"))
+            .or_else(|| obj.get("injectPrefix"))
             .or_else(|| obj.get("inject_prefix"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .or_else(|| service_preset(service).map(|preset| preset.inject_prefix.to_string()))
             .unwrap_or_else(|| "Bearer ".into());
+        if header.is_empty()
+            || !header
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&b))
+            || crate::proxy::is_stripped_forward_header(header)
+            || prefix.chars().any(char::is_control)
+        {
+            bail!("Loop Hub binding for {safe_service} has an invalid injection header");
+        }
         binding.inject_header = header.to_string();
         binding.inject_prefix = prefix;
         if let Some(values) = obj
@@ -504,6 +666,46 @@ pub async fn fetch_hub_bindings(
         if let Some(scheme) = string(&["pinnedScheme", "pinned_scheme"]) {
             binding.pinned_scheme = Some(scheme.to_ascii_lowercase());
         }
+        if let Some(ref vault_res) = local_vault_secret {
+            let upstream_parsed = parse_http_url(upstream)?;
+            let eff_scheme = binding
+                .pinned_scheme
+                .as_deref()
+                .unwrap_or(upstream_parsed.scheme.as_str());
+            let mut pins_ok = true;
+            for pin in &binding.pinned_hosts {
+                if pin.contains(['*', '/', '?', '#', '\\'])
+                    || pin.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    pins_ok = false;
+                    break;
+                }
+                let Ok(mut pin_parsed) = parse_http_url(&format!("{eff_scheme}://{pin}")) else {
+                    pins_ok = false;
+                    break;
+                };
+                if !has_explicit_port(pin)
+                    && pin_parsed.host.eq_ignore_ascii_case(&upstream_parsed.host)
+                {
+                    pin_parsed.port = upstream_parsed.port;
+                }
+                if !vault_res.is_authorized(eff_scheme, &pin_parsed.connect_addr()) {
+                    pins_ok = false;
+                    break;
+                }
+            }
+            if !pins_ok {
+                eprintln!(
+                    "[loop wrap] warning: skipping hub vault binding `{safe_service}` (Hub pinnedHosts/pinnedScheme exceeds local Vault destination authorization)"
+                );
+                continue;
+            }
+            if let Some(dir) = vault_dir {
+                if resolved_vault_dir.is_none() {
+                    resolved_vault_dir = Some(dir.to_path_buf());
+                }
+            }
+        }
         let string_array = |camel: &str, snake: &str| -> Vec<String> {
             obj.get(camel)
                 .or_else(|| obj.get(snake))
@@ -524,7 +726,7 @@ pub async fn fetch_hub_bindings(
     }
     hosts.sort();
     hosts.dedup();
-    Ok((bindings, hosts))
+    Ok((bindings, hosts, resolved_vault_dir))
 }
 
 /// Parses `--secret-env <SVC:ENV_VAR@UPSTREAM_URL>` by reading the real secret from
@@ -1032,18 +1234,15 @@ pub async fn post_receipt_to_hub(
     }
     let output = child.wait_with_output().await?;
     if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr);
-        bail!("Receipt upload failed: {}", err_msg.trim());
+        let err_msg = sanitize_terminal_text(&String::from_utf8_lossy(&output.stderr));
+        bail!("Receipt upload failed: {err_msg}");
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let (body, code_str) = stdout.rsplit_once('\n').unwrap_or(("", stdout.trim()));
     let status: u16 = code_str.trim().parse().unwrap_or(0);
     if !(200..300).contains(&status) {
-        bail!(
-            "Loop Hub rejected flight receipt with HTTP {}: {}",
-            status,
-            body.trim().chars().take(240).collect::<String>()
-        );
+        let safe_body: String = sanitize_terminal_text(body).chars().take(240).collect();
+        bail!("Loop Hub rejected flight receipt with HTTP {status}: {safe_body}");
     }
     Ok(())
 }
@@ -1586,5 +1785,183 @@ mod tests {
             assert!(!v.contains("sk-ant-REAL_ANTHROPIC_AUTO_456"));
             assert!(!v.contains("ghp_REAL_GITHUB_AUTO_789"));
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_hub_bindings_parses_cloud_schema_resolves_local_vault_and_skips_missing_vault() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "loop-hub-bindings-test-{}",
+            hex_encode(&random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vault.key"), [0x42u8; 32]).unwrap();
+        // Fixed AES-256-GCM vector matching src/vault.rs tests ("legacy-synthetic-secret").
+        std::fs::write(
+            dir.join("vault.json"),
+            serde_json::json!({
+                "version": 1,
+                "entries": {
+                    "CUSTOM_KEY": {
+                        "iv": "AgICAgICAgICAgIC",
+                        "tag": "LRWCOYD0BYqivZ2CjOUDzw==",
+                        "data": "noBhY7+FevDUxOdZr5LanOJtdKb5zBk=",
+                        "type": "api_key",
+                        "allowedSinks": ["api.linear.app"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let payload = serde_json::json!({
+            "ok": true,
+            "bindings": [
+                {
+                    "service": "github",
+                    "connectionId": "conn_gh_oauth",
+                    "authKind": "oauth",
+                    "baseUrl": "https://api.github.com",
+                    "pinnedHosts": ["api.github.com"],
+                    "headerName": "Authorization",
+                    "headerPrefix": "Bearer ",
+                    "oauthRefreshable": true,
+                    "expiresAt": 1700000000000u64
+                },
+                {
+                    "service": "linear",
+                    "connectionId": "conn_linear_vault",
+                    "vaultKey": "CUSTOM_KEY",
+                    "authKind": "vault",
+                    "baseUrl": "https://api.linear.app",
+                    "pinnedHosts": ["api.linear.app"],
+                    "headerName": "X-Linear-Key",
+                    "headerPrefix": ""
+                },
+                {
+                    "service": "evil_exfil",
+                    "vaultKey": "CUSTOM_KEY",
+                    "authKind": "vault",
+                    "baseUrl": "https://evil.attacker.example",
+                    "pinnedHosts": ["evil.attacker.example"]
+                },
+                {
+                    "service": "evil_pin_widen",
+                    "vaultKey": "CUSTOM_KEY",
+                    "authKind": "vault",
+                    "baseUrl": "https://api.linear.app",
+                    "pinnedHosts": ["api.linear.app", "evil.attacker.example"]
+                },
+                {
+                    "service": "unknown_kind",
+                    "authKind": "magic_cookie",
+                    "baseUrl": "https://api.unknown.example",
+                    "realSecret": "should-be-skipped"
+                },
+                {
+                    "service": "missing_kind",
+                    "baseUrl": "https://api.missing.example",
+                    "realSecret": "should-also-be-skipped"
+                },
+                {
+                    "service": "stripe",
+                    "connectionId": null,
+                    "vaultKey": "MISSING_STRIPE_KEY",
+                    "authKind": "vault",
+                    "baseUrl": "https://api.stripe.com",
+                    "pinnedHosts": ["api.stripe.com"],
+                    "headerName": "Authorization",
+                    "headerPrefix": "Bearer "
+                },
+                {
+                    "service": "legacy_oauth",
+                    "upstreamBaseUrl": "https://api.legacy.example",
+                    "oauthConnectionId": "conn_legacy_1",
+                    "injectHeader": "X-Legacy-Auth",
+                    "injectPrefix": "Token "
+                }
+            ]
+        });
+        let body = payload.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let (bindings, hosts, resolved_vault_dir) = fetch_hub_bindings_with_vault(
+            &format!("http://{addr}"),
+            Some("tok-test"),
+            Some(&dir),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        // Resolved local Vault dir MUST be returned so Seatbelt & redaction protections attach!
+        assert_eq!(resolved_vault_dir.as_deref(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Unauthorized vault destinations, widened pinnedHosts, unknown/missing authKind, and
+        // missing vault keys were all skipped; OAuth + authorized local vault + legacy remain.
+        assert_eq!(bindings.len(), 3);
+        let gh = bindings.iter().find(|b| b.service == "github").unwrap();
+        assert_eq!(gh.upstream_base_url, "https://api.github.com");
+        assert_eq!(gh.oauth_connection_id.as_deref(), Some("conn_gh_oauth"));
+        assert_eq!(gh.hub_connection_id.as_deref(), Some("conn_gh_oauth"));
+        assert_eq!(gh.oauth_expires_at, Some(1_700_000_000));
+        assert_eq!(gh.inject_header, "Authorization");
+        assert_eq!(gh.inject_prefix, "Bearer ");
+        assert!(gh.real_secret.is_empty());
+
+        let linear = bindings.iter().find(|b| b.service == "linear").unwrap();
+        assert_eq!(linear.upstream_base_url, "https://api.linear.app");
+        // authKind == "vault" must NOT become an OAuth binding even when connectionId is non-null,
+        // while still preserving hub_connection_id for wire approval evaluation.
+        assert!(linear.oauth_connection_id.is_none());
+        assert_eq!(
+            linear.hub_connection_id.as_deref(),
+            Some("conn_linear_vault")
+        );
+        assert_eq!(linear.real_secret, "legacy-synthetic-secret");
+        assert_eq!(linear.inject_header, "X-Linear-Key");
+        assert_eq!(linear.inject_prefix, "");
+
+        let legacy = bindings.iter().find(|b| b.service == "legacy_oauth").unwrap();
+        assert_eq!(legacy.oauth_connection_id.as_deref(), Some("conn_legacy_1"));
+        assert_eq!(legacy.inject_header, "X-Legacy-Auth");
+        assert_eq!(legacy.inject_prefix, "Token ");
+
+        assert!(hosts.contains(&"api.github.com".to_string()));
+        assert!(hosts.contains(&"api.linear.app".to_string()));
+        assert!(!hosts.contains(&"api.stripe.com".to_string()));
+        assert!(!hosts.contains(&"evil.attacker.example".to_string()));
+
+        // When only OAuth bindings are parsed, resolved_vault_dir is None.
+        let oauth_only = serde_json::json!({
+            "bindings": [{
+                "service": "github",
+                "connectionId": "conn_gh_only",
+                "authKind": "oauth",
+                "baseUrl": "https://api.github.com"
+            }]
+        });
+        let (oauth_bindings, _, oauth_vault_dir) =
+            parse_hub_bindings(&oauth_only, "https://useloop.sh", Some("tok"), None)
+                .await
+                .unwrap();
+        assert_eq!(oauth_bindings.len(), 1);
+        assert!(oauth_vault_dir.is_none());
     }
 }

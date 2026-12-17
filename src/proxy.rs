@@ -28,9 +28,68 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::envelope::{
     extract_llm_token_usage, is_loopback_host, normalize_host, normalize_request_target,
-    parse_authority_host_port, parse_http_url, parse_nonstandard_ipv4, Decision, EnvelopeRuntime,
-    ParsedHttpUrl,
+    normalize_unix_timestamp_secs, parse_authority_host_port, parse_http_url,
+    parse_nonstandard_ipv4, Decision, EnvelopeRuntime, ParsedHttpUrl,
 };
+
+/// Strips ANSI terminal escape sequences (CSI, OSC, 2-byte ESC, 8-bit C1) and all remaining
+/// control characters so untrusted Loop Hub error/warning fields can never manipulate a terminal.
+pub fn sanitize_terminal_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                // CSI: ESC [ ... final_byte (0x40..=0x7E)
+                Some('[') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL or ST = ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Other 2-byte ESC sequences
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            // 8-bit C1 CSI
+            '\u{009B}' => {
+                while let Some(c) = chars.next() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 OSC
+            '\u{009D}' => {
+                while let Some(c) = chars.next() {
+                    if c == '\x07' || c == '\u{009C}' {
+                        break;
+                    }
+                }
+            }
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -307,27 +366,47 @@ impl AsyncWrite for UpstreamStream {
     }
 }
 
+/// Parsed HTTP response from a Loop Hub control-plane request, including response headers
+/// (e.g. `Set-Cookie` on local owner login).
+#[derive(Debug, Clone)]
+pub struct HubJsonResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: serde_json::Value,
+}
+
 /// Small dependency-free JSON HTTP client used only for authenticated Loop Hub control-plane
 /// calls. Plain HTTP is restricted to loopback; remote brokers must use TLS.
-pub async fn request_hub_json(
+/// Supports both `Authorization: Bearer` and `Cookie` headers and honors per-request `timeout`
+/// for response headers (allowing >30s long-poll calls such as Cloud's 50s approval wait).
+pub async fn request_hub_json_with_headers(
     method: &str,
     url: &str,
     bearer_token: Option<&str>,
+    cookie: Option<&str>,
     body: Option<&serde_json::Value>,
     timeout: Duration,
-) -> Result<(u16, serde_json::Value)> {
+) -> Result<HubJsonResponse> {
     let parsed = parse_http_url(url).context("Invalid Loop Hub URL")?;
     if parsed.scheme != "https" && !(parsed.scheme == "http" && is_loopback_host(&parsed.host)) {
         bail!("Loop Hub URLs must use https:// (http:// is allowed only on loopback)");
     }
+    if parsed
+        .path_and_query
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("Invalid Loop Hub URL path");
+    }
     let method = method.trim().to_ascii_uppercase();
-    if !matches!(method.as_str(), "GET" | "POST") {
+    if !matches!(method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
         bail!("Unsupported Loop Hub HTTP method");
     }
     let payload = match body {
         Some(value) => serde_json::to_vec(value).context("Failed to serialize Loop Hub request")?,
         None => Vec::new(),
     };
+    let effective_timeout = timeout.max(Duration::from_millis(1));
     let operation = async {
         let tcp = connect_validated_tcp(
             &parsed.host,
@@ -355,10 +434,11 @@ pub async fn request_hub_json(
             UpstreamStream::Plain(tcp)
         };
 
+        let request_target = normalize_request_target(&parsed.path_and_query);
         let mut wire = Zeroizing::new(Vec::with_capacity(512 + payload.len()));
         wire.extend_from_slice(method.as_bytes());
         wire.extend_from_slice(b" ");
-        wire.extend_from_slice(normalize_request_target(&parsed.path_and_query).as_bytes());
+        wire.extend_from_slice(request_target.as_bytes());
         wire.extend_from_slice(b" HTTP/1.1\r\nHost: ");
         wire.extend_from_slice(parsed.host_header().as_bytes());
         wire.extend_from_slice(b"\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n");
@@ -369,6 +449,12 @@ pub async fn request_hub_json(
             let token = sanitize_header_value(token);
             wire.extend_from_slice(b"Authorization: Bearer ");
             wire.extend_from_slice(token.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        if let Some(cookie_val) = cookie.map(str::trim).filter(|c| !c.is_empty()) {
+            let cookie_val = sanitize_header_value(cookie_val);
+            wire.extend_from_slice(b"Cookie: ");
+            wire.extend_from_slice(cookie_val.as_bytes());
             wire.extend_from_slice(b"\r\n");
         }
         if body.is_some() {
@@ -382,7 +468,7 @@ pub async fn request_hub_json(
         stream.flush().await?;
         drop(wire);
 
-        let mut head = read_http_response_head(&mut stream).await?;
+        let mut head = read_http_response_head_with_timeout(&mut stream, effective_timeout).await?;
         let bytes = if head.is_chunked {
             read_chunked_body(&mut stream, &mut head.leftover).await?
         } else if let Some(len) = head.content_length {
@@ -396,13 +482,43 @@ pub async fn request_hub_json(
         let value = if bytes.is_empty() {
             serde_json::Value::Null
         } else {
-            serde_json::from_slice(&bytes).context("Loop Hub returned invalid JSON")?
+            match serde_json::from_slice(&bytes) {
+                Ok(parsed) => parsed,
+                Err(_) if !(200..300).contains(&head.status) => {
+                    let raw_text = String::from_utf8_lossy(&bytes);
+                    let safe = sanitize_terminal_text(&raw_text)
+                        .chars()
+                        .take(500)
+                        .collect::<String>();
+                    serde_json::json!({ "error": safe })
+                }
+                Err(err) => return Err(err).context("Loop Hub returned invalid JSON"),
+            }
         };
-        Ok::<_, anyhow::Error>((head.status, value))
+        Ok::<_, anyhow::Error>(HubJsonResponse {
+            status: head.status,
+            headers: head.headers,
+            body: value,
+        })
     };
-    tokio::time::timeout(timeout.max(Duration::from_millis(1)), operation)
+    tokio::time::timeout(effective_timeout, operation)
         .await
         .map_err(|_| anyhow!("Loop Hub request timed out"))?
+}
+
+/// Small dependency-free JSON HTTP client used only for authenticated Loop Hub control-plane
+/// calls. Plain HTTP is restricted to loopback; remote brokers must use TLS.
+pub async fn request_hub_json(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    cookie: Option<&str>,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> Result<(u16, serde_json::Value)> {
+    let resp =
+        request_hub_json_with_headers(method, url, bearer_token, cookie, body, timeout).await?;
+    Ok((resp.status, resp.body))
 }
 
 #[derive(Debug)]
@@ -971,40 +1087,118 @@ async fn authorize_decision(
         return Ok(None);
     };
 
-    let wait_ms = config.timeout_secs.saturating_mul(1000);
-    let payload = json!({
-        "method": method,
-        "host": host,
-        "path": path,
-        "service": service,
-        "riskClass": risk_class,
-        "envelopeId": state.runtime.envelope().id,
-        "waitMs": wait_ms,
-    });
+    const APPROVAL_BROKER_MAX_WAIT_SECS: u64 = 50;
+    const APPROVAL_HEADER_TIMEOUT_CAP_SECS: u64 = 60;
+    const APPROVAL_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+    let connection_id = service
+        .and_then(|svc| state.runtime.find_binding(svc))
+        .and_then(|binding| {
+            binding
+                .hub_connection_id
+                .as_deref()
+                .or(binding.oauth_connection_id.as_deref())
+        });
     let endpoint = format!(
         "{}/api/wrap/approval",
         config.broker_url.trim_end_matches('/')
     );
-    let reply = request_hub_json(
-        "POST",
-        &endpoint,
-        config.auth_token.as_deref(),
-        Some(&payload),
-        Duration::from_secs(config.timeout_secs.max(1)),
-    )
-    .await
-    .and_then(|(status, value)| {
-        if !(200..300).contains(&status) {
-            bail!("Approval broker returned HTTP {status}");
-        }
-        serde_json::from_value::<ApprovalReply>(value)
-            .context("Approval broker returned an invalid response")
-    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(config.timeout_secs.max(1));
+    let mut approval_id: Option<String> = None;
+    let mut last_reply: Option<ApprovalReply> = None;
+    let mut last_err: Option<anyhow::Error> = None;
 
-    match reply {
-        Ok(reply) if reply.decision.eq_ignore_ascii_case("allow") => {
+    let final_reply: Option<ApprovalReply> = loop {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break None;
+        }
+        let chunk_wait = remaining.min(Duration::from_secs(APPROVAL_BROKER_MAX_WAIT_SECS));
+        let headroom = chunk_wait.min(Duration::from_secs(10));
+        let req_timeout = (chunk_wait + headroom)
+            .min(Duration::from_secs(APPROVAL_HEADER_TIMEOUT_CAP_SECS))
+            .max(Duration::from_millis(1));
+        let mut payload = json!({
+            "method": method,
+            "host": host,
+            "path": path,
+            "service": service,
+            "riskClass": risk_class,
+            "envelopeId": state.runtime.envelope().id,
+            "waitMs": chunk_wait.as_millis() as u64,
+        });
+        if let Some(conn_id) = connection_id {
+            payload["connectionId"] = json!(conn_id);
+        }
+        if let Some(ref existing_id) = approval_id {
+            payload["approvalId"] = json!(existing_id);
+        }
+
+        match request_hub_json(
+            "POST",
+            &endpoint,
+            config.auth_token.as_deref(),
+            None,
+            Some(&payload),
+            req_timeout,
+        )
+        .await
+        {
+            Ok((status, value)) if (200..300).contains(&status) => {
+                match serde_json::from_value::<ApprovalReply>(value)
+                    .context("Approval broker returned an invalid response")
+                {
+                    Ok(reply)
+                        if reply.decision.eq_ignore_ascii_case("allow")
+                            || reply.decision.eq_ignore_ascii_case("deny") =>
+                    {
+                        break Some(reply);
+                    }
+                    Ok(reply) => {
+                        if reply.approval_id.is_some() {
+                            approval_id.clone_from(&reply.approval_id);
+                        }
+                        last_reply = Some(reply);
+                        last_err = None;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            Ok((status, value)) => {
+                let server_msg = value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(sanitize_terminal_text)
+                    .filter(|s| !s.is_empty());
+                let detail = server_msg
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default();
+                let err = anyhow!("Approval broker returned HTTP {status}{detail}");
+                last_err = Some(err);
+                // Do not spin-retry permanent 4xx rejections (except 408 / 429).
+                if (400..500).contains(&status) && status != 408 && status != 429 {
+                    break None;
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+
+        let after_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if after_remaining <= APPROVAL_RETRY_BACKOFF {
+            break None;
+        }
+        tokio::time::sleep(APPROVAL_RETRY_BACKOFF).await;
+    };
+
+    match final_reply {
+        Some(reply) if reply.decision.eq_ignore_ascii_case("allow") => {
             if let Err(err) = state.runtime.record_approval_allowed(event_id) {
-                let message = state.runtime.redact_text(&err.to_string());
+                let message = sanitize_terminal_text(&state.runtime.redact_text(&err.to_string()));
                 state
                     .runtime
                     .record_approval_denied(event_id, "APPROVAL_DENIED", &message);
@@ -1020,45 +1214,56 @@ async fn authorize_decision(
             }
             Ok(Some(event_id))
         }
-        Ok(reply) if reply.decision.eq_ignore_ascii_case("deny") => {
-            let message = reply.reason.as_deref().unwrap_or(&reason);
-            state
-                .runtime
-                .record_approval_denied(event_id, "APPROVAL_DENIED", message);
-            write_approval_error(
-                client,
-                "APPROVAL_DENIED",
-                message,
-                reply.approval_id.as_deref(),
-                reply.approval_url.as_deref(),
-            )
-            .await?;
-            Ok(None)
-        }
-        Ok(reply) => {
+        Some(reply) => {
             let message = reply
                 .reason
                 .as_deref()
-                .unwrap_or("Approval request timed out");
+                .map(sanitize_terminal_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| sanitize_terminal_text(&reason));
             state
                 .runtime
-                .record_approval_denied(event_id, "APPROVAL_TIMEOUT", message);
+                .record_approval_denied(event_id, "APPROVAL_DENIED", &message);
             write_approval_error(
                 client,
-                "APPROVAL_TIMEOUT",
-                message,
+                "APPROVAL_DENIED",
+                &message,
                 reply.approval_id.as_deref(),
                 reply.approval_url.as_deref(),
             )
             .await?;
             Ok(None)
         }
-        Err(err) => {
-            let message = format!("Approval broker unavailable or timed out: {err}");
-            state
-                .runtime
-                .record_approval_denied(event_id, "APPROVAL_TIMEOUT", &message);
-            write_approval_error(client, "APPROVAL_TIMEOUT", &message, None, None).await?;
+        None => {
+            if let Some(reply) = last_reply {
+                let message = reply
+                    .reason
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Approval request timed out".to_string());
+                state
+                    .runtime
+                    .record_approval_denied(event_id, "APPROVAL_TIMEOUT", &message);
+                write_approval_error(
+                    client,
+                    "APPROVAL_TIMEOUT",
+                    &message,
+                    reply.approval_id.as_deref(),
+                    reply.approval_url.as_deref(),
+                )
+                .await?;
+            } else {
+                let detail = last_err
+                    .map(|err| sanitize_terminal_text(&err.to_string()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Approval request timed out".to_string());
+                let message = format!("Approval broker unavailable or timed out: {detail}");
+                state
+                    .runtime
+                    .record_approval_denied(event_id, "APPROVAL_TIMEOUT", &message);
+                write_approval_error(client, "APPROVAL_TIMEOUT", &message, None, None).await?;
+            }
             Ok(None)
         }
     }
@@ -1613,18 +1818,30 @@ async fn credential_header(
                 .as_deref()
                 .ok_or_else(|| anyhow!("OAuth binding is missing oauth_hub_url"))?;
             let endpoint = format!("{}/api/wrap/oauth-token", hub_url.trim_end_matches('/'));
-            let payload = json!({ "connectionId": connection_id });
+            let payload = if force_refresh {
+                json!({ "connectionId": connection_id, "forceRefresh": true })
+            } else {
+                json!({ "connectionId": connection_id })
+            };
             let (status, value) = request_hub_json(
                 "POST",
                 &endpoint,
                 binding.oauth_hub_token.as_deref(),
+                None,
                 Some(&payload),
                 IO_TIMEOUT,
             )
             .await
             .context("Failed to refresh OAuth access token")?;
             if !(200..300).contains(&status) {
-                bail!("OAuth token broker returned HTTP {status}");
+                let detail = value
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(sanitize_terminal_text)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                bail!("OAuth token broker returned HTTP {status}{detail}");
             }
             let mut reply: OAuthTokenReply = serde_json::from_value(value)
                 .context("OAuth token broker returned an invalid response")?;
@@ -1633,12 +1850,13 @@ async fn credential_header(
             }
             let token = Zeroizing::new(reply.access_token.clone());
             let token_type = reply.token_type.clone();
+            let expires_at = reply.expires_at.map(normalize_unix_timestamp_secs);
             state
                 .runtime
                 .cache_oauth_token(
                     connection_id.to_string(),
                     std::mem::take(&mut reply.access_token),
-                    reply.expires_at,
+                    expires_at,
                     token_type.clone(),
                 )
                 .await;
@@ -2294,9 +2512,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
 }
 
 async fn read_http_response_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<HttpResponseHead> {
+    read_http_response_head_with_timeout(stream, IO_TIMEOUT).await
+}
+
+async fn read_http_response_head_with_timeout<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    header_timeout: Duration,
+) -> Result<HttpResponseHead> {
     let mut carry = Vec::new();
     loop {
-        let Some((header_block, leftover)) = read_header_block_with_seed(stream, carry).await?
+        let Some((header_block, leftover)) =
+            read_header_block_with_seed_timeout(stream, carry, header_timeout).await?
         else {
             bail!("Upstream closed connection before sending HTTP response headers");
         };
@@ -2346,14 +2572,16 @@ async fn read_http_response_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result
 async fn read_header_block<S: AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-    read_header_block_with_seed(stream, Vec::new()).await
+    read_header_block_with_seed_timeout(stream, Vec::new(), IO_TIMEOUT).await
 }
 
-async fn read_header_block_with_seed<S: AsyncRead + Unpin>(
+async fn read_header_block_with_seed_timeout<S: AsyncRead + Unpin>(
     stream: &mut S,
     mut buf: Vec<u8>,
+    header_timeout: Duration,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + header_timeout.max(Duration::from_millis(1));
     loop {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             let header_bytes = buf[..pos].to_vec();
@@ -2363,7 +2591,11 @@ async fn read_header_block_with_seed<S: AsyncRead + Unpin>(
         if buf.len() > MAX_HEADER_BYTES {
             bail!("HTTP headers exceed {MAX_HEADER_BYTES} bytes");
         }
-        let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk))
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("Timed out reading HTTP headers");
+        }
+        let n = tokio::time::timeout(remaining, stream.read(&mut chunk))
             .await
             .map_err(|_| anyhow!("Timed out reading HTTP headers"))?
             .context("I/O error reading HTTP headers")?;
@@ -2910,5 +3142,247 @@ mod tests {
             extract_tls_client_hello_sni(&rec).unwrap().as_deref(),
             Some("api.stripe.com")
         );
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_ansi_escapes_and_control_chars() {
+        assert_eq!(
+            sanitize_terminal_text("\x1b[31mError:\x1b[0m bad\r\nvalue\x07"),
+            "Error: bad  value"
+        );
+        assert_eq!(
+            sanitize_terminal_text("\x1b]0;EvilTitle\x07hello \x1b]2;Again\x1b\\world"),
+            "hello world"
+        );
+        assert_eq!(sanitize_terminal_text("\u{009B}2Jclean"), "clean");
+    }
+
+    #[tokio::test]
+    async fn request_hub_json_sends_cookie_and_preserves_percent_encoded_path_segments() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: loop_session=sess123; HttpOnly; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            raw
+        });
+
+        let url = format!("http://{addr}/api/items/foo%2Fbar%20baz%0D%0A?q=1");
+        let resp = request_hub_json_with_headers(
+            "GET",
+            &url,
+            None,
+            Some("loop_session=abc"),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.contains("loop_session=sess123")));
+
+        let raw_req = server.await.unwrap();
+        let first_line = raw_req.lines().next().unwrap_or_default();
+        assert_eq!(
+            first_line,
+            "GET /api/items/foo%2Fbar%20baz%0D%0A?q=1 HTTP/1.1"
+        );
+        assert!(raw_req.contains("Cookie: loop_session=abc\r\n"));
+
+        // Raw CR/LF in URL must be rejected before dialing.
+        assert!(request_hub_json(
+            "GET",
+            &format!("http://{addr}/api/test\r\nEvil: 1"),
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn oauth_credential_header_sends_force_refresh_and_normalizes_ms_expires_at() {
+        use crate::envelope::{AutonomousEnvelope, PhantomTokenBinding};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                bodies.push(parsed);
+                let idx = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let now_ms = (crate::identity::now_unix_secs() + 3600) * 1000;
+                let tok = if idx == 0 { "tok-ms-v1" } else { "tok-ms-v2" };
+                let reply = json!({
+                    "accessToken": tok,
+                    "expiresAt": now_ms,
+                    "tokenType": "Bearer"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+
+        let binding = PhantomTokenBinding::new_oauth(
+            "github",
+            "GITHUB_TOKEN",
+            "https://api.github.com",
+            "conn_gh_1",
+            format!("http://{addr}"),
+            Some("hub-tok".into()),
+        )
+        .unwrap();
+        let runtime = Arc::new(EnvelopeRuntime::new(
+            AutonomousEnvelope::new("env_oauth", "task_oauth"),
+            vec![binding.clone()],
+        ));
+        let state = ProxyState {
+            proxy_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            runtime: runtime.clone(),
+            tls_config: default_tls_client_config(),
+            auth_token: None,
+            wire_approval: None,
+        };
+
+        // Call 1: initial fetch (no forceRefresh) with ms expiresAt -> cached properly.
+        let h1 = credential_header(&binding, &state, false).await.unwrap();
+        assert_eq!(h1.as_str(), "Bearer tok-ms-v1");
+        // Cached token is still valid (ms -> secs normalized, not treated as far future or expired).
+        let cached = runtime
+            .cached_oauth_token("conn_gh_1", crate::identity::now_unix_secs())
+            .await;
+        assert_eq!(cached.unwrap().0.as_str(), "tok-ms-v1");
+        // Past normalized expiry (now + 4000s) MUST expire the cached token (proves ms -> secs)!
+        assert!(runtime
+            .cached_oauth_token("conn_gh_1", crate::identity::now_unix_secs() + 4000)
+            .await
+            .is_none());
+
+        // Call 2: forced refresh (e.g. after 401) sends `"forceRefresh": true`.
+        let h2 = credential_header(&binding, &state, true).await.unwrap();
+        assert_eq!(h2.as_str(), "Bearer tok-ms-v2");
+
+        let sent = server.await.unwrap();
+        assert_eq!(sent[0], json!({ "connectionId": "conn_gh_1" }));
+        assert_eq!(
+            sent[1],
+            json!({ "connectionId": "conn_gh_1", "forceRefresh": true })
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_poll_includes_connection_id_and_retries_pending_until_allow() {
+        use crate::envelope::{AutonomousEnvelope, PhantomTokenBinding};
+
+        let broker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_addr = broker_listener.local_addr().unwrap();
+        let broker = tokio::spawn(async move {
+            let mut payloads = Vec::new();
+            for step in 0..2 {
+                let (mut sock, _) = broker_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
+                payloads.push(serde_json::from_str::<serde_json::Value>(body_str).unwrap());
+                let reply = if step == 0 {
+                    json!({ "decision": "timeout", "approvalId": "apr_poll_1" })
+                } else {
+                    json!({ "decision": "allow", "approvalId": "apr_poll_1" })
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            payloads
+        });
+
+        let mut env = AutonomousEnvelope::new("env_poll", "task_poll");
+        env.network.allow_loopback = true;
+        env.network.allowed_hosts = vec!["127.0.0.1".into()];
+        env.reputation_risk.require_approval_for_destructive = true;
+        let mut binding = PhantomTokenBinding::new(
+            "linear",
+            "LINEAR_API_KEY",
+            "lin_secret_synthetic",
+            "http://127.0.0.1:19999",
+        )
+        .unwrap();
+        binding.hub_connection_id = Some("conn_linear_acct2".into());
+
+        let runtime = Arc::new(EnvelopeRuntime::new(env, vec![binding]));
+        let state = ProxyState {
+            proxy_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            runtime: runtime.clone(),
+            tls_config: default_tls_client_config(),
+            auth_token: None,
+            wire_approval: Some(WireApprovalConfig {
+                broker_url: format!("http://{broker_addr}"),
+                auth_token: Some("hub-tok".into()),
+                timeout_secs: 5,
+            }),
+        };
+
+        let decision = runtime.check_request(
+            "127.0.0.1:19999",
+            "DELETE",
+            "/issues/42",
+            b"",
+            0,
+            Some("linear"),
+        );
+
+        let dummy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dummy_addr = dummy_listener.local_addr().unwrap();
+        let accept_fut = dummy_listener.accept();
+        let connect_fut = TcpStream::connect(dummy_addr);
+        let (acc, conn) = tokio::join!(accept_fut, connect_fut);
+        let _server_side = acc.unwrap().0;
+        let mut client_side = conn.unwrap();
+
+        let approved_event = authorize_decision(&mut client_side, decision, Some("linear"), &state)
+            .await
+            .unwrap();
+        assert!(approved_event.is_some());
+
+        let sent = broker.await.unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["connectionId"], "conn_linear_acct2");
+        assert!(sent[0].get("approvalId").is_none());
+        assert_eq!(sent[1]["connectionId"], "conn_linear_acct2");
+        assert_eq!(sent[1]["approvalId"], "apr_poll_1");
     }
 }

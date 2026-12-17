@@ -11,6 +11,7 @@ fn schema(topic: &[&str]) -> Result<Value> {
         ["rm"] => vec!["remove"],
         ["activity"] => vec!["log"],
         ["service"] => vec!["autostart"],
+        ["apps"] => vec!["connections"],
         _ => topic.to_vec(),
     };
     let topic = aliased.as_slice();
@@ -72,6 +73,67 @@ fn schema(topic: &[&str]) -> Result<Value> {
             "logout" => {
                 entry["example"] = json!("loop logout");
             }
+            "digest" => {
+                entry["options"] = json!({
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop --json digest");
+            }
+            "approvals" => {
+                entry["actions"] = json!(["list", "allow <id>", "deny <id>", "allow-all", "deny-all"]);
+                entry["options"] = json!({
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop approvals list  |  loop approvals allow apr_123  |  loop approvals allow-all");
+            }
+            "alerts" => {
+                entry["actions"] = json!(["list", "dismiss <id>", "clear"]);
+                entry["options"] = json!({
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop alerts list  |  loop alerts dismiss drift_cap1  |  loop alerts clear");
+            }
+            "policy" => {
+                entry["actions"] = json!(["show", "auto", "ask"]);
+                entry["options"] = json!({
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop policy show  |  loop policy auto  |  loop policy ask");
+            }
+            "connections" => {
+                entry["aliases"] = json!(["apps"]);
+                entry["actions"] = json!(["list", "prune-broken", "delete <id>"]);
+                entry["options"] = json!({
+                    "--broken":"boolean, filter `connections [list]` to non-ready/broken connections",
+                    "--dry-run":"boolean, preview broken connections that `prune-broken` would remove",
+                    "--include-disabled":"boolean, include disabled connections when running `prune-broken`",
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop connections --broken  |  loop connections prune-broken --dry-run  |  loop connections delete mcp_123");
+            }
+            "settings" => {
+                entry["actions"] = json!(["show", "set"]);
+                entry["options"] = json!({
+                    "--tool-mode":"workspace default tool mode for `settings set`: `code_first` or `gateway`",
+                    "--auto-provision":"workspace default auto-provision for `settings set`: `on` or `off`",
+                    "--shared-api-keys":"workspace shared API keys setting for `settings set`: `on` or `off`",
+                    "--draft-first":"workspace draft-first safety setting for `settings set`: `on` or `off`",
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop settings show  |  loop settings set --tool-mode code_first --auto-provision on --shared-api-keys on --draft-first off");
+            }
             "setup" => {
                 entry["options"] = json!({
                     "--check":"check what is saved and whether you are signed in, without the questions",
@@ -84,7 +146,44 @@ fn schema(topic: &[&str]) -> Result<Value> {
                 entry["example"] = json!("loop mcp --agent codex");
             }
             "agents list" => {
-                entry["example"] = json!("loop --json agents list");
+                entry["options"] = json!({
+                    "--hub":"boolean, list cloud agents from Loop Hub (`GET /api/agents`) instead of local profiles",
+                    "--hub-url":"Loop Hub URL override (used with `--hub`; defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; used with `--hub`)",
+                    "--owner-cookie":"Owner browser session Cookie header (used with `--hub`; for local Loop you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop --json agents list  |  loop --json agents list --hub");
+            }
+            "agents dedupe" => {
+                entry["options"] = json!({
+                    "--dry-run":"boolean, preview duplicate cloud agents without removing them",
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop agents dedupe --dry-run");
+            }
+            "agents delete" => {
+                entry["arguments"] = json!({"id":"cloud agent ID to delete"});
+                entry["options"] = json!({
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop agents delete ag_123");
+            }
+            "agents set" => {
+                entry["arguments"] = json!({"id":"cloud agent ID to update"});
+                entry["options"] = json!({
+                    "--tool-mode":"agent tool mode: `code_first`, `gateway`, `direct`, or `hybrid`",
+                    "--auto-provision":"enable or disable agent auto-provision: `on` or `off`",
+                    "--can-manage":"enable or disable agent management capability: `on` or `off`",
+                    "--profile":"workspace profile name to assign to the agent",
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop agents set ag_123 --tool-mode code_first --auto-provision on --can-manage on --profile dev");
             }
             "agents config" => {
                 entry["arguments"] = json!({"name":"optional agent name (leave out for the default `loop mcp`)"});
@@ -359,6 +458,10 @@ fn schema(topic: &[&str]) -> Result<Value> {
             entry["options"]["--from-vault"] = json!("bind all eligible Vault keys or a comma-separated list before --. Explicit CLI bindings take precedence over Vault entries, then automatic environment detection");
             entry["options"]["--vault-key"] = json!("select an exact Vault key by name (repeatable)");
             entry["options"]["--vault-dir"] = json!("Vault directory override (defaults to LOOP_HUB_DATA or the platform Loop Hub data directory)");
+            entry["options"]["--from-hub"] = json!("discover authorized OAuth and Vault bindings from Loop Hub (automatically uses saved `loop login` session when --hub-url/--hub-token are omitted)");
+            entry["options"]["--hub-url"] = json!("Loop Hub URL override (defaults to LOOP_HUB_URL or saved `loop login` session)");
+            entry["options"]["--hub-token"] = json!("Loop Hub bearer token override (defaults to LOOP_HUB_TOKEN or saved `loop login` session)");
+            entry["options"]["--approval-timeout"] = json!("seconds to wait for wire approval decisions from Loop Hub (default: 300)");
         }
         entry
     }).collect();
@@ -509,6 +612,18 @@ pub fn error(err: &anyhow::Error) -> Value {
         (
             "daemon_unavailable",
             "Check loop status and the selected --dir.",
+        )
+    } else if message.starts_with("Not signed in") || message.starts_with("Your Loop sign-in") {
+        (
+            "auth_required",
+            "Run `loop login` to sign in, or pass --hub-url and --hub-token.",
+        )
+    } else if message.starts_with("Guard requires")
+        || message.starts_with("This action is protected by Guard")
+    {
+        (
+            "guard_pin_required",
+            "Confirm this Guard-protected action with your Vault PIN on the Loop web page.",
         )
     } else if message.starts_with("App not found") {
         (
