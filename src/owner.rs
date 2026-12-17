@@ -1571,6 +1571,84 @@ pub async fn cmd_connections(data_dir: &Path, args: &[String], json_mode: bool) 
             }
             Ok(0)
         }
+        Some("sync-all") => {
+            let mut broken_only = false;
+            let mut dry_run = false;
+            for arg in &rest[1..] {
+                match arg.as_str() {
+                    "--broken" => broken_only = true,
+                    "--dry-run" => dry_run = true,
+                    other if other.starts_with('-') => {
+                        bail!("Unknown option for `loop connections sync-all`: {other}");
+                    }
+                    other => {
+                        bail!("Unexpected argument for `loop connections sync-all`: {other}");
+                    }
+                }
+            }
+            let client = OwnerHubClient::connect(data_dir, flags).await?;
+            let data = client.request("GET", "/api/mcps", None).await?;
+            let (_, items) = filter_connections_response(data, broken_only);
+            let targets: Vec<String> = items
+                .iter()
+                .filter(|item| item.get("enabled").and_then(Value::as_bool) != Some(false))
+                .filter_map(|item| {
+                    let id = str_field(item, "id").trim();
+                    validate_owner_id(id, "connection ID")
+                        .ok()
+                        .map(str::to_owned)
+                })
+                .collect();
+            if dry_run {
+                if json_mode {
+                    print_json(&json!({
+                        "dryRun": true,
+                        "brokenOnly": broken_only,
+                        "count": targets.len(),
+                        "ids": targets,
+                    }));
+                } else if targets.is_empty() {
+                    println!("No matching enabled connections to sync.");
+                } else {
+                    println!("Would sync {} connection(s): {}", targets.len(), targets.join(", "));
+                }
+                return Ok(0);
+            }
+            let mut synced: Vec<String> = Vec::new();
+            let mut failed: Vec<Value> = Vec::new();
+            for valid_id in &targets {
+                let path = format!("/api/mcps/{valid_id}/sync");
+                match client.request("POST", &path, Some(&json!({}))).await {
+                    Ok(_) => synced.push(valid_id.clone()),
+                    Err(err) => failed.push(json!({
+                        "id": valid_id,
+                        "error": err.to_string(),
+                    })),
+                }
+            }
+            if json_mode {
+                print_json(&json!({
+                    "ok": failed.is_empty(),
+                    "synced": synced,
+                    "failed": failed,
+                }));
+            } else {
+                println!(
+                    "Synced {} of {} connection(s){}.",
+                    synced.len(),
+                    targets.len(),
+                    if failed.is_empty() { "" } else { " (some failed)" }
+                );
+                for f in &failed {
+                    eprintln!(
+                        "  [failed] {}: {}",
+                        sanitize_terminal_text(str_field(f, "id")),
+                        sanitize_terminal_text(str_field(f, "error")),
+                    );
+                }
+            }
+            Ok(if failed.is_empty() { 0 } else { 1 })
+        }
         Some(action @ ("approve" | "sync")) => {
             if rest.len() != 2 || rest[1].starts_with('-') {
                 bail!(
@@ -1612,7 +1690,7 @@ pub async fn cmd_connections(data_dir: &Path, args: &[String], json_mode: bool) 
             bail!("Unknown option for `loop connections`: {other}");
         }
         _ => bail!(
-            "Usage: loop connections [list [--broken] | prune-broken [--dry-run] [--include-disabled] | delete <id> | approve <id> | sync <id> | set <id> [--url <https url>] [--name <n>] [--enable|--disable]] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+            "Usage: loop connections [list [--broken] | prune-broken [--dry-run] [--include-disabled] | sync-all [--broken] [--dry-run] | delete <id> | approve <id> | sync <id> | set <id> [--url <https url>] [--name <n>] [--enable|--disable]] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
         ),
     }
 }
@@ -1710,6 +1788,148 @@ fn print_settings_human(data: &Value) {
     }
     if settings.get("paused").and_then(Value::as_bool) == Some(true) {
         println!("Workspace paused:          yes");
+    }
+}
+
+pub async fn cmd_computers(data_dir: &Path, args: &[String], json_mode: bool) -> Result<i32> {
+    let (flags, rest) = extract_owner_flags(args)?;
+    match rest.first().map(String::as_str) {
+        None | Some("list") | Some("--online") | Some("--offline") => {
+            let mut online_filter: Option<bool> = None;
+            let start = usize::from(rest.first().map(String::as_str) == Some("list"));
+            for arg in &rest[start..] {
+                match arg.as_str() {
+                    "--online" => online_filter = Some(true),
+                    "--offline" => online_filter = Some(false),
+                    other if other.starts_with('-') => {
+                        bail!("Unknown option for `loop computers`: {other}");
+                    }
+                    other => {
+                        bail!("Unexpected argument for `loop computers`: {other}");
+                    }
+                }
+            }
+            let client = OwnerHubClient::connect(data_dir, flags).await?;
+            let mut data = client.request("GET", "/api/connect/devices", None).await?;
+            let all_devices = data
+                .get("devices")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let filtered: Vec<Value> = all_devices
+                .into_iter()
+                .filter(|d| match online_filter {
+                    Some(want) => d.get("online").and_then(Value::as_bool).unwrap_or(false) == want,
+                    None => true,
+                })
+                .collect();
+            if online_filter.is_some() {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("devices".into(), Value::Array(filtered.clone()));
+                }
+            }
+            if json_mode {
+                print_json(&data);
+                return Ok(0);
+            }
+            if filtered.is_empty() {
+                println!("No matching paired computers.");
+                return Ok(0);
+            }
+            let online_count = filtered
+                .iter()
+                .filter(|d| d.get("online").and_then(Value::as_bool) == Some(true))
+                .count();
+            println!(
+                "Paired computers ({} total, {} online):",
+                filtered.len(),
+                online_count
+            );
+            for dev in &filtered {
+                let id = sanitize_terminal_text(str_field(dev, "id"));
+                let name = sanitize_terminal_text(str_field(dev, "name"));
+                let online = dev.get("online").and_then(Value::as_bool) == Some(true);
+                let is_default = dev.get("isDefault").and_then(Value::as_bool) == Some(true);
+                let status = if online { "online" } else { "offline" };
+                let default_tag = if is_default { " [default]" } else { "" };
+                let caps = dev.get("hostCapabilities").and_then(Value::as_object);
+                let mut specs = Vec::new();
+                if let Some(os) = caps.and_then(|c| c.get("os")).and_then(Value::as_str) {
+                    let arch = caps
+                        .and_then(|c| c.get("arch"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if arch.is_empty() {
+                        specs.push(sanitize_terminal_text(os));
+                    } else {
+                        specs.push(format!(
+                            "{}/{}",
+                            sanitize_terminal_text(os),
+                            sanitize_terminal_text(arch)
+                        ));
+                    }
+                }
+                if let Some(cpus) = caps.and_then(|c| c.get("cpus")).and_then(Value::as_u64) {
+                    specs.push(format!("{cpus}c"));
+                }
+                if let Some(mem) = caps.and_then(|c| c.get("memoryGb")).and_then(Value::as_u64) {
+                    specs.push(format!("{mem}GB"));
+                }
+                if let Some(gpu) = caps.and_then(|c| c.get("gpu")).and_then(Value::as_str) {
+                    specs.push(format!("gpu:{}", sanitize_terminal_text(gpu)));
+                }
+                let cli_count = caps
+                    .and_then(|c| c.get("clis"))
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if cli_count > 0 {
+                    specs.push(format!("{cli_count} clis"));
+                }
+                let spec_str = if specs.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ({})", specs.join(", "))
+                };
+                println!("  [{status}] {id}  {name}{default_tag}{spec_str}");
+            }
+            Ok(0)
+        }
+        Some("default") => {
+            if rest.len() != 2 || rest[1].starts_with('-') {
+                bail!(
+                    "Usage: loop computers default <id|none> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+                );
+            }
+            let target = rest[1].trim();
+            let payload = if target.eq_ignore_ascii_case("none") || target.eq_ignore_ascii_case("clear") {
+                json!({ "deviceId": Value::Null })
+            } else {
+                let valid_id = validate_owner_id(target, "computer ID")?;
+                json!({ "deviceId": valid_id })
+            };
+            let client = OwnerHubClient::connect(data_dir, flags).await?;
+            let data = client
+                .request("PATCH", "/api/connect/devices/default", Some(&payload))
+                .await?;
+            if json_mode {
+                print_json(&data);
+            } else if payload["deviceId"].is_null() {
+                println!("Cleared default paired computer.");
+            } else {
+                println!(
+                    "Set default paired computer to {}.",
+                    sanitize_terminal_text(payload["deviceId"].as_str().unwrap_or_default())
+                );
+            }
+            Ok(0)
+        }
+        Some(other) if other.starts_with('-') => {
+            bail!("Unknown option for `loop computers`: {other}");
+        }
+        _ => bail!(
+            "Usage: loop computers [list [--online|--offline] | default <id|none>] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+        ),
     }
 }
 
@@ -3081,6 +3301,86 @@ mod tests {
         assert!(unauth_msg.contains("LOOP_OWNER_TOKEN"), "msg={unauth_msg}");
         assert!(unauth_msg.contains("LOOP_OWNER_COOKIE"), "msg={unauth_msg}");
         h4.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn computers_and_connections_sync_all_hit_exact_endpoints() {
+        let dir = temp_dir("computers-sync-all");
+
+        // 1. loop computers --online -> GET /api/connect/devices
+        let (url1, h1) = spawn_one_shot(
+            "GET",
+            "/api/connect/devices",
+            Some("authorization: bearer loop_owner_fleet"),
+            200,
+            json!({
+                "defaultDeviceId": "dev_1",
+                "devices": [
+                    {"id": "dev_1", "name": "hetzner", "online": true, "isDefault": true, "hostCapabilities": {"os": "linux", "arch": "x86_64", "cpus": 16, "memoryGb": 32, "clis": ["docker", "git"]}},
+                    {"id": "dev_2", "name": "mbp", "online": false, "isDefault": false}
+                ]
+            }),
+        )
+        .await;
+        let args1 = vec![
+            "--online".into(),
+            "--hub-url".into(),
+            url1,
+            "--owner-token".into(),
+            "loop_owner_fleet".into(),
+        ];
+        assert_eq!(cmd_computers(&dir, &args1, false).await.unwrap(), 0);
+        h1.await.unwrap();
+
+        // 2. loop computers default dev_1 -> PATCH /api/connect/devices/default
+        let (url2, h2) = spawn_one_shot(
+            "PATCH",
+            "/api/connect/devices/default",
+            Some("authorization: bearer loop_owner_fleet"),
+            200,
+            json!({"ok": true, "defaultDeviceId": "dev_1"}),
+        )
+        .await;
+        let args2 = vec![
+            "default".into(),
+            "dev_1".into(),
+            "--hub-url".into(),
+            url2,
+            "--owner-token".into(),
+            "loop_owner_fleet".into(),
+        ];
+        assert_eq!(cmd_computers(&dir, &args2, true).await.unwrap(), 0);
+        let req2 = h2.await.unwrap();
+        assert!(req2.contains("\"deviceId\":\"dev_1\""), "req2={req2}");
+
+        // 3. loop connections sync-all --broken --dry-run -> GET /api/mcps (never POSTs during dry-run)
+        let (url3, h3) = spawn_one_shot(
+            "GET",
+            "/api/mcps",
+            Some("authorization: bearer loop_owner_fleet"),
+            200,
+            json!({
+                "mcps": [
+                    {"id": "mcp_ok", "name": "Good", "enabled": true, "readiness": {"ready": true, "state": "ready"}},
+                    {"id": "mcp_broken", "name": "Broken", "enabled": true, "readiness": {"ready": false, "state": "failing"}},
+                    {"id": "mcp_off", "name": "Disabled", "enabled": false, "readiness": {"ready": false, "state": "disabled"}}
+                ]
+            }),
+        )
+        .await;
+        let args3 = vec![
+            "sync-all".into(),
+            "--broken".into(),
+            "--dry-run".into(),
+            "--hub-url".into(),
+            url3,
+            "--owner-token".into(),
+            "loop_owner_fleet".into(),
+        ];
+        assert_eq!(cmd_connections(&dir, &args3, true).await.unwrap(), 0);
+        h3.await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

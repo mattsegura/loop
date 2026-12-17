@@ -38,10 +38,16 @@ const CLIS: &[&str] = &[
     "bun",
     "cargo",
     "go",
+    "uv",
     "ffmpeg",
+    "whisper",
+    "ollama",
+    "rclone",
+    "restic",
     "playwright",
     "supabase",
     "neonctl",
+    "turso",
     "railway",
     "heroku",
     "tailscale",
@@ -71,6 +77,10 @@ pub struct HostCapabilities {
     pub browser: BrowserCapability,
     pub gpu: Option<String>,
     pub has_shell: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -92,6 +102,53 @@ fn executable(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     meta.is_file()
+}
+
+// Pure OS metadata only (no subprocesses): logical CPU count and total RAM in GiB.
+fn host_cpus() -> Option<u32> {
+    std::thread::available_parallelism()
+        .ok()
+        .map(|n| n.get().clamp(1, u32::MAX as usize) as u32)
+}
+
+#[cfg(target_os = "macos")]
+fn host_memory_gb() -> Option<u32> {
+    let mut mem_bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let name = b"hw.memsize\0";
+    // SAFETY: `name` is NUL-terminated and `mem_bytes`/`len` are valid writable buffers.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr().cast(),
+            (&mut mem_bytes as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && mem_bytes > 0 {
+        let gib = (mem_bytes.saturating_add(1 << 29)) / (1 << 30);
+        Some(gib.clamp(1, u32::MAX as u64) as u32)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_memory_gb() -> Option<u32> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    if kb == 0 {
+        return None;
+    }
+    let gib = (kb.saturating_add(524_288)) / 1_048_576;
+    Some(gib.clamp(1, u32::MAX as u64) as u32)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn host_memory_gb() -> Option<u32> {
+    None
 }
 
 // A listening socket is only a hint. Do not send a request or read browser data.
@@ -148,6 +205,8 @@ fn probe_with_path(
         },
         gpu,
         has_shell: false,
+        cpus: host_cpus(),
+        memory_gb: host_memory_gb(),
     }
 }
 
@@ -267,8 +326,15 @@ mod tests {
         assert_eq!(json["browser"]["cdpPort"], 9222);
         assert!(json.get("has_shell").is_none());
         assert!(json["browser"].get("cdp_port").is_none());
+        assert!(json.get("memory_gb").is_none());
+        assert!(json["cpus"].as_u64().is_some_and(|n| n >= 1));
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(json["memoryGb"].as_u64().is_some_and(|n| n >= 1));
+        }
         let decoded: HostCapabilities = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.browser.cdp_port, Some(9222));
+        assert_eq!(decoded.cpus, caps.cpus);
+        assert_eq!(decoded.memory_gb, caps.memory_gb);
     }
 
     #[test]

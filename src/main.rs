@@ -87,10 +87,13 @@ Usage:
   loop policy [show | auto [--include-payments] | ask] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections [list] [--broken] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections prune-broken [--dry-run] [--include-disabled] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop connections sync-all [--broken] [--dry-run] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections delete <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections approve <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections set <id> [--url <https url>] [--name <n>] [--enable|--disable] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections sync <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop computers [list] [--online|--offline] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop computers default <id|none> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop settings [show] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop settings set [--tool-mode code_first|gateway] [--auto-provision on|off] [--shared-api-keys on|off] [--draft-first on|off] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop setup [--check | --no-relay]
@@ -662,6 +665,7 @@ async fn run_cli() -> Result<i32> {
         "alerts" => owner::cmd_alerts(&data_dir, &args, json).await,
         "policy" => owner::cmd_policy(&data_dir, &args, json).await,
         "connections" | "apps" => owner::cmd_connections(&data_dir, &args, json).await,
+        "computers" | "devices" => owner::cmd_computers(&data_dir, &args, json).await,
         "settings" => owner::cmd_settings(&data_dir, &args, json).await,
         "agents" => {
             if owner::is_cloud_agents_args(&args) {

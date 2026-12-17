@@ -12,6 +12,7 @@ fn schema(topic: &[&str]) -> Result<Value> {
         ["activity"] => vec!["log"],
         ["service"] => vec!["autostart"],
         ["apps"] => vec!["connections"],
+        ["devices"] => vec!["computers"],
         _ => topic.to_vec(),
     };
     let topic = aliased.as_slice();
@@ -119,10 +120,10 @@ fn schema(topic: &[&str]) -> Result<Value> {
             }
             "connections" => {
                 entry["aliases"] = json!(["apps"]);
-                entry["actions"] = json!(["list", "prune-broken", "delete <id>", "approve <id>", "set <id>", "sync <id>"]);
+                entry["actions"] = json!(["list", "prune-broken", "sync-all", "delete <id>", "approve <id>", "set <id>", "sync <id>"]);
                 entry["options"] = json!({
-                    "--broken":"boolean, filter `connections [list]` to non-ready/broken connections",
-                    "--dry-run":"boolean, preview broken connections that `prune-broken` would remove",
+                    "--broken":"boolean, filter `connections [list]` or `sync-all` to non-ready/broken connections",
+                    "--dry-run":"boolean, preview affected connections for `prune-broken` or `sync-all`",
                     "--include-disabled":"boolean, include disabled connections when running `prune-broken`",
                     "--url":"with `set`, repoint the connection to a new https:// URL",
                     "--name":"with `set`, rename the connection",
@@ -132,7 +133,19 @@ fn schema(topic: &[&str]) -> Result<Value> {
                     "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
                     "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
                 });
-                entry["example"] = json!("loop connections --broken  |  loop connections prune-broken --dry-run  |  loop connections delete mcp_123  |  loop connections approve mcp_123  |  loop connections set mcp_123 --url https://mcp.example.com --enable  |  loop connections sync mcp_123");
+                entry["example"] = json!("loop connections --broken  |  loop connections sync-all --broken --dry-run  |  loop connections prune-broken --dry-run  |  loop connections sync mcp_123");
+            }
+            "computers" => {
+                entry["aliases"] = json!(["devices"]);
+                entry["actions"] = json!(["list", "default <id|none>"]);
+                entry["options"] = json!({
+                    "--online":"boolean, filter paired computers to online machines",
+                    "--offline":"boolean, filter paired computers to offline machines",
+                    "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
+                    "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
+                    "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
+                });
+                entry["example"] = json!("loop computers  |  loop computers --online  |  loop computers default dev_123");
             }
             "settings" => {
                 entry["actions"] = json!(["show", "set"]);

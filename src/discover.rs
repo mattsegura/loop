@@ -170,6 +170,87 @@ const CLI_SPECS: &[CliSpec] = &[
         auth_markers: &[],
         safe_subcmds: "",
     },
+    CliSpec {
+        name: "az",
+        label: "Azure CLI",
+        service: "azure",
+        auth_markers: &[
+            ".azure/accessTokens.json",
+            ".azure/msal_token_cache.json",
+            ".azure/azureProfile.json",
+        ],
+        safe_subcmds: "account,group,resource,vm,aks,storage,webapp,functionapp,monitor,acr",
+    },
+    CliSpec {
+        name: "terraform",
+        label: "Terraform CLI",
+        service: "terraform",
+        auth_markers: &[".terraform.d/credentials.tfrc.json"],
+        safe_subcmds: "version,validate,plan,output,state,workspace,show,providers",
+    },
+    CliSpec {
+        name: "helm",
+        label: "Helm CLI",
+        service: "kubernetes",
+        auth_markers: &[".config/helm/repositories.yaml"],
+        safe_subcmds: "list,status,history,get,show,search,repo,version",
+    },
+    CliSpec {
+        name: "neonctl",
+        label: "Neon CLI",
+        service: "neon",
+        auth_markers: &[".config/neonctl/credentials.json"],
+        safe_subcmds: "me,projects,branches,databases,roles,connection-string,operations",
+    },
+    CliSpec {
+        name: "turso",
+        label: "Turso CLI",
+        service: "turso",
+        auth_markers: &[".config/turso/settings.json"],
+        safe_subcmds: "auth,db,group,org,plan",
+    },
+    CliSpec {
+        name: "rclone",
+        label: "Rclone Cloud Sync",
+        service: "rclone",
+        auth_markers: &[".config/rclone/rclone.conf"],
+        safe_subcmds: "listremotes,ls,lsf,lsd,lsjson,size,about,check,copy,sync",
+    },
+    CliSpec {
+        name: "restic",
+        label: "Restic Backup",
+        service: "restic",
+        auth_markers: &[".config/restic"],
+        safe_subcmds: "snapshots,stats,ls,check,diff,version",
+    },
+    CliSpec {
+        name: "redis-cli",
+        label: "Redis CLI",
+        service: "redis",
+        auth_markers: &[],
+        safe_subcmds: "ping,info,dbsize,get,mget,hgetall,lrange,smembers,zrange,scan,ttl,type",
+    },
+    CliSpec {
+        name: "ffmpeg",
+        label: "FFmpeg Media Tool",
+        service: "media",
+        auth_markers: &[],
+        safe_subcmds: "",
+    },
+    CliSpec {
+        name: "whisper",
+        label: "Whisper Audio Transcription",
+        service: "audio",
+        auth_markers: &[],
+        safe_subcmds: "",
+    },
+    CliSpec {
+        name: "ollama",
+        label: "Ollama CLI",
+        service: "ollama",
+        auth_markers: &[".ollama/id_ed25519"],
+        safe_subcmds: "list,ps,show,run,pull",
+    },
 ];
 
 fn is_executable(path: &Path) -> bool {
@@ -297,7 +378,11 @@ pub fn discover_with_env(
         let local_services: &[(&str, &str, &str, u16)] = &[
             ("ollama", "Ollama Local LLM", "ollama", 11434),
             ("lmstudio", "LM Studio Local LLM", "lmstudio", 1234),
+            ("vllm", "vLLM Local Inference", "vllm", 8000),
+            ("comfyui", "ComfyUI Local Image/Video", "comfyui", 8188),
             ("chrome-cdp", "Chrome DevTools Protocol", "browser", 9222),
+            ("postgres", "Local PostgreSQL", "postgres", 5432),
+            ("redis", "Local Redis", "redis", 6379),
         ];
         for &(name, label, service, port) in local_services {
             if port_listening(port) {

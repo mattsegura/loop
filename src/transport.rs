@@ -15,11 +15,11 @@ use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::protocol::LOOP_PIPE_ALPN;
 
-pub const MAX_INBOUND_CONNS: usize = 128;
+pub const MAX_INBOUND_CONNS: usize = 256;
 pub const MAX_UNKNOWN_INBOUND_CONNS: usize = 24;
-pub const MAX_PENDING_HANDSHAKES: usize = 32;
-pub const MAX_INBOUND_STREAMS: usize = 256;
-pub const MAX_CONCURRENT_RUNS: usize = 32;
+pub const MAX_PENDING_HANDSHAKES: usize = 48;
+pub const MAX_INBOUND_STREAMS: usize = 512;
+pub const MAX_CONCURRENT_RUNS: usize = 64;
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
