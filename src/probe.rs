@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::{
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     net::{Ipv4Addr, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -234,12 +234,36 @@ impl Cache {
     }
 }
 
+// Daemons started by launchd/systemd often inherit a minimal PATH without Homebrew or user bins.
+// Append standard user/Homebrew bin directories (metadata-only) so host probing matches `shell.rs`.
+fn enriched_probe_path() -> OsString {
+    let existing = env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = env::split_paths(&existing)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    let mut extras = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        extras.push(home.join(".local/bin"));
+        extras.push(home.join(".cargo/bin"));
+    }
+    for dir in extras {
+        if dir.is_dir() && !dirs.iter().any(|d| d == &dir) {
+            dirs.push(dir);
+        }
+    }
+    env::join_paths(dirs).unwrap_or(existing)
+}
+
 /// Run on a blocking worker in async callers, since a cache miss performs filesystem I/O.
 pub fn probe_cached(has_shell: bool) -> HostCapabilities {
     static CACHE: Mutex<Cache> = Mutex::new(Cache(None));
     let mut cache = CACHE.lock().unwrap_or_else(|err| err.into_inner());
     cache.get(Instant::now(), has_shell, || {
-        let path = env::var_os("PATH").unwrap_or_default();
+        let path = enriched_probe_path();
         let apps = cfg!(target_os = "macos").then_some(Path::new("/Applications"));
         let port = [9222, 9223].into_iter().find(|&port| listening(port));
         probe_with_path(&path, apps, port)
