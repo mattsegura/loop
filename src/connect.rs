@@ -719,6 +719,10 @@ fn format_computer_tool_result(tool_name: &str, result: Value) -> Result<Value> 
         _ if is_error && result["error"].is_string() => json!({
             "content": [{"type":"text","text":result["error"]}], "isError": true
         }),
+        // A background job has no stdout/stderr to print: its state is the answer.
+        _ if matches!(tool_name, "job" | "stop_job") || result["background"] == true => json!({
+            "content":[{"type":"text","text":result.to_string()}], "isError":is_error
+        }),
         "work" | "next_check" => json!({
             "content":[{"type":"text","text":result.to_string()}],
             "structuredContent":result, "isError":is_error

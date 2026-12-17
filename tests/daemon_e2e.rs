@@ -934,6 +934,8 @@ fn e2e_canonical_mcp_surface_effective_access_and_socket_mcp_call() {
             "exec",
             "read_file",
             "write_file",
+            "job",
+            "stop_job",
             "loop__work"
         ]
     );

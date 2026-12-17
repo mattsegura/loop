@@ -993,7 +993,7 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
                 println!("Agent: {}", reply.agent);
                 println!("Mode:  {}{}", reply.mode, exp);
                 println!(
-                    "Computer tools (exec/read_file/write_file): {}",
+                    "Computer tools (exec/read_file/write_file/job): {}",
                     if reply.computer_tools {
                         "allow"
                     } else {
