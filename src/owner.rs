@@ -546,6 +546,24 @@ pub async fn cmd_digest(data_dir: &Path, args: &[String], json_mode: bool) -> Re
         );
     }
 
+    // How well agents get on with Loop itself (last 7 days). Absent on an older Loop.
+    let experience = &digest["agentExperience"];
+    let runs = experience["runs"].as_u64().unwrap_or(0);
+    if runs > 0 {
+        let pct = |key: &str| {
+            experience[key]
+                .as_f64()
+                .map(|v| format!("{:.0}%", v * 100.0))
+                .unwrap_or_else(|| "n/a".into())
+        };
+        println!(
+            "Agent runs (7 days): {runs}, {} ended with a result, {} failed on a wrong handle name, {} waited for you",
+            pct("runSuccessRate"),
+            pct("wrongHandleRate"),
+            pct("waitedForOwnerRate")
+        );
+    }
+
     if unlocks.is_empty() && approvals.is_empty() && alerts.is_empty() {
         println!("All clear — no pending unlocks, approvals, or alerts.");
         return Ok(0);
@@ -1247,6 +1265,19 @@ pub async fn cmd_agents(data_dir: &Path, args: &[String], json_mode: bool) -> Re
                         );
                         patch.insert("profile".into(), json!(raw));
                     }
+                    // What the agent mostly works on: loop__resolve ranks the apps of this profile first.
+                    // Unlike `--profile` it never limits access. `none` clears it.
+                    "--focus" => {
+                        let raw = next_val(sub, &mut i, "--focus")?.trim();
+                        ensure!(
+                            !raw.is_empty() && !raw.chars().any(char::is_control),
+                            "Invalid value for `--focus`: must be a profile id or `none`."
+                        );
+                        patch.insert(
+                            "focus".into(),
+                            if raw == "none" { Value::Null } else { json!(raw) },
+                        );
+                    }
                     other if other.starts_with('-') => {
                         bail!("Unknown option for `loop agents set`: {other}");
                     }
@@ -1262,13 +1293,13 @@ pub async fn cmd_agents(data_dir: &Path, args: &[String], json_mode: bool) -> Re
             }
             let Some(raw_id) = target_id.as_deref() else {
                 bail!(
-                    "Usage: loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+                    "Usage: loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
                 );
             };
             let valid_id = validate_owner_id(raw_id, "agent ID")?;
             if patch.is_empty() {
                 bail!(
-                    "Usage: loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] (pass at least one setting to update)"
+                    "Usage: loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none] (pass at least one setting to update)"
                 );
             }
             let client = OwnerHubClient::connect(data_dir, flags).await?;
@@ -1286,7 +1317,7 @@ pub async fn cmd_agents(data_dir: &Path, args: &[String], json_mode: bool) -> Re
             Ok(0)
         }
         _ => bail!(
-            "Usage: loop agents [list --hub | dedupe [--dry-run] | delete <id> | set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>]] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+            "Usage: loop agents [list --hub | dedupe [--dry-run] | delete <id> | set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none]] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
         ),
     }
 }
