@@ -870,25 +870,29 @@ pub async fn cmd_alerts(data_dir: &Path, args: &[String], json_mode: bool) -> Re
     }
 }
 
-fn policy_preset_patch(mode: &str) -> Value {
+/// `ask`: every rule asks. `auto`: nothing asks, with the same protected exceptions as the dashboard's
+/// "Allow everything": money keeps asking (unless `include_payments`, which you should pair with a daily card
+/// limit), and adding a local program or moving an app's address stay at their protected defaults.
+fn policy_preset_patch(mode: &str, include_payments: bool) -> Value {
+    if mode != "auto" {
+        return json!({
+            "default": mode,
+            "toolKinds": { "write": mode, "destructive": mode, "unmarked": mode, "payment": mode },
+            "vaultTypes": { "payment": mode },
+            "actions": {
+                "cleanup": mode, "organize": mode, "delete": mode,
+                "add_local": mode, "repoint": mode, "schedule_tool": mode
+            }
+        });
+    }
+    let payment = if include_payments { "auto" } else { "always_ask" };
     json!({
-        "default": mode,
-        "toolKinds": {
-            "write": mode,
-            "destructive": mode,
-            "unmarked": mode,
-            "payment": mode
-        },
-        "vaultTypes": {
-            "payment": mode
-        },
+        "default": "auto",
+        "toolKinds": { "write": "auto", "destructive": "auto", "unmarked": "auto", "payment": payment },
+        "vaultTypes": { "payment": payment },
         "actions": {
-            "cleanup": mode,
-            "organize": mode,
-            "delete": mode,
-            "add_local": mode,
-            "repoint": mode,
-            "schedule_tool": mode
+            "cleanup": "auto", "organize": "auto", "delete": "auto", "schedule_tool": "auto",
+            "add_local": null, "repoint": null
         }
     })
 }
@@ -982,7 +986,12 @@ fn print_policy_human(policies: &Value) {
 
 pub async fn cmd_policy(data_dir: &Path, args: &[String], json_mode: bool) -> Result<i32> {
     let (flags, rest) = parse_owner_flags(args, "loop policy")?;
-    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let include_payments = rest.iter().any(|w| w == "--include-payments");
+    let words: Vec<&str> = rest
+        .iter()
+        .map(String::as_str)
+        .filter(|w| *w != "--include-payments")
+        .collect();
     let client = OwnerHubClient::connect(data_dir, flags).await?;
 
     match words.as_slice() {
@@ -996,7 +1005,7 @@ pub async fn cmd_policy(data_dir: &Path, args: &[String], json_mode: bool) -> Re
             Ok(0)
         }
         ["auto"] => {
-            let patch = policy_preset_patch("auto");
+            let patch = policy_preset_patch("auto", include_payments);
             let data = client
                 .request("PATCH", "/api/policies", Some(&patch))
                 .await?;
@@ -1004,12 +1013,15 @@ pub async fn cmd_policy(data_dir: &Path, args: &[String], json_mode: bool) -> Re
                 print_json(&data);
             } else {
                 println!("Policy updated to auto.");
+                if !include_payments {
+                    println!("Payments still ask. Set a daily card limit in the Vault, then run `loop policy auto --include-payments`.");
+                }
                 print_policy_human(&data["policies"]);
             }
             Ok(0)
         }
         ["ask"] => {
-            let patch = policy_preset_patch("always_ask");
+            let patch = policy_preset_patch("always_ask", false);
             let data = client
                 .request("PATCH", "/api/policies", Some(&patch))
                 .await?;
@@ -1022,7 +1034,7 @@ pub async fn cmd_policy(data_dir: &Path, args: &[String], json_mode: bool) -> Re
             Ok(0)
         }
         _ => bail!(
-            "Usage: loop policy [show | auto | ask] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+            "Usage: loop policy [show | auto [--include-payments] | ask] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
         ),
     }
 }
@@ -2225,9 +2237,11 @@ mod tests {
         let body_str = raw_req.split("\r\n\r\n").nth(1).unwrap_or_default();
         let sent: Value = serde_json::from_str(body_str).unwrap();
         assert_eq!(sent["default"], "auto");
-        assert_eq!(sent["toolKinds"]["payment"], "auto");
-        assert_eq!(sent["vaultTypes"]["payment"], "auto");
+        assert_eq!(sent["toolKinds"]["payment"], "always_ask", "auto keeps money asking by default");
+        assert_eq!(sent["vaultTypes"]["payment"], "always_ask");
         assert_eq!(sent["actions"]["delete"], "auto");
+        assert!(sent["actions"]["add_local"].is_null() && sent["actions"]["repoint"].is_null());
+        assert_eq!(policy_preset_patch("auto", true)["toolKinds"]["payment"], "auto");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

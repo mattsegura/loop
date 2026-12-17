@@ -81,7 +81,7 @@ Usage:
   loop digest [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop approvals [list | allow <id> | deny <id> | allow-all | deny-all] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop alerts [list | dismiss <id> | clear] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
-  loop policy [show | auto | ask] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop policy [show | auto [--include-payments] | ask] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections [list] [--broken] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections prune-broken [--dry-run] [--include-disabled] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections delete <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]

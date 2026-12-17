@@ -110,6 +110,7 @@ fn schema(topic: &[&str]) -> Result<Value> {
             "policy" => {
                 entry["actions"] = json!(["show", "auto", "ask"]);
                 entry["options"] = json!({
+                    "--include-payments":"with `auto`, also let payments run without asking (set a daily card limit first)",
                     "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
                     "--owner-token":"Dedicated owner CLI bearer token (`loop_owner_...`; defaults to LOOP_OWNER_TOKEN or saved owner_auth.json)",
                     "--owner-cookie":"Owner browser session Cookie header (defaults to LOOP_OWNER_COOKIE; for local Loop on 127.0.0.1/localhost you may also set LOOP_OWNER_PASSWORD)"
