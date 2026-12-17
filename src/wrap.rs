@@ -1374,7 +1374,7 @@ pub async fn run_wrapped_with_context(
     let proxy_port = proxy.addr.port();
     let proxy_url = proxy.base_url.clone();
 
-    let _seatbelt_guard = if config.sandbox {
+    let _seatbelt_guard: Option<TempFileGuard> = if config.sandbox {
         #[cfg(target_os = "macos")]
         {
             Some(write_temp_seatbelt_profile(
@@ -1386,7 +1386,7 @@ pub async fn run_wrapped_with_context(
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = proxy_port;
+            let _ = (proxy_port, vault_dir);
             if let Some(t) = expiry_task {
                 t.abort();
             }
