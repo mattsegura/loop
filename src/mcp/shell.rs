@@ -27,6 +27,7 @@ const JOB_ID_HEX: usize = 16;
 const JOB_TAIL_DEFAULT: u64 = 16 * 1024;
 const JOB_TAIL_MAX: u64 = 256 * 1024;
 const JOB_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+const JOB_LOG_MAX: u64 = 64 * 1024 * 1024;
 const BACKGROUND_HINT: &str = "A command that needs more than 110 seconds: call exec with \"background\": true, then poll job({ id }).";
 
 pub(crate) fn allowed(profile: &Profile) -> bool {
@@ -569,12 +570,15 @@ async fn start_job(root: &Path, home: &Path, command: &str, work_dir: &Path) -> 
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.args([
         "-c",
-        "/bin/sh -c \"$1\" >> \"$2\" 2>&1; code=$?; echo \"$code\" > \"$3.tmp\" && mv \"$3.tmp\" \"$3\"",
+        // The log keeps the first JOB_LOG_MAX bytes; the rest is read and dropped, so a command that prints
+        // without end never fills the disk and never stops on a closed pipe. The exit code is the command's own.
+        "{ /bin/sh -c \"$1\" 2>&1; echo \"$?\" > \"$3.tmp\"; } | { head -c \"$4\" >> \"$2\"; cat > /dev/null; }; mv \"$3.tmp\" \"$3\"",
         "loop-job",
         command,
     ])
     .arg(&log)
     .arg(&exit)
+    .arg(JOB_LOG_MAX.to_string())
     .current_dir(work_dir)
     .env("PATH", enriched_path(home))
     .env("HOME", home)
@@ -653,9 +657,13 @@ async fn run_job(root: &Path, args: &Value) -> Result<Value> {
         "command": meta["command"],
         "runningSecs": if state == "running" { json!(unix_now().saturating_sub(started)) } else { Value::Null },
         "logBytes": log_bytes,
+        "logFull": log_bytes >= JOB_LOG_MAX,
         "truncated": log_bytes > tail.len() as u64,
         "tail": String::from_utf8_lossy(&tail),
     });
+    if log_bytes >= JOB_LOG_MAX {
+        out["logNote"] = json!("The log holds the first 64 MiB of output; later output was dropped. The command itself goes on.");
+    }
     if state == "running" {
         out["hint"] = json!("Still running. Call job again later; do not start the command a second time.");
     } else if state == "lost" {
@@ -846,6 +854,23 @@ mod tests {
         assert_eq!(run_job(&root, &json!({"id": long_id})).await.unwrap()["state"], "running");
         assert_eq!(run_stop_job(&root, &json!({"id": long_id})).await.unwrap()["stopped"], true);
         assert_eq!(run_job(&root, &json!({"id": long_id})).await.unwrap()["exitCode"], 137);
+
+        // Output goes through the cap pipe and the exit code is still the command's own.
+        let noisy = run_exec(&root, &home, &json!({"command": "head -c 200000 /dev/zero | tr '\\0' 'x'; exit 7", "background": true}))
+            .await
+            .unwrap();
+        let noisy_id = noisy["jobId"].as_str().unwrap().to_owned();
+        let mut done = json!({});
+        for _ in 0..100 {
+            done = run_job(&root, &json!({"id": noisy_id, "tailBytes": 4})).await.unwrap();
+            if done["state"] == "exited" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(done["exitCode"], 7);
+        assert_eq!(done["logBytes"], 200000);
+        assert_eq!(done["tail"], "xxxx");
 
         assert!(!valid_job_id("../../etc/passwd"));
         assert!(run_job(&root, &json!({"id": "0000000000000000"})).await.is_err());

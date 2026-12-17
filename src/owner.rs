@@ -1265,6 +1265,23 @@ pub async fn cmd_agents(data_dir: &Path, args: &[String], json_mode: bool) -> Re
                         );
                         patch.insert("profile".into(), json!(raw));
                     }
+                    // What the agent may pay each day with the cards of the Vault, in whole dollars. `none` clears it.
+                    "--day-limit" => {
+                        let raw = next_val(sub, &mut i, "--day-limit")?.trim();
+                        let value = if raw == "none" {
+                            Value::Null
+                        } else {
+                            let dollars: u64 = raw.trim_start_matches('$').parse().map_err(|_| {
+                                anyhow!("Invalid value for `--day-limit`: a whole number of dollars (1-100000) or `none`.")
+                            })?;
+                            ensure!(
+                                (1..=100_000).contains(&dollars),
+                                "Invalid value for `--day-limit`: a whole number of dollars (1-100000) or `none`."
+                            );
+                            json!(dollars)
+                        };
+                        patch.insert("dayLimit".into(), value);
+                    }
                     // What the agent mostly works on: loop__resolve ranks the apps of this profile first.
                     // Unlike `--profile` it never limits access. `none` clears it.
                     "--focus" => {
@@ -1293,13 +1310,13 @@ pub async fn cmd_agents(data_dir: &Path, args: &[String], json_mode: bool) -> Re
             }
             let Some(raw_id) = target_id.as_deref() else {
                 bail!(
-                    "Usage: loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+                    "Usage: loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none] [--day-limit <dollars>|none] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
                 );
             };
             let valid_id = validate_owner_id(raw_id, "agent ID")?;
             if patch.is_empty() {
                 bail!(
-                    "Usage: loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none] (pass at least one setting to update)"
+                    "Usage: loop agents set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none] [--day-limit <dollars>|none] (pass at least one setting to update)"
                 );
             }
             let client = OwnerHubClient::connect(data_dir, flags).await?;
@@ -1317,7 +1334,7 @@ pub async fn cmd_agents(data_dir: &Path, args: &[String], json_mode: bool) -> Re
             Ok(0)
         }
         _ => bail!(
-            "Usage: loop agents [list --hub | dedupe [--dry-run] | delete <id> | set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none]] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+            "Usage: loop agents [list --hub | dedupe [--dry-run] | delete <id> | set <id> [--tool-mode code_first|gateway|direct|hybrid] [--auto-provision on|off] [--can-manage on|off] [--profile <p>] [--focus <profile>|none] [--day-limit <dollars>|none]] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
         ),
     }
 }
