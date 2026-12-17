@@ -1633,6 +1633,207 @@ pub async fn cmd_settings(data_dir: &Path, args: &[String], json_mode: bool) -> 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// `loop owner login | status | logout`: one browser click gives this terminal a revocable `loop_owner_...` token.
+// The terminal starts a request with no credential, the signed-in owner allows its short code on
+// `#owner-cli?code=...`, and only this terminal (holding the secret device code) can claim the token, once.
+
+const DEFAULT_OWNER_ORIGIN: &str = "https://useloop.sh";
+const OWNER_LOGIN_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
+
+fn local_client_name() -> String {
+    let from_cmd = std::process::Command::new("hostname")
+        .arg("-s")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let host = from_cmd
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "this computer".to_string());
+    let clean: String = sanitize_terminal_text(&host).chars().take(60).collect();
+    format!("loop CLI on {clean}")
+}
+
+fn owner_login_origin(data_dir: &Path, flags: &OwnerCliFlags, env: &OwnerEnv) -> Result<String> {
+    let explicit = flags.hub_url.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let raw = explicit
+        .or_else(|| env.hub_url.clone())
+        .or_else(|| load_saved_owner_auth(data_dir).map(|s| s.origin.trim().to_string()).filter(|v| !v.is_empty()))
+        .or_else(|| auth::load_session(data_dir).map(|s| s.origin.trim().to_string()).filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| DEFAULT_OWNER_ORIGIN.to_string());
+    normalize_origin(&raw)
+}
+
+fn save_owner_auth(data_dir: &Path, origin: &str, token: &str) -> Result<()> {
+    let body = Zeroizing::new(serde_json::to_vec_pretty(&json!({ "origin": origin, "token": token }))?);
+    let suffix = hex_suffix();
+    loop_pipe::sys::atomic_write_file(&data_dir.join("owner_auth.json"), &body, true, &suffix)
+        .context("Could not save owner_auth.json")
+}
+
+fn hex_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{nanos:08x}")
+}
+
+fn token_hint(token: &str) -> String {
+    let tail: String = token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{OWNER_TOKEN_PREFIX}…{tail}")
+}
+
+async fn hub_post(url: &str, body: &Value) -> Result<Value> {
+    let (status, value) = request_hub_json("POST", url, None, None, Some(body), OWNER_HUB_TIMEOUT)
+        .await
+        .with_context(|| format!("Could not reach {url}"))?;
+    if !(200..300).contains(&status) {
+        let msg = value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(sanitize_terminal_text)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        bail!("{msg}");
+    }
+    Ok(value)
+}
+
+async fn owner_login(data_dir: &Path, flags: OwnerCliFlags, no_open: bool, json_mode: bool) -> Result<i32> {
+    let env = OwnerEnv::from_process();
+    let origin = owner_login_origin(data_dir, &flags, &env)?;
+    let client_name = local_client_name();
+    let started = hub_post(&format!("{origin}/api/owner-cli/start"), &json!({ "clientName": client_name })).await?;
+    let device_code = Zeroizing::new(
+        started
+            .get("deviceCode")
+            .and_then(Value::as_str)
+            .filter(|c| c.starts_with("ocd_"))
+            .ok_or_else(|| anyhow!("This Loop does not support `loop owner login` yet. Update Loop Cloud and try again."))?
+            .to_string(),
+    );
+    let user_code = sanitize_terminal_text(str_field(&started, "userCode"));
+    ensure!(
+        user_code.len() == 9 && user_code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "Loop answered with an invalid code."
+    );
+    let verify_url = format!("{origin}/#owner-cli?code={user_code}");
+    let mut interval = started.get("interval").and_then(Value::as_u64).unwrap_or(2).clamp(1, 10);
+    let expires_in = started.get("expiresIn").and_then(Value::as_u64).unwrap_or(600);
+    let deadline = std::time::Instant::now() + Duration::from_secs(expires_in).min(OWNER_LOGIN_MAX_WAIT);
+
+    eprintln!("Allow this terminal to manage your Loop:");
+    eprintln!("  1. Open {verify_url}");
+    eprintln!("  2. Check that the page shows the code {user_code}, then click Allow.");
+    if !no_open {
+        auth::open_browser(&verify_url);
+    }
+    eprintln!("Waiting for you to click Allow…");
+
+    loop {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "The code {user_code} ended before you allowed it. Run `loop owner login` again."
+        );
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        let polled = match hub_post(&format!("{origin}/api/owner-cli/poll"), &json!({ "deviceCode": device_code.as_str() })).await {
+            Ok(v) => v,
+            Err(_) => continue, // a network blip: try again until the deadline
+        };
+        match polled.get("status").and_then(Value::as_str).unwrap_or("") {
+            "pending" => {}
+            "slow_down" => interval = (interval + 1).min(10),
+            "denied" => bail!("You said no in the browser. Nothing was saved."),
+            "expired" => bail!("The code {user_code} ended. Run `loop owner login` again."),
+            "approved" => {
+                let token = Zeroizing::new(
+                    polled
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                let token = validate_owner_token(&token)?;
+                save_owner_auth(data_dir, &origin, &token)?;
+                let hint = token_hint(&token);
+                if json_mode {
+                    print_json(&json!({ "ok": true, "origin": origin, "token": hint, "saved": "owner_auth.json" }));
+                } else {
+                    println!("This terminal can manage your Loop at {origin} ({hint}).");
+                    println!("Try: loop digest · loop settings · loop agents dedupe --dry-run · loop connections prune-broken --dry-run");
+                }
+                return Ok(0);
+            }
+            other => bail!("Loop answered with an unknown status: {}", sanitize_terminal_text(other)),
+        }
+    }
+}
+
+pub async fn cmd_owner(data_dir: &Path, args: &[String], json_mode: bool) -> Result<i32> {
+    let mut no_open = false;
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            if a.as_str() == "--no-open" || a.as_str() == "--headless" {
+                no_open = true;
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    let (flags, rest) = extract_owner_flags(&filtered)?;
+    match rest.first().map(String::as_str) {
+        Some("login") if rest.len() == 1 => owner_login(data_dir, flags, no_open, json_mode).await,
+        None | Some("status") if rest.len() <= 1 => {
+            let saved = load_saved_owner_auth(data_dir);
+            let Some(saved) = saved else {
+                if json_mode {
+                    print_json(&json!({ "ok": false, "signedIn": false }));
+                } else {
+                    println!("This terminal cannot manage your Loop yet. Run `loop owner login`.");
+                }
+                return Ok(1);
+            };
+            let origin = saved.origin.clone();
+            let hint = token_hint(&saved.token);
+            drop(saved);
+            let check = match OwnerHubClient::connect(data_dir, OwnerCliFlags { hub_url: Some(origin.clone()), ..flags }).await {
+                Ok(client) => client.request("GET", "/api/settings", None).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            let works = check.is_ok();
+            if json_mode {
+                print_json(&json!({ "ok": works, "signedIn": true, "origin": origin, "token": hint }));
+            } else if works {
+                println!("This terminal manages your Loop at {origin} ({hint}).");
+            } else {
+                println!("The saved owner token for {origin} ({hint}) no longer works. Run `loop owner login` again.");
+            }
+            Ok(if works { 0 } else { 1 })
+        }
+        Some("logout") if rest.len() == 1 => {
+            let path = data_dir.join("owner_auth.json");
+            let existed = path.exists();
+            if existed {
+                std::fs::remove_file(&path).context("Could not remove owner_auth.json")?;
+            }
+            if json_mode {
+                print_json(&json!({ "ok": true, "removed": existed }));
+            } else if existed {
+                println!("This terminal no longer manages your Loop. To end the token everywhere, revoke it in Loop Settings.");
+            } else {
+                println!("This terminal had no owner token.");
+            }
+            Ok(0)
+        }
+        _ => bail!("Usage: loop owner [login [--no-open] [--hub-url <url>] | status | logout]"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

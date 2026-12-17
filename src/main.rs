@@ -77,6 +77,7 @@ Usage:
   loop login [--origin <url>] [--device] [--no-open] [--no-relay] [--agents <names>] [--only <tools>] [--ttl <dur>]
   loop logout
   loop account status|login|logout
+  loop owner [login [--no-open] [--hub-url <url>] | status | logout]
   loop digest [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop approvals [list | allow <id> | deny <id> | allow-all | deny-all] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop alerts [list | dismiss <id> | clear] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
@@ -649,6 +650,7 @@ async fn run_cli() -> Result<i32> {
         "account" => auth::account_command(&data_dir, &args, json).await,
         "login" => auth::cmd_login(&data_dir, &args, json).await,
         "logout" => auth::cmd_logout(&data_dir, &args, json).await,
+        "owner" => owner::cmd_owner(&data_dir, &args, json).await,
         "digest" => owner::cmd_digest(&data_dir, &args, json).await,
         "approvals" => owner::cmd_approvals(&data_dir, &args, json).await,
         "alerts" => owner::cmd_alerts(&data_dir, &args, json).await,

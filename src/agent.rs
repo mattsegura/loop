@@ -73,6 +73,14 @@ fn schema(topic: &[&str]) -> Result<Value> {
             "logout" => {
                 entry["example"] = json!("loop logout");
             }
+            "owner" => {
+                entry["actions"] = json!(["login", "status", "logout"]);
+                entry["options"] = json!({
+                    "--no-open":"show the approval link and do not open a browser",
+                    "--hub-url":"Loop URL (defaults to LOOP_HUB_URL, saved owner_auth.json, saved `loop login` origin, or https://useloop.sh)"
+                });
+                entry["example"] = json!("loop owner login");
+            }
             "digest" => {
                 entry["options"] = json!({
                     "--hub-url":"Loop Hub URL override (defaults to LOOP_HUB_URL, saved owner_auth.json, or saved `loop login` origin)",
