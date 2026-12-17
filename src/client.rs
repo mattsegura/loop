@@ -133,6 +133,9 @@ pub async fn mcp_call(
             tool: tool.to_owned(),
             arguments,
             operation_id: operation_id.map(str::to_owned),
+            peer: None,
+            cwd: None,
+            capability_token: None,
         },
     )
     .await?
@@ -752,6 +755,7 @@ pub async fn open_mcp_tunnel(data_dir: &Path, target: &str) -> Result<RawTunnel>
         data_dir,
         DaemonRequest::OpenMcp {
             target: target.into(),
+            capability_token: None,
         },
     )
     .await
@@ -762,6 +766,7 @@ pub async fn open_service_tunnel(data_dir: &Path, target: &str) -> Result<RawTun
         data_dir,
         DaemonRequest::OpenService {
             target: target.into(),
+            capability_token: None,
         },
     )
     .await

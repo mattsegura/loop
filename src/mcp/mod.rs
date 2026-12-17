@@ -389,12 +389,36 @@ async fn call_inner(root: &Path, agent: &str, params: &Value) -> Result<Value> {
     result
 }
 
+/// Sets `cwd` on a shell `exec` call (direct, `loop_core__exec`, or wrapped in `loop__run`)
+/// only when the call does not give its own working directory.
+fn apply_default_exec_cwd(tool: &str, args: &mut Value, dir: &Path) {
+    let exec_tool = format!("{}__exec", shell::CONNECTION);
+    let exec_args = if tool == "exec" || tool == exec_tool {
+        Some(args)
+    } else if matches!(tool, "loop__run" | "loop_run" | "run")
+        && args.get("tool").and_then(Value::as_str) == Some(exec_tool.as_str())
+    {
+        if !args.get("arguments").is_some_and(Value::is_object) {
+            args["arguments"] = json!({});
+        }
+        args.get_mut("arguments")
+    } else {
+        None
+    };
+    if let Some(obj) = exec_args.and_then(Value::as_object_mut) {
+        if !obj.contains_key("cwd") {
+            obj.insert("cwd".into(), json!(dir.to_string_lossy()));
+        }
+    }
+}
+
 pub(crate) async fn call_direct(
     root: &Path,
     agent: &str,
     tool: &str,
     arguments: Value,
     operation_id: Option<String>,
+    context: loop_pipe::daemon::McpCallContext,
 ) -> Result<Value> {
     validate(agent)?;
     let mut args = if arguments.is_null() {
@@ -403,6 +427,17 @@ pub(crate) async fn call_direct(
         arguments
     };
     ensure!(args.is_object(), "Expected an object of inputs");
+    if let Some(capability) = context.capability.as_ref() {
+        ensure!(
+            !capability.expires_at_unix.is_some_and(|expires| now_unix_secs() >= expires),
+            "Signed capability token has expired"
+        );
+        ensure!(tool != crate::work::TOOL, RunFailure::Access);
+        crate::profiles::enforce_capability_call(capability, tool, &args)?;
+    }
+    if let Some(dir) = context.default_exec_cwd.as_deref() {
+        apply_default_exec_cwd(tool, &mut args, dir);
+    }
 
     if actions::is_known_tool(tool) {
         if let Some(op) = operation_id {
@@ -481,7 +516,7 @@ pub async fn serve(root: &Path, args: &[String], json_mode: bool) -> Result<i32>
     }
     capability_token = capability_token.or_else(|| std::env::var("LOOP_CAPABILITY_TOKEN").ok());
     trusted_issuer_key =
-        trusted_issuer_key.or_else(|| std::env::var("LOOP_TRUSTED_ISSUER_KEY").ok());
+        trusted_issuer_key.or_else(|| std::env::var(loop_pipe::envelope::TRUSTED_ISSUER_KEY_ENV).ok());
     ensure!(
         capability_token.is_some() == trusted_issuer_key.is_some(),
         "Capability verification requires both a token and a trusted issuer key"
@@ -635,4 +670,100 @@ pub async fn serve(root: &Path, args: &[String], json_mode: bool) -> Result<i32>
         write_json_line(&mut out, &reply).await?;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_default_exec_cwd_only_fills_exec_calls_without_their_own_cwd() {
+        let dir = Path::new("/tmp/project");
+
+        let mut direct = json!({"command": "ls"});
+        apply_default_exec_cwd("exec", &mut direct, dir);
+        assert_eq!(direct["cwd"], "/tmp/project");
+
+        let mut prefixed = json!({"command": "ls"});
+        apply_default_exec_cwd("loop_core__exec", &mut prefixed, dir);
+        assert_eq!(prefixed["cwd"], "/tmp/project");
+
+        let mut wrapped = json!({"tool": "loop_core__exec", "arguments": {"command": "ls"}});
+        apply_default_exec_cwd("loop__run", &mut wrapped, dir);
+        assert_eq!(wrapped["arguments"]["cwd"], "/tmp/project");
+
+        // The call's own cwd always wins.
+        let mut own = json!({"command": "ls", "cwd": "~/work"});
+        apply_default_exec_cwd("exec", &mut own, dir);
+        assert_eq!(own["cwd"], "~/work");
+        let mut own_wrapped =
+            json!({"tool": "loop_core__exec", "arguments": {"command": "ls", "cwd": "/srv"}});
+        apply_default_exec_cwd("loop__run", &mut own_wrapped, dir);
+        assert_eq!(own_wrapped["arguments"]["cwd"], "/srv");
+
+        // No other tool is changed.
+        for (tool, args) in [
+            ("read_file", json!({"path": "a.txt"})),
+            ("loop__run", json!({"tool": "mac/git__status", "arguments": {}})),
+            ("loop__search", json!({"query": "git"})),
+        ] {
+            let mut changed = args.clone();
+            apply_default_exec_cwd(tool, &mut changed, dir);
+            assert_eq!(changed, args, "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn call_direct_enforces_socket_capability_before_dispatch() {
+        use base64::Engine;
+        let root = std::env::temp_dir().join(format!("loop-mcp-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pkcs8 = loop_pipe::envelope::generate_ed25519_pkcs8().unwrap();
+        let mut cap = AutonomousEnvelope::new("cap-mcp", "cap-task");
+        cap.expires_at_unix = Some(now_unix_secs() + 600);
+        cap.network.allowed_hosts = vec!["mac/git".into()];
+        cap.sign_envelope(&pkcs8).unwrap();
+        let key = cap.signer_public_key.clone().unwrap();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&cap).unwrap());
+        let verified = verify_capability_token(&token, &key, now_unix_secs()).unwrap();
+        let context = || loop_pipe::daemon::McpCallContext {
+            default_exec_cwd: None,
+            capability: Some(verified.clone()),
+        };
+
+        let denied = call_direct(
+            &root,
+            "assistant",
+            "loop__run",
+            json!({"tool": "mac/rm__all", "arguments": {}}),
+            None,
+            context(),
+        )
+        .await
+        .unwrap_err();
+        assert!(denied.to_string().contains("does not allow"), "{denied}");
+        let exec_denied = call_direct(&root, "assistant", "exec", json!({"command": "id"}), None, context())
+            .await
+            .unwrap_err();
+        assert!(exec_denied.to_string().contains("does not allow"), "{exec_denied}");
+
+        // The allowed target passes the capability gate (it then fails later only because this
+        // test root has no daemon or profile, never with a capability error).
+        let allowed = call_direct(
+            &root,
+            "assistant",
+            "loop__run",
+            json!({"tool": "mac/git__status", "arguments": {}}),
+            None,
+            context(),
+        )
+        .await;
+        let text = match &allowed {
+            Ok(v) => v.to_string(),
+            Err(e) => e.to_string(),
+        };
+        assert!(!text.contains("does not allow"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

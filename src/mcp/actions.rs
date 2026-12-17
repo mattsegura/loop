@@ -1539,6 +1539,7 @@ async fn run_on(
                 target,
                 args,
                 envelope_json: None,
+                capability_token: None,
             }
         } else {
             DaemonRequest::Run {
@@ -1546,6 +1547,7 @@ async fn run_on(
                 args,
                 pty: None,
                 envelope_json: None,
+                capability_token: None,
             }
         },
     )

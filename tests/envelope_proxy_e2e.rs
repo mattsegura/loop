@@ -3279,3 +3279,161 @@ async fn scenario_18_unresponsive_daemon_does_not_block_wrap() {
     let r: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(r.get("daemon").is_none());
 }
+
+// ============================================================================
+// Scenario 19: a brokered Vault binding whose secret is not in the local Vault is kept,
+//              and each pinned request goes through Loop Hub's `POST /api/wrap/forward`
+//              (credential added by the hub), including the 409 approval wait.
+// ============================================================================
+#[tokio::test]
+async fn scenario_19_brokered_vault_binding_forwards_through_hub() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const HUB_AUTH: &str = "hub-agent-token-synthetic";
+    let charge_calls = Arc::new(AtomicUsize::new(0));
+    let calls = charge_calls.clone();
+    let forwarded: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = forwarded.clone();
+    let hub = spawn_mock_upstream(move |req| {
+        assert_eq!(req.header("authorization"), Some("Bearer hub-agent-token-synthetic"));
+        match req.path.as_str() {
+            "/api/wrap/bindings" => json_http_response(
+                200,
+                &serde_json::json!({"bindings":[{
+                    "service":"brokerdemo",
+                    "authKind":"vault",
+                    "brokered":true,
+                    "connectionId":null,
+                    "vaultKey":"BROKER_DEMO_KEY",
+                    "baseUrl":"https://api.broker.example",
+                    "pinnedHosts":["api.broker.example"],
+                    "headerName":"X-Api-Key",
+                    "headerPrefix":""
+                }]}),
+            ),
+            "/api/wrap/forward" => {
+                let payload: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                seen.lock().unwrap().push(payload.clone());
+                let url = payload["url"].as_str().unwrap();
+                if url.ends_with("/v1/never") {
+                    return json_http_response(409, &serde_json::json!({
+                        "error":"The owner must approve this request in Loop.",
+                        "code":"APPROVAL_REQUIRED",
+                        "approvalId":"apr_never",
+                        "approveUrl":"https://hub.example/approve/apr_never"
+                    }));
+                }
+                if url.ends_with("/v1/charge") && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return json_http_response(409, &serde_json::json!({
+                        "error":"The owner must approve this request in Loop.",
+                        "code":"APPROVAL_REQUIRED",
+                        "approvalId":"apr_charge",
+                        "approveUrl":"https://hub.example/approve/apr_charge"
+                    }));
+                }
+                let status = if payload["method"] == "POST" { 201 } else { 200 };
+                json_http_response(200, &serde_json::json!({
+                    "status": status,
+                    "headers": {"content-type":"application/json","x-upstream":"broker"},
+                    "bodyBase64": STANDARD.encode(br#"{"ok":true,"via":"hub"}"#),
+                    "truncated": false
+                }))
+            }
+            other => panic!("unexpected Hub route: {other}"),
+        }
+    })
+    .await;
+    let hub_url = format!("http://{}", hub.addr);
+
+    // The secret is not in the (empty) local Vault: the brokered binding is kept, not skipped.
+    let empty_vault = std::env::temp_dir().join(format!("loop-broker-vault-{}", now_unix_secs()));
+    std::fs::create_dir_all(&empty_vault).unwrap();
+    let (bindings, hosts, _) = loop_pipe::wrap::fetch_hub_bindings_with_vault(
+        &hub_url,
+        Some(HUB_AUTH),
+        Some(&empty_vault),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert!(bindings[0].real_secret.is_empty());
+    assert!(bindings[0].hub_forward.is_some());
+    let phantom = bindings[0].phantom_token.clone();
+
+    let start_proxy = |timeout_secs: u64, bindings: Vec<PhantomTokenBinding>| {
+        let mut envelope = AutonomousEnvelope::new("env_broker", "task_broker");
+        envelope.network.allowed_hosts = hosts.clone();
+        let runtime = Arc::new(EnvelopeRuntime::new(envelope, bindings));
+        let options = ProxyOptions {
+            wire_approval: Some(WireApprovalConfig {
+                broker_url: hub_url.clone(),
+                auth_token: Some(HUB_AUTH.into()),
+                timeout_secs,
+            }),
+            ..ProxyOptions::default()
+        };
+        RunningProxy::start_with_options(runtime, options)
+    };
+    let proxy = start_proxy(10, bindings.clone()).await.unwrap();
+
+    // Mode A GET: the phantom header is stripped; the hub gets the exact URL and binding.
+    let get = format!(
+        "GET /s/brokerdemo/v1/items?limit=2 HTTP/1.1\r\nHost: x\r\nX-Api-Key: {phantom}\r\nCookie: a=b\r\nX-Trace: t1\r\n\r\n"
+    );
+    let (status, head, body) = raw_http_call(proxy.addr, get.as_bytes()).await;
+    assert_eq!(status, 200, "head={head} body={body}");
+    assert!(head.to_ascii_lowercase().contains("x-upstream: broker"), "{head}");
+    assert_eq!(body, r#"{"ok":true,"via":"hub"}"#);
+    {
+        let calls = forwarded.lock().unwrap();
+        let first = &calls[0];
+        assert_eq!(first["method"], "GET");
+        assert_eq!(first["url"], "https://api.broker.example/v1/items?limit=2");
+        assert_eq!(first["vaultKey"], "BROKER_DEMO_KEY");
+        assert!(first.get("connectionId").is_none());
+        assert!(first.get("bodyBase64").is_none());
+        assert_eq!(first["headers"]["x-trace"], "t1");
+        assert!(first["headers"].get("x-api-key").is_none());
+        assert!(first["headers"].get("cookie").is_none());
+        assert!(!first.to_string().contains(&phantom));
+    }
+
+    // Mode A POST: the first forward needs approval; the proxy waits and re-sends it once.
+    let post = format!(
+        "POST /s/brokerdemo/v1/charge HTTP/1.1\r\nHost: x\r\nX-Api-Key: {phantom}\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{{\"amt\":42}}"
+    );
+    let (status, head, body) = raw_http_call(proxy.addr, post.as_bytes()).await;
+    assert_eq!(status, 201, "head={head} body={body}");
+    assert_eq!(charge_calls.load(Ordering::SeqCst), 2);
+    {
+        let calls = forwarded.lock().unwrap();
+        let charges: Vec<_> = calls
+            .iter()
+            .filter(|c| c["url"].as_str().unwrap().ends_with("/v1/charge"))
+            .collect();
+        assert_eq!(charges.len(), 2);
+        assert_eq!(charges[0], charges[1]);
+        assert_eq!(charges[0]["bodyBase64"], STANDARD.encode(br#"{"amt":42}"#));
+    }
+
+    // Too large for the hub: 413 to the child before anything is forwarded.
+    let before = forwarded.lock().unwrap().len();
+    let huge = "POST /s/brokerdemo/v1/upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5000000\r\n\r\n";
+    let (status, _, _) = raw_http_call(proxy.addr, huge.as_bytes()).await;
+    assert_eq!(status, 413);
+    assert_eq!(forwarded.lock().unwrap().len(), before);
+    proxy.shutdown().await;
+
+    // Approval never given within the wait: 403 APPROVAL_REQUIRED with the approve link.
+    let short = start_proxy(1, bindings).await.unwrap();
+    let never = format!(
+        "PATCH /s/brokerdemo/v1/never HTTP/1.1\r\nHost: x\r\nX-Api-Key: {phantom}\r\nContent-Length: 0\r\n\r\n"
+    );
+    let (status, _, body) = raw_http_call(short.addr, never.as_bytes()).await;
+    assert_eq!(status, 403, "{body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["code"], "APPROVAL_REQUIRED");
+    assert_eq!(reply["approvalUrl"], "https://hub.example/approve/apr_never");
+    short.shutdown().await;
+    let _ = std::fs::remove_dir_all(&empty_vault);
+}

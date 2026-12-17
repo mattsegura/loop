@@ -13,7 +13,9 @@ use std::sync::Arc;
 use loop_pipe::client::{
     rpc_call, run_local_tunnel_listener, run_stdio_pipe, run_streaming, start_daemon_background,
 };
-use loop_pipe::daemon::{run_daemon_with_bridge, BoxFuture, DaemonBridge, DaemonOptions};
+use loop_pipe::daemon::{
+    run_daemon_with_bridge, BoxFuture, DaemonBridge, DaemonOptions, McpCallContext,
+};
 use loop_pipe::identity::{default_data_dir, now_unix_secs, sanitize_label};
 use loop_pipe::protocol::{DaemonData, DaemonRequest, EffectiveAccessReply, MapReplyData};
 use loop_pipe::state::{is_reserved_peer_name, parse_duration_secs, DEFAULT_CMD_TIMEOUT_SECS};
@@ -56,10 +58,11 @@ impl DaemonBridge for CliDaemonBridge {
         tool: &'a str,
         arguments: serde_json::Value,
         operation_id: Option<String>,
+        context: McpCallContext,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
-        Box::pin(
-            async move { mcp::call_direct(data_dir, agent, tool, arguments, operation_id).await },
-        )
+        Box::pin(async move {
+            mcp::call_direct(data_dir, agent, tool, arguments, operation_id, context).await
+        })
     }
 }
 
@@ -85,6 +88,9 @@ Usage:
   loop connections [list] [--broken] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections prune-broken [--dry-run] [--include-disabled] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop connections delete <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop connections approve <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop connections set <id> [--url <https url>] [--name <n>] [--enable|--disable] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
+  loop connections sync <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop settings [show] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop settings set [--tool-mode code_first|gateway] [--auto-provision on|off] [--shared-api-keys on|off] [--draft-first on|off] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]
   loop setup [--check | --no-relay]
@@ -1587,6 +1593,7 @@ async fn execute_run(parsed: ParsedRunArgs) -> Result<i32> {
             args: parsed.cmd_args,
             pty,
             envelope_json: None,
+            capability_token: None,
         },
         pipe_stdin,
         parsed.json,
@@ -2951,7 +2958,7 @@ async fn wrap_daemon_metadata(data_dir: &Path) -> Option<loop_pipe::envelope::Da
     })
 }
 
-fn resolve_wire_approval_config(
+async fn resolve_wire_approval_config(
     data_dir: &Path,
     requested: bool,
     hub_url: Option<String>,
@@ -2964,30 +2971,29 @@ fn resolve_wire_approval_config(
         }
         return Ok(None);
     }
-    let session = auth::load_session(data_dir);
     let broker_url = hub_url
         .or_else(|| std::env::var("LOOP_HUB_URL").ok())
         .map(|value| value.trim().trim_end_matches('/').to_string())
         .filter(|value| !value.is_empty())
         .or_else(|| {
-            session
-                .as_ref()
+            auth::load_session(data_dir)
                 .map(|s| s.origin.trim().trim_end_matches('/').to_string())
                 .filter(|value| !value.is_empty())
         })
         .ok_or_else(|| {
             anyhow!("--from-hub requires signing in (`loop login`), --hub-url, or LOOP_HUB_URL")
         })?;
-    let session_token = session
-        .as_ref()
-        .filter(|s| s.origin.trim().trim_end_matches('/') == broker_url)
-        .map(|s| s.access_token.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let auth_token = hub_token
+    let explicit_token = hub_token
         .or_else(|| std::env::var("LOOP_HUB_TOKEN").ok())
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or(session_token);
+        .filter(|value| !value.is_empty());
+    let auth_token = match explicit_token {
+        Some(token) => Some(token),
+        None => auth::current_session_for_origin(data_dir, &broker_url)
+            .await
+            .map(|s| s.access_token.trim().to_string())
+            .filter(|value| !value.is_empty()),
+    };
     Ok(Some(loop_pipe::proxy::WireApprovalConfig {
         broker_url,
         auth_token,
@@ -2995,10 +3001,50 @@ fn resolve_wire_approval_config(
     }))
 }
 
+/// Discovers `--from-hub` bindings; when the hub answers 401 to the saved `loop login` access
+/// token, renews it once with the saved refresh token, updates `config`, and retries.
+async fn fetch_hub_bindings_renewing_login(
+    data_dir: &Path,
+    config: &mut loop_pipe::proxy::WireApprovalConfig,
+    vault_dir: Option<&Path>,
+) -> Result<(
+    Vec<loop_pipe::envelope::PhantomTokenBinding>,
+    Vec<String>,
+    Option<PathBuf>,
+)> {
+    use loop_pipe::wrap::{fetch_hub_bindings_with_vault, HubUnauthorized};
+    let first = fetch_hub_bindings_with_vault(
+        &config.broker_url,
+        config.auth_token.as_deref(),
+        vault_dir,
+    )
+    .await;
+    let Err(err) = first else {
+        return first;
+    };
+    let Some(stale) = config.auth_token.clone() else {
+        return Err(err);
+    };
+    let uses_saved_login = err.downcast_ref::<HubUnauthorized>().is_some()
+        && auth::load_session(data_dir).is_some_and(|s| {
+            s.access_token.trim() == stale
+                && s.origin.trim().trim_end_matches('/') == config.broker_url
+                && s.refresh_token.is_some()
+        });
+    if !uses_saved_login {
+        return Err(err);
+    }
+    let renewed = auth::refresh_session(data_dir, &stale)
+        .await
+        .map_err(|refresh_err| err.context(format!("{refresh_err:#}")))?;
+    config.auth_token = Some(renewed.access_token.trim().to_string());
+    fetch_hub_bindings_with_vault(&config.broker_url, config.auth_token.as_deref(), vault_dir).await
+}
+
 async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {
     use loop_pipe::envelope::{AutonomousEnvelope, PhantomTokenBinding};
     use loop_pipe::wrap::{
-        fetch_hub_bindings_with_vault, parse_secret_spec, post_receipt_to_hub, resolve_bindings,
+        parse_secret_spec, post_receipt_to_hub, resolve_bindings,
         run_wrapped_with_context, sign_receipt_with_device_key, write_receipt_file, WrapConfig,
     };
     use std::time::Duration;
@@ -3165,13 +3211,14 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
         None
     };
 
-    let wire_approval = resolve_wire_approval_config(
+    let mut wire_approval = resolve_wire_approval_config(
         data_dir,
         from_hub || hub_url.is_some(),
         hub_url,
         hub_token,
         approval_timeout_secs,
-    )?;
+    )
+    .await?;
     let auto_approval = wire_approval.is_some() && !allow_destructive && !read_only;
 
     let (mut vault_dir, items) = vault.load(from_hub).await?;
@@ -3179,11 +3226,11 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
         resolve_bindings(&services, &secret_envs, items, false, bindings)?;
     if from_hub {
         let config = wire_approval
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| anyhow!("--from-hub requires a Loop Hub URL"))?;
-        let (hub_bindings, hub_hosts, hub_vault_dir) = fetch_hub_bindings_with_vault(
-            &config.broker_url,
-            config.auth_token.as_deref(),
+        let (hub_bindings, hub_hosts, hub_vault_dir) = fetch_hub_bindings_renewing_login(
+            data_dir,
+            config,
             vault_dir.as_deref().or(vault.dir.as_deref()),
         )
         .await?;
@@ -3672,7 +3719,7 @@ fn parse_wrap_args(lead_json: bool, sub_raw: &[String]) -> Result<ParsedWrapArgs
 async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Result<i32> {
     use loop_pipe::envelope::AutonomousEnvelope;
     use loop_pipe::wrap::{
-        fetch_hub_bindings_with_vault, post_receipt_to_hub, resolve_bindings,
+        post_receipt_to_hub, resolve_bindings,
         run_wrapped_with_context, sign_receipt_with_device_key, write_receipt_file, WrapConfig,
     };
     use std::collections::HashSet;
@@ -3680,13 +3727,14 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
 
     let parsed = parse_wrap_args(lead_json, sub_raw)?;
     let data_dir = parsed.data_dir.as_deref().unwrap_or(data_dir);
-    let wire_approval = resolve_wire_approval_config(
+    let mut wire_approval = resolve_wire_approval_config(
         data_dir,
         parsed.from_hub || parsed.hub_url.is_some(),
         parsed.hub_url.clone(),
         parsed.hub_token.clone(),
         parsed.approval_timeout_secs,
-    )?;
+    )
+    .await?;
     let auto_approval = wire_approval.is_some() && !parsed.allow_destructive && !parsed.read_only;
     let (mut vault_dir, items) = parsed.vault.load(parsed.from_hub).await?;
     let (mut bindings, mut service_hosts) = resolve_bindings(
@@ -3698,11 +3746,11 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
     )?;
     if parsed.from_hub {
         let config = wire_approval
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| anyhow!("--from-hub requires a Loop Hub URL"))?;
-        let (hub_bindings, hub_hosts, hub_vault_dir) = fetch_hub_bindings_with_vault(
-            &config.broker_url,
-            config.auth_token.as_deref(),
+        let (hub_bindings, hub_hosts, hub_vault_dir) = fetch_hub_bindings_renewing_login(
+            data_dir,
+            config,
             vault_dir.as_deref().or(parsed.vault.dir.as_deref()),
         )
         .await?;
@@ -4043,8 +4091,8 @@ mod tests {
         assert_eq!(p2.cmd_args, vec_s(&["agent.py", "--max-spend", "99"]));
     }
 
-    #[test]
-    fn resolve_wire_approval_config_falls_back_to_saved_login_session() {
+    #[tokio::test]
+    async fn resolve_wire_approval_config_falls_back_to_saved_login_session() {
         let dir = std::env::temp_dir().join(format!(
             "loop-wire-cfg-{}",
             loop_pipe::identity::hex_encode(&loop_pipe::identity::random_bytes::<8>().unwrap())
@@ -4066,6 +4114,7 @@ mod tests {
 
         // Zero-config `--from-hub` picks up origin + access_token from `loop login`.
         let cfg = resolve_wire_approval_config(&dir, true, None, None, 120)
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(cfg.broker_url, "https://useloop.sh");
@@ -4080,10 +4129,66 @@ mod tests {
             None,
             60,
         )
+        .await
         .unwrap()
         .unwrap();
         assert_eq!(other.broker_url, "http://127.0.0.1:8799");
         assert!(other.auth_token.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn from_hub_bindings_renew_saved_login_once_after_hub_401() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!(
+            "loop-wire-renew-{}",
+            loop_pipe::identity::hex_encode(&loop_pipe::identity::random_bytes::<8>().unwrap())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Mock hub: 401 for the stale token, then 200 for the renewed one.
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_url = format!("http://127.0.0.1:{}", hub.local_addr().unwrap().port());
+        let hub_task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in [(401u16, r#"{"error":"expired"}"#), (200, r#"{"bindings":[]}"#)] {
+                let (mut sock, _) = hub.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let (token_ep, token_task) = auth::tests::spawn_mock_token_endpoint(
+            200,
+            serde_json::json!({"access_token": "tok-renewed", "expires_in": 600}),
+        )
+        .await;
+        auth::save_session(&dir, &auth::tests::test_session(&hub_url, &token_ep, None)).unwrap();
+
+        let mut config = loop_pipe::proxy::WireApprovalConfig {
+            broker_url: hub_url.clone(),
+            auth_token: Some("tok-old-access".into()),
+            timeout_secs: 5,
+        };
+        let (bindings, hosts, _) =
+            fetch_hub_bindings_renewing_login(&dir, &mut config, Some(&dir)).await.unwrap();
+        assert!(bindings.is_empty() && hosts.is_empty());
+        assert_eq!(config.auth_token.as_deref(), Some("tok-renewed"));
+        let seen = hub_task.await.unwrap();
+        assert!(seen[0].contains("authorization: bearer tok-old-access"));
+        assert!(seen[1].contains("authorization: bearer tok-renewed"));
+        token_task.await.unwrap();
+        let saved = auth::load_session(&dir).unwrap();
+        assert_eq!(saved.access_token, "tok-renewed");
+        // The token endpoint did not rotate the refresh token, so the saved one is kept.
+        assert_eq!(saved.refresh_token.as_deref(), Some("tok-refresh-1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

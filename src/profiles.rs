@@ -5,7 +5,9 @@
 //! `loop agents revoke <name>` to block one, or `loop agents allow <name>` to restore default access.
 //! No MCP request can choose an agent name or change permissions.
 use anyhow::{bail, ensure, Context, Result};
-use loop_pipe::envelope::{normalize_http_path, parse_http_url, AutonomousEnvelope};
+use loop_pipe::envelope::{
+    capability_pattern_matches, normalize_http_path, parse_http_url, AutonomousEnvelope,
+};
 use loop_pipe::{
     client::{effective_access as rpc_effective_access, rpc_call},
     identity::{atomic_write_private, hex_encode, now_unix_secs, random_bytes, short_device_id},
@@ -105,17 +107,6 @@ pub fn validate(name: &str) -> Result<()> {
         "Use a short lowercase agent name"
     );
     Ok(())
-}
-
-fn capability_pattern_matches(value: &str, pattern: &str) -> bool {
-    let value = value.trim().to_ascii_lowercase();
-    let pattern = pattern.trim().to_ascii_lowercase();
-    if pattern == "*" || value == pattern {
-        return true;
-    }
-    pattern
-        .strip_prefix("*.")
-        .is_some_and(|suffix| value.ends_with(&format!(".{suffix}")))
 }
 
 /// Applies a signed capability envelope to an MCP tool call before any daemon/network work.

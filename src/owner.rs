@@ -1516,13 +1516,110 @@ pub async fn cmd_connections(data_dir: &Path, args: &[String], json_mode: bool) 
             }
             Ok(0)
         }
+        Some(action @ ("approve" | "sync")) => {
+            if rest.len() != 2 || rest[1].starts_with('-') {
+                bail!(
+                    "Usage: loop connections {action} <id> [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+                );
+            }
+            let valid_id = validate_owner_id(&rest[1], "connection ID")?;
+            let client = OwnerHubClient::connect(data_dir, flags).await?;
+            let path = if action == "approve" {
+                format!("/api/mcps/{valid_id}/approve-name")
+            } else {
+                format!("/api/mcps/{valid_id}/sync")
+            };
+            let data = client.request("POST", &path, Some(&json!({}))).await?;
+            if json_mode {
+                print_json(&data);
+            } else if action == "approve" {
+                println!("Approved connection {valid_id} for every agent.");
+            } else {
+                println!("Synced connection {valid_id}.");
+            }
+            Ok(0)
+        }
+        Some("set") => {
+            let (raw_id, patch) = parse_connection_set_args(&rest[1..])?;
+            let valid_id = validate_owner_id(&raw_id, "connection ID")?;
+            let client = OwnerHubClient::connect(data_dir, flags).await?;
+            let path = format!("/api/mcps/{valid_id}");
+            let body = Value::Object(patch);
+            let data = client.request("PATCH", &path, Some(&body)).await?;
+            if json_mode {
+                print_json(&data);
+            } else {
+                println!("Updated connection {valid_id}.");
+            }
+            Ok(0)
+        }
         Some(other) if other.starts_with('-') => {
             bail!("Unknown option for `loop connections`: {other}");
         }
         _ => bail!(
-            "Usage: loop connections [list [--broken] | prune-broken [--dry-run] [--include-disabled] | delete <id>] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
+            "Usage: loop connections [list [--broken] | prune-broken [--dry-run] [--include-disabled] | delete <id> | approve <id> | sync <id> | set <id> [--url <https url>] [--name <n>] [--enable|--disable]] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]"
         ),
     }
+}
+
+const CONNECTIONS_SET_USAGE: &str = "Usage: loop connections set <id> [--url <https url>] [--name <n>] [--enable|--disable] [--hub-url <url>] [--owner-token <tok>] [--owner-cookie <cookie>]";
+
+/// Parses `loop connections set <id> ...` into the connection ID and the PATCH body for
+/// `/api/mcps/<id>`; rejects an empty patch and non-https URLs.
+fn parse_connection_set_args(sub: &[String]) -> Result<(String, serde_json::Map<String, Value>)> {
+    let mut target_id: Option<String> = None;
+    let mut patch = serde_json::Map::new();
+    let mut i = 0;
+    while i < sub.len() {
+        match sub[i].as_str() {
+            "--url" => {
+                let raw = next_val(sub, &mut i, "--url")?.trim();
+                ensure!(
+                    !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
+                    "Invalid value for `--url`: must not contain whitespace or control characters."
+                );
+                let parsed = parse_http_url(raw).context("Invalid value for `--url`")?;
+                ensure!(
+                    parsed.scheme == "https",
+                    "Invalid value for `--url`: connection URLs must use https://."
+                );
+                patch.insert("url".into(), json!(raw));
+            }
+            "--name" => {
+                let raw = next_val(sub, &mut i, "--name")?.trim();
+                ensure!(
+                    !raw.is_empty() && !raw.chars().any(char::is_control),
+                    "Invalid value for `--name`: must be non-empty without control characters."
+                );
+                patch.insert("name".into(), json!(raw));
+            }
+            flag @ ("--enable" | "--disable") => {
+                let enabled = flag == "--enable";
+                if patch.get("enabled").and_then(Value::as_bool) == Some(!enabled) {
+                    bail!("Pass only one of `--enable` or `--disable`.");
+                }
+                patch.insert("enabled".into(), json!(enabled));
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                bail!("Unknown option for `loop connections set`: {other}");
+            }
+            pos => {
+                if target_id.is_some() {
+                    bail!("Unexpected argument for `loop connections set`: {pos}");
+                }
+                target_id = Some(pos.to_string());
+                i += 1;
+            }
+        }
+    }
+    let Some(raw_id) = target_id else {
+        bail!("{CONNECTIONS_SET_USAGE}");
+    };
+    if patch.is_empty() {
+        bail!("{CONNECTIONS_SET_USAGE} (pass at least one setting to update)");
+    }
+    Ok((raw_id, patch))
 }
 
 fn print_settings_human(data: &Value) {
@@ -2694,6 +2791,99 @@ mod tests {
                     .await
                     .is_err(),
                 "expected connections delete to reject `{bad_id}`"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connections_approve_set_sync_hit_exact_endpoints_and_validate_inputs() {
+        let dir = temp_dir("connections-approve-set-sync");
+        let owner_args = |url: String| -> Vec<String> {
+            vec![
+                "--hub-url".into(),
+                url,
+                "--owner-token".into(),
+                "loop_owner_conn".into(),
+            ]
+        };
+
+        // 1. loop connections approve <id> -> POST /api/mcps/<id>/approve-name
+        let (url1, h1) = spawn_one_shot(
+            "POST",
+            "/api/mcps/mcp_agent_1/approve-name",
+            Some("authorization: bearer loop_owner_conn"),
+            200,
+            json!({"mcp": {"id": "mcp_agent_1"}, "approvedIds": []}),
+        )
+        .await;
+        let mut args1: Vec<String> = vec!["approve".into(), "mcp_agent_1".into()];
+        args1.extend(owner_args(url1));
+        assert_eq!(cmd_connections(&dir, &args1, false).await.unwrap(), 0);
+        h1.await.unwrap();
+
+        // 2. loop connections sync <id> -> POST /api/mcps/<id>/sync
+        let (url2, h2) = spawn_one_shot(
+            "POST",
+            "/api/mcps/mcp_agent_1/sync",
+            Some("authorization: bearer loop_owner_conn"),
+            200,
+            json!({"mcp": {"id": "mcp_agent_1"}, "syncedSiblings": 0}),
+        )
+        .await;
+        let mut args2: Vec<String> = vec!["sync".into(), "mcp_agent_1".into()];
+        args2.extend(owner_args(url2));
+        assert_eq!(cmd_connections(&dir, &args2, true).await.unwrap(), 0);
+        h2.await.unwrap();
+
+        // 3. loop connections set <id> --url --name --disable -> PATCH /api/mcps/<id>
+        let (url3, h3) = spawn_one_shot(
+            "PATCH",
+            "/api/mcps/mcp_agent_1",
+            Some("authorization: bearer loop_owner_conn"),
+            200,
+            json!({"mcp": {"id": "mcp_agent_1"}}),
+        )
+        .await;
+        let mut args3: Vec<String> = vec![
+            "set".into(),
+            "mcp_agent_1".into(),
+            "--url".into(),
+            "https://mcp.example.com/v2".into(),
+            "--name".into(),
+            "Example".into(),
+            "--disable".into(),
+        ];
+        args3.extend(owner_args(url3));
+        assert_eq!(cmd_connections(&dir, &args3, false).await.unwrap(), 0);
+        let raw3 = h3.await.unwrap();
+        let body3: Value =
+            serde_json::from_str(raw3.split("\r\n\r\n").nth(1).unwrap_or_default()).unwrap();
+        assert_eq!(
+            body3,
+            json!({"url": "https://mcp.example.com/v2", "name": "Example", "enabled": false})
+        );
+
+        // 4. Input validation happens before any request.
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        for bad in [
+            s(&["set", "mcp_agent_1"]),
+            s(&["set", "--enable"]),
+            s(&["set", "mcp_agent_1", "--url", "http://mcp.example.com"]),
+            s(&["set", "mcp_agent_1", "--url", "not a url"]),
+            s(&["set", "mcp_agent_1", "--name", ""]),
+            s(&["set", "mcp_agent_1", "--enable", "--disable"]),
+            s(&["set", "mcp_agent_1", "--bogus"]),
+            s(&["set", "a/b", "--enable"]),
+            s(&["approve", "../x"]),
+            s(&["approve"]),
+            s(&["sync", "a%2Fb"]),
+            s(&["sync", "one", "two"]),
+        ] {
+            assert!(
+                cmd_connections(&dir, &bad, true).await.is_err(),
+                "expected `loop connections {bad:?}` to be rejected"
             );
         }
 

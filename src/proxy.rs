@@ -387,6 +387,18 @@ pub async fn request_hub_json_with_headers(
     body: Option<&serde_json::Value>,
     timeout: Duration,
 ) -> Result<HubJsonResponse> {
+    request_hub_json_capped(method, url, bearer_token, cookie, body, timeout, MAX_BODY_BYTES).await
+}
+
+async fn request_hub_json_capped(
+    method: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+    cookie: Option<&str>,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<HubJsonResponse> {
     let parsed = parse_http_url(url).context("Invalid Loop Hub URL")?;
     if parsed.scheme != "https" && !(parsed.scheme == "http" && is_loopback_host(&parsed.host)) {
         bail!("Loop Hub URLs must use https:// (http:// is allowed only on loopback)");
@@ -470,14 +482,14 @@ pub async fn request_hub_json_with_headers(
 
         let mut head = read_http_response_head_with_timeout(&mut stream, effective_timeout).await?;
         let bytes = if head.is_chunked {
-            read_chunked_body(&mut stream, &mut head.leftover).await?
+            read_chunked_body_capped(&mut stream, &mut head.leftover, max_response_bytes).await?
         } else if let Some(len) = head.content_length {
-            if len > MAX_BODY_BYTES {
+            if len > max_response_bytes {
                 bail!("Loop Hub response exceeds size limit");
             }
             read_exact_body(&mut stream, &mut head.leftover, len).await?
         } else {
-            read_eof_body(&mut stream, &mut head.leftover).await?
+            read_eof_body_capped(&mut stream, &mut head.leftover, max_response_bytes).await?
         };
         let value = if bytes.is_empty() {
             serde_json::Value::Null
@@ -1626,6 +1638,20 @@ async fn handle_reverse_proxy(
         }
         out_headers.push((name.clone(), Zeroizing::new(sanitize_header_value(val))));
     }
+    if is_pinned && binding.hub_forward.is_some() {
+        return forward_via_hub(
+            &mut client,
+            &binding,
+            &parsed,
+            &req.method,
+            &forward_path,
+            out_headers,
+            &req.body,
+            event_id,
+            &state,
+        )
+        .await;
+    }
     if is_pinned && !binding.inject_header.is_empty() {
         let credential = match credential_header(&binding, &state, false).await {
             Ok(value) => value,
@@ -1727,7 +1753,11 @@ async fn handle_forward_proxy(
                 || value.contains(&binding.phantom_token)
         })
     });
-    let credential = if should_inject {
+    let brokered = should_inject
+        && matched_binding
+            .as_ref()
+            .is_some_and(|binding| binding.hub_forward.is_some());
+    let credential = if should_inject && !brokered {
         match credential_header(matched_binding.as_ref().expect("checked"), &state, false).await {
             Ok(value) => Some(value),
             Err(err) => {
@@ -1760,6 +1790,20 @@ async fn handle_forward_proxy(
         }
         out_headers.push((name.clone(), Zeroizing::new(sanitize_header_value(val))));
     }
+    if brokered {
+        return forward_via_hub(
+            &mut client,
+            matched_binding.as_ref().expect("checked"),
+            &parsed,
+            &req.method,
+            &forward_path,
+            out_headers,
+            &req.body,
+            event_id,
+            &state,
+        )
+        .await;
+    }
     if let (Some(binding), Some(credential)) = (matched_binding.as_ref(), credential) {
         out_headers.push((binding.inject_header.clone(), credential));
     }
@@ -1778,6 +1822,252 @@ async fn handle_forward_proxy(
         shutdown_rx,
     )
     .await
+}
+
+/// Largest `POST /api/wrap/forward` reply read from Loop Hub: a 4 MiB body is about 5.6 MiB of
+/// base64, plus response headers and the JSON envelope.
+const HUB_FORWARD_MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
+/// Loop Hub gives the destination 30 s; this adds headroom for the hub round trip.
+const HUB_FORWARD_TIMEOUT: Duration = Duration::from_secs(45);
+const HUB_FORWARD_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+/// Caller credential and framing headers never sent to Loop Hub for a brokered request.
+const HUB_FORWARD_DROPPED_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-api-key",
+    "host",
+    "content-length",
+    "accept-encoding",
+];
+const HUB_FORWARD_MAX_APPROVAL_POLL: Duration = Duration::from_secs(5);
+
+#[derive(Deserialize)]
+struct HubForwardReply {
+    status: u16,
+    #[serde(default)]
+    headers: std::collections::BTreeMap<String, String>,
+    #[serde(default, rename = "bodyBase64")]
+    body_base64: String,
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// Sends one pinned request of a brokered Vault binding through Loop Hub
+/// (`POST {hub}/api/wrap/forward`), which adds the credential, and returns the destination's
+/// status, headers, and body to the child. A `409 APPROVAL_REQUIRED` prints the approve link on
+/// stderr and re-sends the same request until the owner decides or the approval wait
+/// (`--approval-timeout`) ends; then the child gets `403 APPROVAL_REQUIRED`.
+#[allow(clippy::too_many_arguments)]
+async fn forward_via_hub(
+    client: &mut TcpStream,
+    binding: &crate::envelope::PhantomTokenBinding,
+    upstream: &ParsedHttpUrl,
+    method: &str,
+    upstream_path: &str,
+    headers: Vec<(String, Zeroizing<String>)>,
+    body: &[u8],
+    event_id: u64,
+    state: &ProxyState,
+) -> Result<()> {
+    let target = binding
+        .hub_forward
+        .as_ref()
+        .expect("forward_via_hub requires a brokered binding");
+    let method = method.trim().to_ascii_uppercase();
+    if !HUB_FORWARD_METHODS.contains(&method.as_str()) {
+        state.runtime.record_upstream_status_for(event_id, 405);
+        write_json_error(
+            client,
+            405,
+            "METHOD_NOT_ALLOWED",
+            "Loop Hub forwards only GET, HEAD, POST, PUT, PATCH, and DELETE for this service",
+        )
+        .await?;
+        return Ok(());
+    }
+    if body.len() > MAX_BODY_BYTES {
+        state.runtime.record_upstream_status_for(event_id, 413);
+        write_json_error(
+            client,
+            413,
+            "REQUEST_TOO_LARGE",
+            &format!("Request body exceeds {MAX_BODY_BYTES} bytes"),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut forward_headers = serde_json::Map::new();
+    for (name, value) in &headers {
+        let lower = name.to_ascii_lowercase();
+        if HUB_FORWARD_DROPPED_HEADERS.contains(&lower.as_str())
+            || lower.eq_ignore_ascii_case(&binding.inject_header)
+        {
+            continue;
+        }
+        let joined = match forward_headers.get(&lower).and_then(serde_json::Value::as_str) {
+            Some(existing) => format!("{existing}, {}", value.as_str()),
+            None => value.to_string(),
+        };
+        forward_headers.insert(lower, json!(joined));
+    }
+    let mut payload = json!({
+        "method": method,
+        "url": format!("{}://{}{}", upstream.scheme, upstream.host_header(), upstream_path),
+        "headers": forward_headers,
+    });
+    match (&target.connection_id, &target.vault_key) {
+        (Some(connection_id), _) => payload["connectionId"] = json!(connection_id),
+        (None, Some(vault_key)) => payload["vaultKey"] = json!(vault_key),
+        (None, None) => bail!("Brokered Vault binding has no connectionId or vaultKey"),
+    }
+    if !body.is_empty() {
+        payload["bodyBase64"] = json!(STANDARD.encode(body));
+    }
+    let endpoint = format!("{}/api/wrap/forward", target.hub_url.trim_end_matches('/'));
+    let approval_deadline = state
+        .wire_approval
+        .as_ref()
+        .map(|config| tokio::time::Instant::now() + Duration::from_secs(config.timeout_secs.max(1)));
+    let mut announced_approval = false;
+    let mut poll_wait = Duration::from_secs(1);
+
+    let reply = loop {
+        let response = request_hub_json_capped(
+            "POST",
+            &endpoint,
+            target.hub_token.as_deref().map(String::as_str),
+            None,
+            Some(&payload),
+            HUB_FORWARD_TIMEOUT,
+            HUB_FORWARD_MAX_REPLY_BYTES,
+        )
+        .await;
+        let (status, value) = match response {
+            Ok(resp) => (resp.status, resp.body),
+            Err(err) => {
+                state.runtime.record_upstream_status_for(event_id, 0);
+                let message = sanitize_terminal_text(&state.runtime.redact_text(&format!(
+                    "Loop Hub could not forward the request: {err:#}"
+                )));
+                write_json_error(client, 502, "HUB_FORWARD_FAILED", &message).await?;
+                return Ok(());
+            }
+        };
+        let text_field = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(sanitize_terminal_text)
+                .filter(|s| !s.is_empty())
+        };
+        if (200..300).contains(&status) {
+            match serde_json::from_value::<HubForwardReply>(value) {
+                Ok(reply) => break reply,
+                Err(_) => {
+                    state.runtime.record_upstream_status_for(event_id, 0);
+                    write_json_error(
+                        client,
+                        502,
+                        "HUB_FORWARD_FAILED",
+                        "Loop Hub returned an invalid forward response",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        }
+        let code = text_field("code").unwrap_or_default();
+        if status == 409 && code == "APPROVAL_REQUIRED" {
+            let approval_id = text_field("approvalId");
+            let approve_url = text_field("approveUrl");
+            if !announced_approval {
+                announced_approval = true;
+                eprintln!(
+                    "[loop wrap] approval required for {} {} {}: approve in Loop{}",
+                    sanitize_terminal_text(&binding.service),
+                    method,
+                    sanitize_terminal_text(&upstream.host),
+                    approve_url
+                        .as_deref()
+                        .map(|url| format!(" at {url}"))
+                        .unwrap_or_default()
+                );
+            }
+            let remaining = approval_deadline
+                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or_default();
+            if remaining > poll_wait {
+                tokio::time::sleep(poll_wait).await;
+                poll_wait = (poll_wait * 2).min(HUB_FORWARD_MAX_APPROVAL_POLL);
+                continue;
+            }
+            state.runtime.record_upstream_status_for(event_id, 403);
+            let message = text_field("error")
+                .unwrap_or_else(|| "The owner must approve this request in Loop".into());
+            write_approval_error(
+                client,
+                "APPROVAL_REQUIRED",
+                &message,
+                approval_id.as_deref(),
+                approve_url.as_deref(),
+            )
+            .await?;
+            return Ok(());
+        }
+        let relay_status = if matches!(status, 400 | 403 | 413) { status } else { 502 };
+        state.runtime.record_upstream_status_for(event_id, relay_status);
+        let code = if code.is_empty() { "HUB_FORWARD_FAILED".to_string() } else { code };
+        let message = text_field("error")
+            .map(|msg| format!("Loop Hub refused the request (HTTP {status}): {msg}"))
+            .unwrap_or_else(|| format!("Loop Hub refused the request (HTTP {status})"));
+        write_json_error(client, relay_status, &code, &state.runtime.redact_text(&message)).await?;
+        return Ok(());
+    };
+
+    let Ok(body_bytes) = STANDARD.decode(reply.body_base64.as_bytes()) else {
+        state.runtime.record_upstream_status_for(event_id, 0);
+        write_json_error(
+            client,
+            502,
+            "HUB_FORWARD_FAILED",
+            "Loop Hub returned an invalid forward body",
+        )
+        .await?;
+        return Ok(());
+    };
+    state.runtime.record_upstream_status_for(event_id, reply.status);
+    let no_body = method == "HEAD" || matches!(reply.status, 100..=199 | 204 | 304);
+    let redacted_body = state.runtime.redact_bytes(&body_bytes);
+    let response_headers: Vec<(String, String)> = reply
+        .headers
+        .into_iter()
+        .filter(|(name, _)| !name.is_empty() && name.bytes().all(is_valid_http_token_byte))
+        .collect();
+    let mut out = Vec::with_capacity(256 + redacted_body.len());
+    out.extend_from_slice(
+        format!(
+            "HTTP/1.1 {} {}\r\n",
+            reply.status,
+            default_reason_phrase(reply.status)
+        )
+        .as_bytes(),
+    );
+    write_redacted_response_headers(&mut out, &response_headers, &state.runtime);
+    if reply.truncated {
+        out.extend_from_slice(b"X-Loop-Truncated: true\r\n");
+    }
+    if !no_body {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", redacted_body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    if !no_body {
+        out.extend_from_slice(&redacted_body);
+    }
+    let _ = tokio::time::timeout(IO_TIMEOUT, client.write_all(&out)).await;
+    let _ = client.flush().await;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -2730,9 +3020,17 @@ async fn read_eof_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     leftover: &mut Vec<u8>,
 ) -> Result<Vec<u8>> {
+    read_eof_body_capped(stream, leftover, MAX_BODY_BYTES).await
+}
+
+async fn read_eof_body_capped<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    leftover: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut body = std::mem::take(leftover);
-    if body.len() > MAX_BODY_BYTES {
-        bail!("Payload too large (exceeds {MAX_BODY_BYTES} bytes)");
+    if body.len() > max_bytes {
+        bail!("Payload too large (exceeds {max_bytes} bytes)");
     }
     let mut buf = [0u8; 8192];
     loop {
@@ -2743,8 +3041,8 @@ async fn read_eof_body<S: AsyncRead + Unpin>(
         if n == 0 {
             break;
         }
-        if body.len() + n > MAX_BODY_BYTES {
-            bail!("Payload too large (exceeds {MAX_BODY_BYTES} bytes)");
+        if body.len() + n > max_bytes {
+            bail!("Payload too large (exceeds {max_bytes} bytes)");
         }
         body.extend_from_slice(&buf[..n]);
     }
@@ -2754,6 +3052,14 @@ async fn read_eof_body<S: AsyncRead + Unpin>(
 async fn read_chunked_body<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
+) -> Result<Vec<u8>> {
+    read_chunked_body_capped(stream, buf, MAX_BODY_BYTES).await
+}
+
+async fn read_chunked_body_capped<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
     let mut decoded = Vec::new();
     loop {
@@ -2781,8 +3087,8 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             return Ok(decoded);
         }
 
-        if decoded.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
-            bail!("Payload too large (chunked body exceeds {MAX_BODY_BYTES} bytes)");
+        if decoded.len().saturating_add(chunk_len) > max_bytes {
+            bail!("Payload too large (chunked body exceeds {max_bytes} bytes)");
         }
 
         ensure_buffered(stream, buf, chunk_len + 2).await?;

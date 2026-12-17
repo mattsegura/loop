@@ -434,12 +434,18 @@ pub enum DaemonRequest {
         args: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         envelope_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_token: Option<String>,
     },
     OpenMcp {
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_token: Option<String>,
     },
     OpenService {
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_token: Option<String>,
     },
     Run {
         target: String,
@@ -449,6 +455,8 @@ pub enum DaemonRequest {
         pty: Option<PtySize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         envelope_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_token: Option<String>,
     },
     EnvelopeStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -474,6 +482,14 @@ pub enum DaemonRequest {
         arguments: serde_json::Value,
         #[serde(default, alias = "operationId", skip_serializing_if = "Option::is_none")]
         operation_id: Option<String>,
+        /// Computer the caller expects the call to run against; validated, never used to route.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
+        /// Absolute existing directory used only as the default `exec` working directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_token: Option<String>,
     },
 }
 
@@ -793,6 +809,48 @@ mod tests {
             decoded.data,
             Some(DaemonData::Shutdown(ShutdownReply { stopped: true, .. }))
         ));
+    }
+
+    #[test]
+    fn pipe_bridge_capability_token_peer_and_cwd_fields_parse_and_stay_optional() {
+        let run: DaemonRequest = serde_json::from_str(
+            r#"{"cmd":"run_command","target":"git","args":["status"],"cwd":"/tmp","capability_token":"tok","no_scope":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            run,
+            DaemonRequest::RunCommand { capability_token: Some(ref t), .. } if t == "tok"
+        ));
+        for cmd in ["open_mcp", "open_service"] {
+            let req: DaemonRequest =
+                serde_json::from_str(&format!(r#"{{"cmd":"{cmd}","target":"x","capability_token":"tok"}}"#))
+                    .unwrap();
+            assert!(matches!(
+                req,
+                DaemonRequest::OpenMcp { capability_token: Some(_), .. }
+                    | DaemonRequest::OpenService { capability_token: Some(_), .. }
+            ));
+        }
+        let mcp: DaemonRequest = serde_json::from_str(
+            r#"{"cmd":"mcp_call","tool":"loop_run","arguments":{},"peer":"laptop","cwd":"/tmp","capability_token":"tok"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            mcp,
+            DaemonRequest::McpCall { peer: Some(ref p), cwd: Some(ref c), capability_token: Some(_), .. }
+                if p == "laptop" && c == "/tmp"
+        ));
+
+        // Old clients: fields absent parse as None and are not serialized.
+        let old: DaemonRequest =
+            serde_json::from_str(r#"{"cmd":"run","target":"git","args":[]}"#).unwrap();
+        assert!(matches!(old, DaemonRequest::Run { capability_token: None, .. }));
+        let wire = serde_json::to_string(&old).unwrap();
+        assert!(!wire.contains("capability_token"), "{wire}");
+        let old_mcp: DaemonRequest =
+            serde_json::from_str(r#"{"cmd":"mcp_call","tool":"status"}"#).unwrap();
+        let wire = serde_json::to_string(&old_mcp).unwrap();
+        assert!(!wire.contains("peer") && !wire.contains("cwd") && !wire.contains("capability_token"), "{wire}");
     }
 
     #[test]

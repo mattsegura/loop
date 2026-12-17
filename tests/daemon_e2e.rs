@@ -1214,3 +1214,150 @@ fn ranked_discovery_is_consistent_without_relaxing_invocation() {
     assert_eq!(local["targets"][0]["name"], "gh");
     assert!(!call(&["inspect", "docs/prs"]).0);
 }
+
+/// Sends one JSON line on `loop.sock` (plus an `eof` frame for run requests) and returns every
+/// JSON line the daemon answers with until it closes the stream.
+fn socket_exchange(dir: &Path, request: &Value, send_eof: bool) -> Vec<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    let path = loop_pipe::client::control_socket_path(dir).unwrap();
+    let mut sock = std::os::unix::net::UnixStream::connect(path).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    writeln!(sock, "{request}").unwrap();
+    if send_eof {
+        writeln!(sock, "{}", json!({"type": "eof"})).unwrap();
+    }
+    let mut lines = Vec::new();
+    for line in BufReader::new(sock).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let done = value["type"] == "exit" || value.get("ok").is_some();
+        lines.push(value);
+        if done {
+            break;
+        }
+    }
+    lines
+}
+
+#[test]
+fn e2e_socket_capability_token_scopes_pipe_bridge_requests() {
+    use base64::Engine;
+    use loop_pipe::envelope::{generate_ed25519_pkcs8, AutonomousEnvelope, TRUSTED_ISSUER_KEY_ENV};
+
+    let pkcs8 = generate_ed25519_pkcs8().unwrap();
+    let mut cap = AutonomousEnvelope::new("cap-sock", "cap-task");
+    cap.expires_at_unix = Some(loop_pipe::identity::now_unix_secs() + 600);
+    cap.network.allowed_hosts = vec!["echo".into()];
+    cap.sign_envelope(&pkcs8).unwrap();
+    let issuer_key = cap.signer_public_key.clone().unwrap();
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&cap).unwrap());
+
+    // Daemon with a trusted issuer key.
+    let keyed = TempDir::new("capk");
+    let up = Command::new(loop_bin())
+        .env(TRUSTED_ISSUER_KEY_ENV, &issuer_key)
+        .arg("--dir")
+        .arg(keyed.path())
+        .args(["--json", "up", "--name", "capbox", "--no-relay"])
+        .output()
+        .unwrap();
+    assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
+    assert!(run_loop_json(keyed.path(), None, &["add", "echo", "--", "/bin/echo"]).0);
+    assert!(run_loop_json(keyed.path(), None, &["add", "other", "--", "/bin/echo"]).0);
+
+    let exit_of = |frames: &[Value]| frames.last().cloned().unwrap_or(Value::Null);
+    let stdout_of = |frames: &[Value]| -> String {
+        use base64::Engine;
+        frames
+            .iter()
+            .filter(|f| f["type"] == "stdout")
+            .map(|f| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(f["data"].as_str().unwrap())
+                    .unwrap();
+                String::from_utf8(bytes).unwrap()
+            })
+            .collect()
+    };
+
+    // The token allows its target...
+    let allowed = socket_exchange(
+        keyed.path(),
+        &json!({"cmd": "run_command", "target": "echo", "args": ["hi-cap"], "capability_token": token}),
+        true,
+    );
+    assert_eq!(exit_of(&allowed)["code"], 0, "{allowed:?}");
+    assert!(stdout_of(&allowed).contains("hi-cap"), "{allowed:?}");
+
+    // ...and denies every other target, for run and tunnel requests alike.
+    let denied = socket_exchange(
+        keyed.path(),
+        &json!({"cmd": "run", "target": "other", "args": ["x"], "capability_token": token}),
+        true,
+    );
+    let denied_exit = exit_of(&denied);
+    assert_eq!(denied_exit["code"], 126, "{denied:?}");
+    assert!(denied_exit["error"].as_str().unwrap().contains("does not allow"), "{denied:?}");
+    let tunnel = socket_exchange(
+        keyed.path(),
+        &json!({"cmd": "open_service", "target": "other", "capability_token": token}),
+        false,
+    );
+    assert_eq!(tunnel[0]["ok"], false, "{tunnel:?}");
+    assert!(tunnel[0]["error"].as_str().unwrap().contains("does not allow"), "{tunnel:?}");
+
+    // A forged token is rejected; a request without a token behaves as before.
+    let forged = socket_exchange(
+        keyed.path(),
+        &json!({"cmd": "run_command", "target": "echo", "args": ["x"], "capability_token": "e30"}),
+        true,
+    );
+    assert_eq!(exit_of(&forged)["code"], 126, "{forged:?}");
+    assert!(exit_of(&forged)["error"].as_str().unwrap().contains("Capability token rejected"));
+    let plain = socket_exchange(
+        keyed.path(),
+        &json!({"cmd": "run_command", "target": "other", "args": ["plain"]}),
+        true,
+    );
+    assert_eq!(exit_of(&plain)["code"], 0, "{plain:?}");
+    assert!(stdout_of(&plain).contains("plain"));
+
+    // mcp_call: a bad cwd is rejected before dispatch; the token gates the tool call.
+    let bad_cwd = socket_exchange(
+        keyed.path(),
+        &json!({"cmd": "mcp_call", "tool": "loop__search", "arguments": {"type": "status"}, "cwd": "relative/dir"}),
+        false,
+    );
+    assert_eq!(bad_cwd[0]["ok"], false, "{bad_cwd:?}");
+    assert!(bad_cwd[0]["error"].as_str().unwrap().contains("absolute path"), "{bad_cwd:?}");
+    let gated = socket_exchange(
+        keyed.path(),
+        &json!({"cmd": "mcp_call", "tool": "loop__run", "arguments": {"tool": "other__run", "arguments": {}}, "capability_token": token}),
+        false,
+    );
+    assert_eq!(gated[0]["ok"], false, "{gated:?}");
+    assert!(gated[0]["error"].as_str().unwrap().contains("does not allow"), "{gated:?}");
+
+    // Daemon without a trusted issuer key: any token fails closed.
+    let unkeyed = TempDir::new("capu");
+    let up = Command::new(loop_bin())
+        .env_remove(TRUSTED_ISSUER_KEY_ENV)
+        .arg("--dir")
+        .arg(unkeyed.path())
+        .args(["--json", "up", "--name", "capnokey", "--no-relay"])
+        .output()
+        .unwrap();
+    assert!(up.status.success());
+    assert!(run_loop_json(unkeyed.path(), None, &["add", "echo", "--", "/bin/echo"]).0);
+    let no_key = socket_exchange(
+        unkeyed.path(),
+        &json!({"cmd": "run_command", "target": "echo", "args": ["x"], "capability_token": token}),
+        true,
+    );
+    assert_eq!(exit_of(&no_key)["code"], 126, "{no_key:?}");
+    assert!(exit_of(&no_key)["error"].as_str().unwrap().contains("no trusted issuer key"), "{no_key:?}");
+}

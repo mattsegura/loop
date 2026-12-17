@@ -393,6 +393,19 @@ pub fn resolve_bindings(
     Ok((bindings, hosts))
 }
 
+/// Loop Hub rejected the agent bearer token (HTTP 401); callers holding a renewable
+/// `loop login` session may refresh it and retry once.
+#[derive(Debug)]
+pub struct HubUnauthorized;
+
+impl std::fmt::Display for HubUnauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Loop Hub binding discovery returned HTTP 401: sign in again with `loop login` or pass a valid --hub-token")
+    }
+}
+
+impl std::error::Error for HubUnauthorized {}
+
 /// Discovers OAuth and Vault bindings authorized for this run by Loop Hub.
 pub async fn fetch_hub_bindings(
     hub_url: &str,
@@ -423,6 +436,9 @@ pub async fn fetch_hub_bindings_with_vault(
     )
     .await
     .context("Failed to discover Loop Hub bindings")?;
+    if status == 401 {
+        return Err(HubUnauthorized.into());
+    }
     if !(200..300).contains(&status) {
         let server_msg = value
             .get("error")
@@ -600,23 +616,61 @@ pub async fn parse_hub_bindings(
                 } else {
                     None
                 };
-                let Some(secret) = resolved_secret else {
-                    if let Some(vk) = vault_key {
-                        eprintln!(
-                            "[loop wrap] warning: skipping hub vault binding `{safe_service}` (vault key `{}` is not present in local Loop Vault)",
-                            sanitize_terminal_text(vk)
-                        );
-                    } else {
-                        eprintln!(
-                            "[loop wrap] warning: skipping hub vault binding `{safe_service}` (no secret returned by Loop Hub and not found in local Loop Vault)"
-                        );
+                let brokered =
+                    obj.get("brokered").and_then(serde_json::Value::as_bool) == Some(true);
+                match resolved_secret {
+                    Some(secret) => {
+                        let mut binding =
+                            PhantomTokenBinding::new(service, &env_var, secret.as_str(), upstream)?;
+                        binding.hub_connection_id = connection_id.map(str::to_string);
+                        binding
                     }
-                    continue;
-                };
-                let mut binding =
-                    PhantomTokenBinding::new(service, &env_var, secret.as_str(), upstream)?;
-                binding.hub_connection_id = connection_id.map(str::to_string);
-                binding
+                    // Local Vault resolution is preferred; without the secret here, Loop Hub adds
+                    // the credential and sends each request (`POST /api/wrap/forward`).
+                    None if brokered => {
+                        let target = crate::envelope::HubForwardTarget {
+                            hub_url: hub_url.trim().trim_end_matches('/').to_string(),
+                            hub_token: hub_token
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .map(|t| Zeroizing::new(t.to_string())),
+                            connection_id: connection_id.map(str::to_string),
+                            vault_key: if connection_id.is_some() {
+                                None
+                            } else {
+                                vault_key.map(str::to_string)
+                            },
+                        };
+                        match PhantomTokenBinding::new_hub_forward(service, &env_var, upstream, target) {
+                            Ok(binding) => {
+                                eprintln!(
+                                    "[loop wrap] `{safe_service}`: secret is not in the local Loop Vault; Loop Hub adds it to each request"
+                                );
+                                binding
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[loop wrap] warning: skipping hub vault binding `{safe_service}` ({})",
+                                    sanitize_terminal_text(&err.to_string())
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(vk) = vault_key {
+                            eprintln!(
+                                "[loop wrap] warning: skipping hub vault binding `{safe_service}` (vault key `{}` is not present in local Loop Vault)",
+                                sanitize_terminal_text(vk)
+                            );
+                        } else {
+                            eprintln!(
+                                "[loop wrap] warning: skipping hub vault binding `{safe_service}` (no secret returned by Loop Hub and not found in local Loop Vault)"
+                            );
+                        }
+                        continue;
+                    }
+                }
             }
         };
         let header = string(&[
@@ -1836,6 +1890,7 @@ mod tests {
                     "connectionId": "conn_linear_vault",
                     "vaultKey": "CUSTOM_KEY",
                     "authKind": "vault",
+                    "brokered": true,
                     "baseUrl": "https://api.linear.app",
                     "pinnedHosts": ["api.linear.app"],
                     "headerName": "X-Linear-Key",
@@ -1877,6 +1932,17 @@ mod tests {
                     "headerPrefix": "Bearer "
                 },
                 {
+                    "service": "resend",
+                    "connectionId": null,
+                    "vaultKey": "MISSING_RESEND_KEY",
+                    "authKind": "vault",
+                    "brokered": true,
+                    "baseUrl": "https://api.resend.com",
+                    "pinnedHosts": ["api.resend.com"],
+                    "headerName": "Authorization",
+                    "headerPrefix": "Bearer "
+                },
+                {
                     "service": "legacy_oauth",
                     "upstreamBaseUrl": "https://api.legacy.example",
                     "oauthConnectionId": "conn_legacy_1",
@@ -1914,8 +1980,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // Unauthorized vault destinations, widened pinnedHosts, unknown/missing authKind, and
-        // missing vault keys were all skipped; OAuth + authorized local vault + legacy remain.
-        assert_eq!(bindings.len(), 3);
+        // missing vault keys were all skipped; OAuth + authorized local vault + brokered + legacy
+        // remain.
+        assert_eq!(bindings.len(), 4);
+
+        // A brokered binding missing from the local Vault is kept and forwarded through Loop Hub.
+        let resend = bindings.iter().find(|b| b.service == "resend").unwrap();
+        assert!(resend.real_secret.is_empty());
+        let forward = resend.hub_forward.as_ref().unwrap();
+        assert_eq!(forward.vault_key.as_deref(), Some("MISSING_RESEND_KEY"));
+        assert!(forward.connection_id.is_none());
+        assert_eq!(forward.hub_token.as_deref().map(String::as_str), Some("tok-test"));
+        assert!(hosts.contains(&"api.resend.com".to_string()));
         let gh = bindings.iter().find(|b| b.service == "github").unwrap();
         assert_eq!(gh.upstream_base_url, "https://api.github.com");
         assert_eq!(gh.oauth_connection_id.as_deref(), Some("conn_gh_oauth"));
@@ -1935,6 +2011,8 @@ mod tests {
             Some("conn_linear_vault")
         );
         assert_eq!(linear.real_secret, "legacy-synthetic-secret");
+        // Local Vault resolution is preferred over Loop Hub forwarding for brokered bindings.
+        assert!(linear.hub_forward.is_none());
         assert_eq!(linear.inject_header, "X-Linear-Key");
         assert_eq!(linear.inject_prefix, "");
 

@@ -40,6 +40,16 @@ const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub type BoxFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
+/// Caller context the daemon validated for a direct `mcp_call` over `loop.sock`.
+#[derive(Debug, Default)]
+pub struct McpCallContext {
+    /// Canonical existing directory used only as the default `exec` working directory when the
+    /// call gives no `cwd` of its own.
+    pub default_exec_cwd: Option<PathBuf>,
+    /// Verified signed capability limiting this call (enforced like `loop mcp --capability-token`).
+    pub capability: Option<crate::envelope::AutonomousEnvelope>,
+}
+
 /// Hooks provided by the CLI binary so the library daemon can answer
 /// `effective_access` and `mcp_call` directly over `loop.sock` without spawning a subprocess.
 pub trait DaemonBridge: Send + Sync + 'static {
@@ -66,6 +76,7 @@ pub trait DaemonBridge: Send + Sync + 'static {
         _tool: &'a str,
         _arguments: serde_json::Value,
         _operation_id: Option<String>,
+        _context: McpCallContext,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
         Box::pin(async {
             Err(anyhow!(
@@ -1557,6 +1568,48 @@ pub(crate) fn control_receipt(
     ))
 }
 
+/// Verifies an optional `capability_token` from a control-socket request with the daemon's
+/// trusted issuer key (`LOOP_TRUSTED_ISSUER_KEY`). Returns `None` when no token was sent, so
+/// requests without one behave exactly as before.
+pub(crate) fn verify_socket_capability(
+    capability_token: Option<&str>,
+) -> Result<Option<crate::envelope::AutonomousEnvelope>> {
+    let Some(token) = capability_token else {
+        return Ok(None);
+    };
+    let trusted_key = std::env::var(crate::envelope::TRUSTED_ISSUER_KEY_ENV).ok();
+    crate::envelope::verify_socket_capability_token(token, trusted_key.as_deref(), now_unix_secs())
+        .map(Some)
+}
+
+/// Requires an optional socket capability token to allow `target` (and `action`, if any).
+fn authorize_socket_capability(
+    capability_token: Option<&str>,
+    target: &str,
+    action: Option<&str>,
+) -> Result<()> {
+    match verify_socket_capability(capability_token)? {
+        Some(capability) => crate::envelope::enforce_capability_target(&capability, target, action),
+        None => Ok(()),
+    }
+}
+
+async fn write_run_rejection(
+    mut w: tokio::net::unix::OwnedWriteHalf,
+    err: anyhow::Error,
+) -> Result<()> {
+    write_json_line(
+        &mut w,
+        &RunServerMsg::Exit {
+            code: 126,
+            timed_out: false,
+            truncated: false,
+            error: Some(format!("{err:#}")),
+        },
+    )
+    .await
+}
+
 async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result<()> {
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -1575,11 +1628,26 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
             target,
             args,
             envelope_json,
+            capability_token,
         } => {
+            let action = args.first().map(String::as_str);
+            if let Err(err) = authorize_socket_capability(capability_token.as_deref(), &target, action)
+            {
+                return write_run_rejection(w, err).await;
+            }
             return handle_local_run(shared, target, args, None, envelope_json, reader, w, true)
                 .await;
         }
-        DaemonRequest::OpenMcp { target } => {
+        DaemonRequest::OpenMcp {
+            target,
+            capability_token,
+        } => {
+            if let Err(err) =
+                authorize_socket_capability(capability_token.as_deref(), &target, None)
+            {
+                let mut w = w;
+                return write_json_line(&mut w, &DaemonReply::err(format!("{err:#}"))).await;
+            }
             return handle_local_tunnel(
                 shared,
                 target,
@@ -1590,7 +1658,16 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
             )
             .await;
         }
-        DaemonRequest::OpenService { target } => {
+        DaemonRequest::OpenService {
+            target,
+            capability_token,
+        } => {
+            if let Err(err) =
+                authorize_socket_capability(capability_token.as_deref(), &target, None)
+            {
+                let mut w = w;
+                return write_json_line(&mut w, &DaemonReply::err(format!("{err:#}"))).await;
+            }
             return handle_local_tunnel(
                 shared,
                 target,
@@ -1606,7 +1683,13 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
             args,
             pty,
             envelope_json,
+            capability_token,
         } => {
+            if let Err(err) =
+                authorize_socket_capability(capability_token.as_deref(), &target, None)
+            {
+                return write_run_rejection(w, err).await;
+            }
             handle_local_run(shared, target, args, pty, envelope_json, reader, w, false).await?;
             return Ok(());
         }

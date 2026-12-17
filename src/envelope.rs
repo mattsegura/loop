@@ -962,6 +962,73 @@ pub fn verify_capability_token(
         .ok_or_else(|| anyhow!("Capability token has no envelope"))
 }
 
+/// Environment variable holding the pinned Ed25519 issuer key (hex) that `loop mcp` and the
+/// daemon's control socket use to verify signed capability tokens.
+pub const TRUSTED_ISSUER_KEY_ENV: &str = "LOOP_TRUSTED_ISSUER_KEY";
+
+/// Verifies a capability token sent on a control-socket request (`capability_token`). Fails
+/// closed when no trusted issuer key is configured, or the token is malformed, forged, widened,
+/// or expired.
+pub fn verify_socket_capability_token(
+    token: &str,
+    trusted_issuer_key: Option<&str>,
+    now_unix: u64,
+) -> Result<AutonomousEnvelope> {
+    let key = trusted_issuer_key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "Capability token rejected: Loop Core has no trusted issuer key ({TRUSTED_ISSUER_KEY_ENV} is not set)"
+            )
+        })?;
+    verify_capability_token(token, key, now_unix)
+        .map_err(|err| anyhow!("Capability token rejected: {err:#}"))
+}
+
+/// Matches an app, tool, or host against one `network.allowed_hosts` capability pattern
+/// (`*`, exact, or `*.suffix`), case-insensitively.
+pub fn capability_pattern_matches(value: &str, pattern: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    let pattern = pattern.trim().to_ascii_lowercase();
+    if pattern == "*" || value == pattern {
+        return true;
+    }
+    pattern
+        .strip_prefix("*.")
+        .is_some_and(|suffix| value.ends_with(&format!(".{suffix}")))
+}
+
+/// Requires a verified capability to allow a control-socket target (`[computer/]app`) and,
+/// when given, its action (`app__action`), using the same patterns as `loop mcp` tool calls.
+pub fn enforce_capability_target(
+    envelope: &AutonomousEnvelope,
+    target: &str,
+    action: Option<&str>,
+) -> Result<()> {
+    if envelope
+        .expires_at_unix
+        .is_some_and(|expires| now_unix_secs() >= expires)
+    {
+        bail!("Signed capability token has expired");
+    }
+    let app = target.trim();
+    let short_app = app.rsplit('/').next().unwrap_or(app);
+    let tool = match action.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(action) => format!("{app}__{action}"),
+        None => app.to_string(),
+    };
+    let permitted = envelope.network.allowed_hosts.iter().any(|pattern| {
+        capability_pattern_matches(&tool, pattern)
+            || capability_pattern_matches(app, pattern)
+            || capability_pattern_matches(short_app, pattern)
+    });
+    if !permitted {
+        bail!("Signed capability token does not allow \"{tool}\"");
+    }
+    Ok(())
+}
+
 fn canonicalize_json_value(val: Value) -> Value {
     match val {
         Value::Object(map) => {
@@ -1127,6 +1194,31 @@ pub struct PhantomTokenBinding {
     pub oauth_hub_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_expires_at: Option<u64>,
+    #[serde(skip)]
+    pub hub_forward: Option<HubForwardTarget>,
+}
+
+/// Loop Hub forwarding target of a brokered Vault binding (`authKind: "vault"`,
+/// `brokered: true`) whose secret is not in the local Loop Vault: Loop Hub adds the credential
+/// and sends the request (`POST {hub_url}/api/wrap/forward`), so the secret never reaches this
+/// computer. Exactly one of `connection_id` / `vault_key` identifies the binding.
+#[derive(Clone)]
+pub struct HubForwardTarget {
+    pub hub_url: String,
+    pub hub_token: Option<Zeroizing<String>>,
+    pub connection_id: Option<String>,
+    pub vault_key: Option<String>,
+}
+
+impl fmt::Debug for HubForwardTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubForwardTarget")
+            .field("hub_url", &self.hub_url)
+            .field("hub_token", &self.hub_token.as_ref().map(|_| "[REDACTED]"))
+            .field("connection_id", &self.connection_id)
+            .field("vault_key", &self.vault_key)
+            .finish()
+    }
 }
 
 impl Drop for PhantomTokenBinding {
@@ -1160,6 +1252,7 @@ impl fmt::Debug for PhantomTokenBinding {
                 &self.oauth_hub_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("oauth_expires_at", &self.oauth_expires_at)
+            .field("hub_forward", &self.hub_forward)
             .finish()
     }
 }
@@ -1207,6 +1300,34 @@ impl PhantomTokenBinding {
         binding.oauth_connection_id = Some(connection_id);
         binding.oauth_hub_url = Some(hub_url);
         binding.oauth_hub_token = hub_token.filter(|token| !token.trim().is_empty());
+        Ok(binding)
+    }
+
+    /// Creates a brokered Vault binding: the child keeps a phantom token, and the proxy sends each
+    /// pinned request through Loop Hub (`POST /api/wrap/forward`), which adds the credential.
+    pub fn new_hub_forward(
+        service: impl Into<String>,
+        env_var: impl Into<String>,
+        upstream_base_url: impl Into<String>,
+        target: HubForwardTarget,
+    ) -> Result<Self> {
+        let has_connection = target.connection_id.as_deref().is_some_and(|v| !v.trim().is_empty());
+        let has_vault_key = target.vault_key.as_deref().is_some_and(|v| !v.trim().is_empty());
+        if has_connection == has_vault_key {
+            bail!("Brokered Vault binding requires exactly one of connectionId or vaultKey");
+        }
+        if target.hub_url.trim().is_empty() {
+            bail!("Brokered Vault binding requires a Loop Hub URL");
+        }
+        let mut binding = Self::build(
+            service.into(),
+            env_var.into(),
+            String::new(),
+            upstream_base_url.into(),
+            true,
+        )?;
+        binding.hub_connection_id = target.connection_id.clone().filter(|_| has_connection);
+        binding.hub_forward = Some(target);
         Ok(binding)
     }
 
@@ -1265,6 +1386,7 @@ impl PhantomTokenBinding {
             oauth_hub_url: None,
             oauth_hub_token: None,
             oauth_expires_at: None,
+            hub_forward: None,
         })
     }
 
@@ -3606,6 +3728,46 @@ fn is_paid_payment_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn signed_socket_capability(allowed: &[&str], expires_in: u64) -> (String, String) {
+        let pkcs8 = generate_ed25519_pkcs8().unwrap();
+        let mut cap = AutonomousEnvelope::new("cap-socket", "cap-task");
+        cap.expires_at_unix = Some(now_unix_secs() + expires_in);
+        cap.network.allowed_hosts = allowed.iter().map(|s| s.to_string()).collect();
+        cap.sign_envelope(&pkcs8).unwrap();
+        let key = cap.signer_public_key.clone().unwrap();
+        (URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cap).unwrap()), key)
+    }
+
+    #[test]
+    fn socket_capability_token_fails_closed_and_scopes_targets_and_actions() {
+        let now = now_unix_secs();
+        let (token, key) = signed_socket_capability(&["mac/git__status", "notes"], 600);
+
+        // Token present without a configured trusted issuer key: rejected.
+        for missing in [None, Some(""), Some("   ")] {
+            let err = verify_socket_capability_token(&token, missing, now).unwrap_err();
+            assert!(err.to_string().contains("no trusted issuer key"), "{err}");
+        }
+        // Wrong issuer, garbage, and expired tokens: rejected.
+        let (_, other_key) = signed_socket_capability(&["*"], 600);
+        assert!(verify_socket_capability_token(&token, Some(&other_key), now).is_err());
+        assert!(verify_socket_capability_token("not-a-token", Some(&key), now).is_err());
+        let (expired, expired_key) = signed_socket_capability(&["*"], 1);
+        assert!(verify_socket_capability_token(&expired, Some(&expired_key), now + 5).is_err());
+
+        let cap = verify_socket_capability_token(&token, Some(&key), now).unwrap();
+        // Allowed: the exact action, and any action of an app-level grant.
+        enforce_capability_target(&cap, "mac/git", Some("status")).unwrap();
+        enforce_capability_target(&cap, "notes", None).unwrap();
+        enforce_capability_target(&cap, "laptop/notes", Some("read")).unwrap();
+        // Denied: other actions, other apps, and the bare app of an action-only grant.
+        assert!(enforce_capability_target(&cap, "mac/git", Some("push")).is_err());
+        assert!(enforce_capability_target(&cap, "mac/git", None).is_err());
+        assert!(enforce_capability_target(&cap, "shell", None).is_err());
+        let err = enforce_capability_target(&cap, "mac/rm", Some("all")).unwrap_err();
+        assert!(err.to_string().contains("does not allow \"mac/rm__all\""), "{err}");
+    }
 
     #[test]
     fn host_matching_and_subsumption_prevent_widening() {

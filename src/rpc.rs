@@ -50,6 +50,64 @@ fn compute_expires_at(ttl_secs: Option<u64>) -> Result<Option<u64>, String> {
     }
 }
 
+/// Validates the optional `mcp_call` `cwd`: an absolute path to an existing directory, returned
+/// canonicalized so symlinks cannot redirect it later.
+fn validate_mcp_call_cwd(raw: &str) -> anyhow::Result<std::path::PathBuf> {
+    let path = Path::new(raw);
+    anyhow::ensure!(
+        !raw.contains('\0') && path.is_absolute(),
+        "cwd must be an absolute path to an existing directory"
+    );
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|_| anyhow!("cwd must be an absolute path to an existing directory"))?;
+    anyhow::ensure!(
+        canonical.is_dir(),
+        "cwd must be an absolute path to an existing directory"
+    );
+    Ok(canonical)
+}
+
+/// Resolves a computer name or ID to a stable identity: `Some("self")` for this computer, the
+/// endpoint ID for a known peer, or `None` when unknown.
+fn computer_identity(st: &crate::state::NodeState, my_ep: &str, query: &str) -> Option<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    if q == "local"
+        || q == "self"
+        || q == st.name.to_lowercase()
+        || q == short_device_id(my_ep).to_lowercase()
+        || q == my_ep.to_lowercase()
+    {
+        return Some("self".into());
+    }
+    st.find_peer_id(query).ok()
+}
+
+/// The optional `mcp_call` `peer` is validated only, never used to route: an unknown peer is
+/// ignored, and a known peer must match the computer prefix of the call's target, if any.
+fn mcp_call_peer_mismatch(
+    st: &crate::state::NodeState,
+    my_ep: &str,
+    peer: &str,
+    arguments: &serde_json::Value,
+) -> Option<String> {
+    let expected = computer_identity(st, my_ep, peer)?;
+    let target = ["target", "tool"]
+        .iter()
+        .find_map(|key| arguments.get(*key).and_then(serde_json::Value::as_str))?;
+    let (prefix, _) = target.trim().split_once('/')?;
+    let actual = computer_identity(st, my_ep, prefix)?;
+    (actual != expected).then(|| {
+        format!(
+            "peer \"{}\" does not match target \"{}\"",
+            crate::proxy::sanitize_terminal_text(peer),
+            crate::proxy::sanitize_terminal_text(target)
+        )
+    })
+}
+
 pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -> DaemonReply {
     match req {
         DaemonRequest::Network { action } => match crate::network::handle(&shared, action).await {
@@ -1117,7 +1175,33 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             tool,
             arguments,
             operation_id,
+            peer,
+            cwd,
+            capability_token,
         } => {
+            let capability =
+                match crate::daemon::verify_socket_capability(capability_token.as_deref()) {
+                    Ok(capability) => capability,
+                    Err(err) => return DaemonReply::err(format!("{err:#}")),
+                };
+            let default_exec_cwd = match cwd.as_deref().map(validate_mcp_call_cwd).transpose() {
+                Ok(dir) => dir,
+                Err(err) => return DaemonReply::err(format!("{err:#}")),
+            };
+            if let Some(peer) = peer.as_deref() {
+                let my_ep = shared.transport.endpoint_id();
+                let mismatch = shared
+                    .store
+                    .read(|st| mcp_call_peer_mismatch(st, &my_ep, peer, &arguments))
+                    .await;
+                if let Some(err) = mismatch {
+                    return DaemonReply::err(err);
+                }
+            }
+            let context = crate::daemon::McpCallContext {
+                default_exec_cwd,
+                capability,
+            };
             let agent_name = agent
                 .as_deref()
                 .map(str::trim)
@@ -1136,6 +1220,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                     &tool,
                     args,
                     operation_id,
+                    context,
                 )
                 .await
             {
@@ -1172,5 +1257,59 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
         | DaemonRequest::OpenService { .. }
         | DaemonRequest::Run { .. }
         | DaemonRequest::Tunnel { .. } => DaemonReply::err("Loop could not send this request"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_call_cwd_must_be_an_absolute_existing_directory() {
+        let dir = std::env::temp_dir().join(format!("loop-rpc-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        let ok = validate_mcp_call_cwd(dir.to_str().unwrap()).unwrap();
+        assert_eq!(ok, std::fs::canonicalize(&dir).unwrap());
+        for bad in [
+            "relative/dir".to_string(),
+            "".to_string(),
+            dir.join("missing").to_string_lossy().into_owned(),
+            file.to_string_lossy().into_owned(),
+        ] {
+            let err = validate_mcp_call_cwd(&bad).unwrap_err();
+            assert!(err.to_string().contains("absolute path to an existing directory"), "{bad}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_call_peer_is_validated_against_target_prefix_only() {
+        let my_ep = "a".repeat(64);
+        let laptop_ep = "b".repeat(64);
+        let st: crate::state::NodeState = serde_json::from_value(json!({
+            "version": crate::state::STATE_VERSION,
+            "name": "mac",
+            "peers": {
+                laptop_ep.clone(): {"endpointId": laptop_ep, "name": "laptop", "status": "allowed", "outbound": true, "updatedAt": 1}
+            }
+        }))
+        .unwrap();
+        let run = |target: &str| json!({"target": target});
+
+        // Known peer that matches (by name or ID) the target's computer: accepted.
+        assert!(mcp_call_peer_mismatch(&st, &my_ep, "laptop", &run("laptop/git")).is_none());
+        assert!(mcp_call_peer_mismatch(&st, &my_ep, &laptop_ep, &run("laptop/git")).is_none());
+        assert!(mcp_call_peer_mismatch(&st, &my_ep, "mac", &json!({"tool": "self/git__status"})).is_none());
+        // Known peer naming a different computer than the target: rejected.
+        let err = mcp_call_peer_mismatch(&st, &my_ep, "laptop", &run("mac/git")).unwrap();
+        assert!(err.contains("does not match target"), "{err}");
+        assert!(mcp_call_peer_mismatch(&st, &my_ep, "mac", &json!({"tool": "laptop/git__push"})).is_some());
+        // Unknown peer is ignored; targets without a computer prefix are never re-routed.
+        assert!(mcp_call_peer_mismatch(&st, &my_ep, "ghost", &run("mac/git")).is_none());
+        assert!(mcp_call_peer_mismatch(&st, &my_ep, "laptop", &run("git")).is_none());
     }
 }
