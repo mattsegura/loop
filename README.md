@@ -14,6 +14,8 @@ Loop connects your agents to your apps and your computers. You choose what each 
   <img src="assets/readme/hero.png" width="100%" alt="Your agents, on every computer. Loop links your computers, even when they are far apart. A map shows Loop linking three computers: laptop runs the Claude and Codex agents, studio shares only git, ollama and files, and gpu-box is offline until it starts Loop again." />
 </p>
 
+> **Just want to connect your AI apps?** Visit **[useloop.sh](https://useloop.sh)** to connect ChatGPT, Claude, Gemini, or Cursor with one click — no terminal needed. Below is **Loop Core**, the standalone Rust CLI and P2P daemon if you want to run it on your own computers.
+
 Share what is already on your computers with your agents: programs that you run in a terminal, MCP apps that run as programs, and services on your computer. It works even when your computers are far apart, over an encrypted link built on [`iroh`](https://iroh.computer). Loop is one standalone program written in Rust. It does not need Node.js.
 
 Your unrestricted agents can use a paired computer before you add any apps. For example, ask ChatGPT to find a PDF in Downloads and open it in Preview on your Mac. Add commands, services and other apps once to make their actions available across your Loop.
@@ -113,21 +115,6 @@ loop agents allow untrusted
 
 </details>
 
-## Try v6 on staging
-
-The staging installer puts `loop-staging` in `~/.local/bin` and keeps its files under `~/.local/share/loop-staging/data`. Use a test account and sample apps. You do not need to add a real computer to your account.
-
-```sh
-curl -fsSL https://staging.useloop.sh/install | sh
-loop-staging login
-loop-staging network status
-loop-staging add greeting --no-args -- /bin/echo hello
-```
-
-On the first computer, approve adding it and wait for your network to appear. On a second computer, install again and sign in to the same staging account. Once both are added, `loop-staging list` and `loop-staging use greeting` work there. The computer that owns the network must be on when you add a new computer. If your account does not support adding computers, or you say no, use the invite code steps below.
-
-Connect an agent in the cloud to `https://staging.useloop.sh/mcp` with that test account. Look for this computer, then call `find_actions` and `run_action`. Each computer shares only its own supported apps. Use `loop-staging agents add hosted --only greeting --replace` to limit what the cloud can use on this computer, or `loop-staging agents revoke hosted` to block it. Signing out stops the link. Use `network remove` on the owner’s computer to take a trusted computer out of your network.
-
 ## Connect your computers
 
 <p align="center">
@@ -191,7 +178,9 @@ Remove local items with `loop remove <name>`.
 
 ## What `loop mcp` gives your agent
 
-`loop mcp [--agent <name>]` exposes the apps you explicitly added to Loop (excluding raw `shell`). To limit hosted agents on this computer, run `loop agents add hosted --only git:status --replace`, or `loop agents revoke hosted` to stop access.
+When connected to hosted Loop (`https://useloop.sh/mcp`), the default `code_first` mode exposes two tools: `loop__resolve` and `loop__exec`.
+
+When running `loop mcp [--agent <name>]` locally, it exposes the apps you explicitly added to Loop (excluding raw `shell`) through three tools:
 
 | Name | What it does |
 | --- | --- |
@@ -199,7 +188,7 @@ Remove local items with `loop remove <name>`.
 | `loop__inspect` | Inspect a computer, app or action and its inputs. |
 | `loop__run` | Run an action on an app, run a command, or send an HTTP request to a service on a computer. |
 
-Older builds may advertise `status`, `find_apps`, `get_app` and `run`. Check the active server's action list.
+To limit hosted agents on this computer, run `loop agents add hosted --only git:status --replace`, or `loop agents revoke hosted` to stop access. Older builds may advertise `status`, `find_apps`, `get_app` and `run`. Check the active server's action list.
 
 ### Continue work with another agent
 
@@ -294,6 +283,24 @@ loop --json inspect studio/git
 loop --json use --dry-run studio/git -- status
 loop --json use --no-input --timeout 30 --operation-id job-42 studio/git -- status
 ```
+
+<details>
+<summary>Try v6 on staging</summary>
+
+The staging installer puts `loop-staging` in `~/.local/bin` and keeps its files under `~/.local/share/loop-staging/data`. Use a test account and sample apps. You do not need to add a real computer to your account.
+
+```sh
+curl -fsSL https://staging.useloop.sh/install | sh
+loop-staging login
+loop-staging network status
+loop-staging add greeting --no-args -- /bin/echo hello
+```
+
+On the first computer, approve adding it and wait for your network to appear. On a second computer, install again and sign in to the same staging account. Once both are added, `loop-staging list` and `loop-staging use greeting` work there. The computer that owns the network must be on when you add a new computer. If your account does not support adding computers, or you say no, use the invite code steps in "Connect your computers" above.
+
+Connect an agent in the cloud to `https://staging.useloop.sh/mcp` with that test account. Look for this computer, then call `find_actions` and `run_action`. Each computer shares only its own supported apps. Use `loop-staging agents add hosted --only greeting --replace` to limit what the cloud can use on this computer, or `loop-staging agents revoke hosted` to block it. Signing out stops the link. Use `network remove` on the owner’s computer to take a trusted computer out of your network.
+
+</details>
 
 ## License
 
