@@ -313,6 +313,17 @@ fn projects(dir: &Path) -> Result<Value> {
     )
 }
 
+struct WorkLock(std::fs::File);
+
+// A concurrent fork can temporarily inherit a copy of the open file
+// description until exec. Release the lock explicitly so subsequent calls
+// do not wait for (or fail on) that unrelated descriptor to close.
+impl Drop for WorkLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub fn execute(root: &Path, agent: &str, mut input: Value) -> Result<Value> {
     ensure!(
         serde_json::to_vec(&input)?.len() <= MAX_INPUT,
@@ -341,6 +352,7 @@ pub fn execute(root: &Path, agent: &str, mut input: Value) -> Result<Value> {
     let lock = open_private_append(&dir.join(format!("{key}.lock")))?;
     lock.try_lock()
         .context("Work store busy. Retry the read shortly.")?;
+    let _lock = WorkLock(lock);
     let path = dir.join(format!("{key}.json"));
     let mut db = load(&path)?.unwrap_or_else(|| Project {
         project: id.to_owned(),
