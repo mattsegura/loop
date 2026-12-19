@@ -2371,6 +2371,83 @@ fn extract_usage_from_json(val: &Value) -> Option<LlmTokenUsage> {
     })
 }
 
+/// Extracts the model identifier from OpenAI, Anthropic, or Gemini JSON/SSE responses.
+pub fn extract_llm_model(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let model_of = |val: &Value| -> Option<String> {
+        val.get("model")
+            .or_else(|| val.get("modelVersion"))
+            .or_else(|| val.get("message").and_then(|m| m.get("model")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    if trimmed.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            return model_of(&val);
+        }
+    }
+    for line in text.lines() {
+        let Some(data) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" || !payload.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(payload) {
+            if let Some(m) = model_of(&val) {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+/// Conservative estimated LLM cost in nanodollars (`$1.00 = 1_000_000_000`, `1 cent = 10_000_000`).
+/// Used for budget metering when an upstream LLM API reports token counts without a dollar cost.
+pub fn estimate_llm_cost_nusd(usage: LlmTokenUsage, model: Option<&str>) -> u128 {
+    // Rates are USD cents per 1M tokens (x10 = nanodollars per token).
+    let m = model.unwrap_or("").to_ascii_lowercase();
+    let (in_cents_per_1m, out_cents_per_1m): (u128, u128) = if m.contains("opus") {
+        (1500, 7500)
+    } else if m.contains("sonnet") {
+        (300, 1500)
+    } else if m.contains("haiku") {
+        (100, 500)
+    } else if m.contains("gpt-4o-mini") || m.contains("flash-lite") {
+        (15, 60)
+    } else if m.contains("flash") {
+        (30, 250)
+    } else if m.contains("o3-mini") || m.contains("o4-mini") {
+        (110, 440)
+    } else if m.contains("o1") || m.contains("o3") {
+        (1500, 6000)
+    } else if m.contains("gpt-4o") || m.contains("gpt-4.1") {
+        (250, 1000)
+    } else if m.contains("gemini") {
+        (125, 1000)
+    } else {
+        // Conservative fallback (Sonnet-tier) so unknown models never meter as $0.
+        (300, 1500)
+    };
+    let input = usage.input_tokens as u128;
+    let output = usage.output_tokens as u128;
+    let (in_toks, out_toks) = if input == 0 && output == 0 && usage.total_tokens > 0 {
+        (usage.total_tokens as u128, 0)
+    } else {
+        (input, output)
+    };
+    in_toks
+        .saturating_mul(in_cents_per_1m.saturating_mul(10))
+        .saturating_add(out_toks.saturating_mul(out_cents_per_1m.saturating_mul(10)))
+}
+
 /// Reason a circuit breaker tripped.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2583,6 +2660,7 @@ struct RuntimeState {
     consecutive_4xx_repeats: u32,
     exfiltration_attempts: u32,
     spent_cents: u64,
+    llm_cost_remainder_nusd: u128,
     llm_input_tokens: u64,
     llm_output_tokens: u64,
     tripped: Option<BreakerTrip>,
@@ -2714,6 +2792,7 @@ impl EnvelopeRuntime {
                 consecutive_4xx_repeats: 0,
                 exfiltration_attempts: 0,
                 spent_cents: initial_spent,
+                llm_cost_remainder_nusd: 0,
                 llm_input_tokens: 0,
                 llm_output_tokens: 0,
                 tripped: None,
@@ -2886,6 +2965,40 @@ impl EnvelopeRuntime {
         st.llm_output_tokens = st.llm_output_tokens.saturating_add(usage.output_tokens);
         if estimated_cost_cents > 0 {
             st.spent_cents = st.spent_cents.saturating_add(estimated_cost_cents);
+        }
+    }
+
+    /// Records LLM token usage with conservative nanodollar cost accumulation so sub-cent calls
+    /// roll over accurately into `spent_cents` instead of rounding down to zero forever.
+    pub fn record_llm_usage_with_model(&self, usage: LlmTokenUsage, model: Option<&str>) {
+        const NUSD_PER_CENT: u128 = 10_000_000;
+        let cost_nusd = estimate_llm_cost_nusd(usage, model);
+        let mut should_trip = false;
+        let mut spent_now = 0u64;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.llm_input_tokens = st.llm_input_tokens.saturating_add(usage.input_tokens);
+            st.llm_output_tokens = st.llm_output_tokens.saturating_add(usage.output_tokens);
+            let total_nusd = st.llm_cost_remainder_nusd.saturating_add(cost_nusd);
+            let added_cents = (total_nusd / NUSD_PER_CENT).min(u64::MAX as u128) as u64;
+            st.llm_cost_remainder_nusd = total_nusd % NUSD_PER_CENT;
+            if added_cents > 0 {
+                st.spent_cents = st.spent_cents.saturating_add(added_cents);
+            }
+            let max_budget = self.envelope.capital.max_budget_cents;
+            if max_budget > 0 && st.spent_cents >= max_budget && st.tripped.is_none() {
+                spent_now = st.spent_cents;
+                st.tripped = Some(BreakerTrip::Manual {
+                    reason: format!(
+                        "Estimated LLM spend ({spent_now}c) reached max_budget_cents ({max_budget}c)"
+                    ),
+                });
+                should_trip = true;
+            }
+        }
+        if should_trip {
+            let _ = spent_now;
+            self.breaker_notify.notify_waiters();
         }
     }
 

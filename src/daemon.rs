@@ -36,6 +36,66 @@ use crate::transport::{
 use crate::whitelist::{action_match, peer_action_policy, validate_pipe_invocation, ActionPolicy};
 
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const LOG_SUPPRESS_WINDOW: Duration = Duration::from_secs(60);
+const MAX_LOG_LIMITER_KEYS: usize = 256;
+
+#[derive(Default)]
+struct LogRateLimiter {
+    entries: std::collections::HashMap<String, (std::time::Instant, u64)>,
+}
+
+fn log_rate_limited(limiter: &std::sync::Mutex<LogRateLimiter>, key: &str, message: &str) {
+    let now = std::time::Instant::now();
+    let mut guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((last_logged, suppressed)) = guard.entries.get_mut(key) {
+        if now.duration_since(*last_logged) < LOG_SUPPRESS_WINDOW {
+            *suppressed = suppressed.saturating_add(1);
+            return;
+        }
+        let count = *suppressed;
+        *last_logged = now;
+        *suppressed = 0;
+        drop(guard);
+        if count > 0 {
+            eprintln!("[loop] {message} (suppressed {count} repeats in last 60s)");
+        } else {
+            eprintln!("[loop] {message}");
+        }
+        return;
+    }
+    if guard.entries.len() >= MAX_LOG_LIMITER_KEYS {
+        guard
+            .entries
+            .retain(|_, (last, _)| now.duration_since(*last) < LOG_SUPPRESS_WINDOW);
+        if guard.entries.len() >= MAX_LOG_LIMITER_KEYS {
+            if let Some(oldest) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (last, _))| *last)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest);
+            }
+        }
+    }
+    guard.entries.insert(key.to_string(), (now, 0));
+    drop(guard);
+    eprintln!("[loop] {message}");
+}
+
+fn is_benign_disconnect(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NotConnected
+            )
+        })
+    })
+}
 
 pub type BoxFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -229,24 +289,44 @@ pub async fn run_daemon_with_bridge(
     // Accept incoming P2P QUIC connections with bounded concurrency.
     let accept_shared = shared.clone();
     let mut accept_shutdown = shared.shutdown_tx.subscribe();
+    let accept_log_limiter = Arc::new(std::sync::Mutex::new(LogRateLimiter::default()));
     let accept_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = accept_shutdown.changed() => break,
                 incoming = accept_shared.transport.endpoint().accept() => {
                     let Some(inc) = incoming else { break };
+                    let remote_addr = format!("{:?}", inc.remote_addr());
                     let Some(handshake_permit) = accept_shared.transport.try_acquire_handshake() else {
-                        eprintln!("[loop] rejecting inbound QUIC connection (handshake cap reached)");
+                        log_rate_limited(
+                            &accept_log_limiter,
+                            "handshake_cap",
+                            &format!("rejecting inbound QUIC connection from={remote_addr} (handshake cap reached)"),
+                        );
                         continue;
                     };
                     let s = accept_shared.clone();
+                    let limiter = accept_log_limiter.clone();
                     tokio::spawn(async move {
                         let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, inc).await;
                         drop(handshake_permit);
                         match accepted {
                             Ok(Ok(conn)) => handle_peer_conn(s, conn, false).await,
-                            Ok(Err(err)) => eprintln!("[loop] incoming QUIC accept error: {err:#}"),
-                            Err(_) => eprintln!("[loop] incoming QUIC handshake timed out"),
+                            Ok(Err(err)) => {
+                                let msg = format!("{err:#}");
+                                log_rate_limited(
+                                    &limiter,
+                                    &format!("accept:{remote_addr}:{msg}"),
+                                    &format!("incoming QUIC accept error from={remote_addr}: {msg}"),
+                                );
+                            }
+                            Err(_) => {
+                                log_rate_limited(
+                                    &limiter,
+                                    &format!("timeout:{remote_addr}"),
+                                    &format!("incoming QUIC handshake timed out from={remote_addr}"),
+                                );
+                            }
                         }
                     });
                 }
@@ -277,7 +357,9 @@ pub async fn run_daemon_with_bridge(
                     let s = shared.clone();
                     tokio::spawn(async move {
                         if let Err(err) = handle_local_client(s, stream).await {
-                            eprintln!("[loop] local client error: {err:#}");
+                            if !is_benign_disconnect(&err) {
+                                eprintln!("[loop] local client error: {err:#}");
+                            }
                         }
                     });
                 }

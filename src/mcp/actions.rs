@@ -1171,8 +1171,9 @@ async fn dispatch(
             .await;
             match &res {
                 Ok(v) if v["ok"] != false => audit_ctx.record(Some(action_name), "allowed", None),
-                Ok(_) => {
-                    audit_ctx.record(Some(action_name), "error", Some("App returned an error."))
+                Ok(v) => {
+                    let detail = error_detail(v, "App returned an error.");
+                    audit_ctx.record(Some(action_name), "error", Some(&detail));
                 }
                 Err(e) => audit_ctx.record(Some(action_name), "error", Some(&e.to_string())),
             }
@@ -1264,11 +1265,10 @@ async fn dispatch(
         let res = run_on(connect_daemon(dir).await?, route, argv, t.kind == "cmd").await;
         match &res {
             Ok(v) if v["ok"] != false => audit_ctx.record(cmd_action.as_deref(), "allowed", None),
-            Ok(_) => audit_ctx.record(
-                cmd_action.as_deref(),
-                "error",
-                Some("Command exited with error."),
-            ),
+            Ok(v) => {
+                let detail = error_detail(v, "Command exited with error.");
+                audit_ctx.record(cmd_action.as_deref(), "error", Some(&detail));
+            }
             Err(e) => audit_ctx.record(cmd_action.as_deref(), "error", Some(&e.to_string())),
         }
         return super::dispatched(res);
@@ -1326,7 +1326,10 @@ async fn dispatch(
         .await;
         match &res {
             Ok(v) if v["ok"] != false => audit_ctx.record(Some(action_name), "allowed", None),
-            Ok(_) => audit_ctx.record(Some(action_name), "error", Some("App returned an error.")),
+            Ok(v) => {
+                let detail = error_detail(v, "App returned an error.");
+                audit_ctx.record(Some(action_name), "error", Some(&detail));
+            }
             Err(e) => audit_ctx.record(Some(action_name), "error", Some(&e.to_string())),
         }
         return super::dispatched(res);
@@ -1386,10 +1389,79 @@ async fn dispatch(
     let res = run_on(connect_daemon(dir).await?, route, argv, t.kind == "cmd").await;
     match &res {
         Ok(v) if v["ok"] != false => audit_ctx.record(cmd_action.as_deref(), "allowed", None),
-        Ok(_) => audit_ctx.record(cmd_action.as_deref(), "error", Some("Command exited with error.")),
+        Ok(v) => {
+            let detail = error_detail(v, "Command exited with error.");
+            audit_ctx.record(cmd_action.as_deref(), "error", Some(&detail));
+        }
         Err(e) => audit_ctx.record(cmd_action.as_deref(), "error", Some(&e.to_string())),
     }
     super::dispatched(res)
+}
+
+/// Builds a concise, secret-redacted diagnostic string for `activity.jsonl` error entries.
+fn error_detail(res: &Value, fallback: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if res["timedOut"] == true {
+        parts.push("timed out".to_string());
+    } else if let Some(code) = res["exitCode"].as_i64() {
+        if code != 0 {
+            parts.push(format!("exit {code}"));
+        }
+    }
+    let raw_msg = res["error"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| res["stderr"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            res["content"]
+                .as_array()
+                .and_then(|arr| arr.iter().find_map(|item| item["text"].as_str()))
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| res["stdout"].as_str().filter(|s| !s.trim().is_empty()));
+    if let Some(msg) = raw_msg {
+        if let Some(first_line) = msg.lines().map(str::trim).find(|l| !l.is_empty()) {
+            let redacted = redact_activity_snippet(first_line);
+            if !redacted.is_empty() {
+                parts.push(redacted);
+            }
+        }
+    }
+    if parts.is_empty() {
+        fallback.to_string()
+    } else {
+        parts.join(": ").chars().take(200).collect()
+    }
+}
+
+fn redact_activity_snippet(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(200));
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let lower = word.to_ascii_lowercase();
+        let looks_secret = lower.starts_with("sk-")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("gho_")
+            || lower.starts_with("xox")
+            || lower.starts_with("aiza")
+            || lower.starts_with("loop1_")
+            || lower.starts_with("loopnet1_")
+            || lower.starts_with("rk_live_")
+            || lower.starts_with("sk_live_")
+            || (word.len() >= 24
+                && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'));
+        if looks_secret {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(word);
+        }
+        if out.len() >= 180 {
+            break;
+        }
+    }
+    out
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {

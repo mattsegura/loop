@@ -27,9 +27,9 @@ use tokio_rustls::TlsConnector;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::envelope::{
-    extract_llm_token_usage, is_loopback_host, normalize_host, normalize_request_target,
-    normalize_unix_timestamp_secs, parse_authority_host_port, parse_http_url,
-    parse_nonstandard_ipv4, Decision, EnvelopeRuntime, ParsedHttpUrl,
+    extract_llm_model, extract_llm_token_usage, is_loopback_host, normalize_host,
+    normalize_request_target, normalize_unix_timestamp_secs, parse_authority_host_port,
+    parse_http_url, parse_nonstandard_ipv4, Decision, EnvelopeRuntime, ParsedHttpUrl,
 };
 
 /// Strips ANSI terminal escape sequences (CSI, OSC, 2-byte ESC, 8-bit C1) and all remaining
@@ -2438,7 +2438,8 @@ async fn forward_http_request(
 
     if meter_llm_usage || is_json {
         if let Some(usage) = extract_llm_token_usage(&redacted_body) {
-            state.runtime.record_llm_usage(usage, 0);
+            let model = extract_llm_model(&redacted_body);
+            state.runtime.record_llm_usage_with_model(usage, model.as_deref());
         }
     }
 
@@ -2665,7 +2666,8 @@ async fn stream_redacted_response<S: AsyncRead + Unpin>(
 
     if meter_usage && !usage_capture.is_empty() {
         if let Some(usage) = extract_llm_token_usage(&usage_capture) {
-            runtime.record_llm_usage(usage, 0);
+            let model = extract_llm_model(&usage_capture);
+            runtime.record_llm_usage_with_model(usage, model.as_deref());
         }
     }
 

@@ -577,45 +577,80 @@ pub async fn bridge_pipe_child<R, W>(
     let leftover = a_reader.buffer().to_vec();
     let mut a_read = a_reader.into_inner();
 
-    let mut a2b = tokio::spawn(async move {
+    let a2b = tokio::spawn(async move {
         if !leftover.is_empty() && stdin.write_all(&leftover).await.is_err() {
             return;
         }
         let _ = tokio::io::copy(&mut a_read, &mut stdin).await;
         let _ = stdin.shutdown().await;
     });
-    let mut b2a = tokio::spawn(async move {
+    let b2a = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut stdout, &mut a_write).await;
         let _ = a_write.shutdown().await;
     });
 
-    tokio::select! {
-        _ = async { let _ = tokio::join!(&mut a2b, &mut b2a); } => {
-            if tokio::time::timeout(Duration::from_millis(200), child.wait())
-                .await
-                .is_ok()
-            {
+    supervise_pipe_bridge(a2b, b2a, &mut child, &mut cancel_rx, &mut pg_guard).await;
+}
+
+/// Supervises bidirectional pipe tasks alongside child exit and peer cancellation.
+/// Tracks completion flags explicitly so a finished `JoinHandle` is never polled twice.
+async fn supervise_pipe_bridge(
+    mut a2b: tokio::task::JoinHandle<()>,
+    mut b2a: tokio::task::JoinHandle<()>,
+    child: &mut tokio::process::Child,
+    cancel_rx: &mut watch::Receiver<bool>,
+    pg_guard: &mut ProcessGroupGuard,
+) {
+    let mut a2b_done = false;
+    let mut b2a_done = false;
+    let mut exited_early = false;
+
+    while !(a2b_done && b2a_done) {
+        tokio::select! {
+            _ = &mut a2b, if !a2b_done => {
+                a2b_done = true;
+            }
+            _ = &mut b2a, if !b2a_done => {
+                b2a_done = true;
+            }
+            _ = child.wait() => {
+                exited_early = true;
+                if !a2b_done {
+                    a2b.abort();
+                }
+                if !b2a_done
+                    && tokio::time::timeout(Duration::from_millis(200), &mut b2a)
+                        .await
+                        .is_err()
+                {
+                    b2a.abort();
+                }
                 pg_guard.disarm();
+                break;
+            }
+            _ = wait_cancelled(cancel_rx) => {
+                exited_early = true;
+                if !a2b_done {
+                    a2b.abort();
+                }
+                if !b2a_done {
+                    b2a.abort();
+                }
+                kill_process_group(child.id());
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+                pg_guard.disarm();
+                break;
             }
         }
-        _ = child.wait() => {
-            a2b.abort();
-            if tokio::time::timeout(Duration::from_millis(200), &mut b2a)
-                .await
-                .is_err()
-            {
-                b2a.abort();
-            }
-            pg_guard.disarm();
-        }
-        _ = wait_cancelled(&mut cancel_rx) => {
-            a2b.abort();
-            b2a.abort();
-            kill_process_group(child.id());
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-            pg_guard.disarm();
-        }
+    }
+
+    if !exited_early
+        && tokio::time::timeout(Duration::from_millis(200), child.wait())
+            .await
+            .is_ok()
+    {
+        pg_guard.disarm();
     }
 }
 
@@ -655,7 +690,7 @@ pub async fn bridge_mcp_pipe_child<R, W>(
     let policy_for_a2b = policy.clone();
     let audit_for_a2b = audit;
 
-    let mut a2b = tokio::spawn(async move {
+    let a2b = tokio::spawn(async move {
         let send_err = |writer: &Arc<Mutex<W>>, id: &serde_json::Value, code: i32, msg: &str| {
             let writer = writer.clone();
             let reply = serde_json::json!({
@@ -774,7 +809,7 @@ pub async fn bridge_mcp_pipe_child<R, W>(
     let write_for_b2a = a_write_shared.clone();
     let list_ids_for_b2a = tools_list_ids.clone();
 
-    let mut b2a = tokio::spawn(async move {
+    let b2a = tokio::spawn(async move {
         let mut child_reader = BufReader::new(stdout);
         while let Ok(Some(mut msg)) =
             read_json_line_capped::<_, serde_json::Value>(&mut child_reader, MAX_MCP_FRAME_BYTES)
@@ -812,34 +847,7 @@ pub async fn bridge_mcp_pipe_child<R, W>(
         let _ = w.shutdown().await;
     });
 
-    tokio::select! {
-        _ = async { let _ = tokio::join!(&mut a2b, &mut b2a); } => {
-            if tokio::time::timeout(Duration::from_millis(200), child.wait())
-                .await
-                .is_ok()
-            {
-                pg_guard.disarm();
-            }
-        }
-        _ = child.wait() => {
-            a2b.abort();
-            if tokio::time::timeout(Duration::from_millis(200), &mut b2a)
-                .await
-                .is_err()
-            {
-                b2a.abort();
-            }
-            pg_guard.disarm();
-        }
-        _ = wait_cancelled(&mut cancel_rx) => {
-            a2b.abort();
-            b2a.abort();
-            kill_process_group(child.id());
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-            pg_guard.disarm();
-        }
-    }
+    supervise_pipe_bridge(a2b, b2a, &mut child, &mut cancel_rx, &mut pg_guard).await;
 }
 
 #[cfg(all(test, unix))]

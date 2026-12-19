@@ -389,8 +389,11 @@ impl Link {
         Value::Object(out)
     }
     async fn dispatch(&self, c: &Value) -> std::result::Result<Value, DispatchError> {
-        let call_id = c["callId"].as_str().ok_or(DispatchError::Ambiguous)?;
-        let (conn_id, tool_name) = check_envelope(c, &self.pair).map_err(|_| DispatchError::Ambiguous)?;
+        let call_id = c["callId"]
+            .as_str()
+            .ok_or_else(|| DispatchError::Ambiguous("missing callId in relay request".into()))?;
+        let (conn_id, tool_name) = check_envelope(c, &self.pair)
+            .map_err(|e| DispatchError::Ambiguous(format!("invalid call envelope: {e}")))?;
         let args = &c["arguments"];
 
         if conn_id == CONNECTION {
@@ -409,9 +412,16 @@ impl Link {
             let start = self
                 .request("/api/connect/relay/start", Some(json!({"callId":call_id})))
                 .await
-                .map_err(|_| DispatchError::Ambiguous)?;
+                .map_err(|e| DispatchError::Ambiguous(format!("could not confirm start with cloud: {e}")))?;
             if start["ok"] != true || !self.active() {
-                return Err(DispatchError::Ambiguous);
+                return Err(DispatchError::Ambiguous(if !self.active() {
+                    "device disconnected before start confirmation".into()
+                } else {
+                    start["error"]
+                        .as_str()
+                        .map(|s| format!("cloud rejected start confirmation: {s}"))
+                        .unwrap_or_else(|| "cloud rejected start confirmation".into())
+                }));
             }
             let result = if shared {
                 run_work_action(&self.root, tool_name, args).await
@@ -420,7 +430,9 @@ impl Link {
                 mcp::call(&self.root, "hosted", &params).await
             }.map_err(|e| DispatchError::PostRun(e.to_string()))?;
             if !self.active() {
-                return Err(DispatchError::Ambiguous);
+                return Err(DispatchError::Ambiguous(
+                    "device disconnected after running the computer action".into(),
+                ));
             }
             return format_computer_tool_result(tool_name, result)
                 .map_err(|e| DispatchError::PostRun(e.to_string()));
@@ -444,16 +456,25 @@ impl Link {
         let start = self
             .request("/api/connect/relay/start", Some(json!({"callId":call_id})))
             .await
-            .map_err(|_| DispatchError::Ambiguous)?;
+            .map_err(|e| DispatchError::Ambiguous(format!("could not confirm start with cloud: {e}")))?;
         if start["ok"] != true || !self.active() {
-            return Err(DispatchError::Ambiguous);
+            return Err(DispatchError::Ambiguous(if !self.active() {
+                "device disconnected before start confirmation".into()
+            } else {
+                start["error"]
+                    .as_str()
+                    .map(|s| format!("cloud rejected start confirmation: {s}"))
+                    .unwrap_or_else(|| "cloud rejected start confirmation".into())
+            }));
         }
         let params = json!({"name":"run","arguments":run_args});
         let result = mcp::call(&self.root, "hosted", &params)
             .await
-            .map_err(|_| DispatchError::Ambiguous)?;
+            .map_err(|e| DispatchError::Ambiguous(format!("local dispatch failed: {e}")))?;
         if !self.active() {
-            return Err(DispatchError::Ambiguous);
+            return Err(DispatchError::Ambiguous(
+                "device disconnected after running the action".into(),
+            ));
         }
         format_hosted_tool_result(&app, result).map_err(|e| DispatchError::PostRun(e.to_string()))
     }
@@ -545,9 +566,9 @@ impl Link {
                     Err(DispatchError::BeforeStart(msg)) | Err(DispatchError::PostRun(msg)) => {
                         json!({"callId": call_id, "error": msg})
                     }
-                    Err(DispatchError::Ambiguous) => json!({
+                    Err(DispatchError::Ambiguous(reason)) => json!({
                         "callId": call_id,
-                        "error": "Loop Core could not confirm this action. Check access, availability and the outcome before retrying."
+                        "error": format!("Loop Core could not confirm this action ({reason}). Check access, availability and the outcome before retrying.")
                     }),
                 };
                 let _ = link.request("/api/connect/relay/respond", Some(answer)).await;
@@ -590,7 +611,7 @@ impl Link {
 enum DispatchError {
     BeforeStart(String),
     PostRun(String),
-    Ambiguous,
+    Ambiguous(String),
 }
 
 fn build_hosted_run_args(app: &HostedApp, tool_name: &str, args: &Value) -> Result<Value> {
