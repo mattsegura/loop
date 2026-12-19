@@ -68,15 +68,6 @@ detect_artifact() {
   printf 'loop-%s-%s' "$os" "$arch"
 }
 
-remove_legacy_loop_cloud_shim() {
-  old_shim="${LOOP_BIN_DIR}/loop-cloud"
-  if [ -f "$old_shim" ] && [ ! -L "$old_shim" ]; then
-    if head -n 2 "$old_shim" 2>/dev/null | grep -Eq 'scripts/loop(-cli)?\.mjs'; then
-      rm -f "$old_shim"
-    fi
-  fi
-}
-
 link_skill_for_agent() {
   base_dir="$1"
   skills_dir="$2"
@@ -116,13 +107,13 @@ install_skill() {
   fi
 
   if [ "$downloaded" != "1" ] || ! grep -q '^name:[[:space:]]*loop$' "$skill_file" 2>/dev/null; then
-    printf 'Note: could not install the Loop agent skill right now. The loop CLI works fine without it.\n' >&2
+    printf 'Note: could not add the Loop skill for your agents right now. Loop works fine without it.\n' >&2
     return 0
   fi
 
   skill_dir="${HOME}/.agents/skills/loop"
   if [ -L "$skill_dir" ]; then
-    printf 'Kept existing agent skill symlink at %s\n' "$skill_dir"
+    printf 'Kept the existing Loop skill link for your agents at %s\n' "$skill_dir"
   else
     mkdir -p "$skill_dir"
     STAGED="${skill_dir}/.SKILL.md.tmp.$$"
@@ -131,7 +122,7 @@ install_skill() {
     chmod 0644 "$STAGED"
     mv -f "$STAGED" "${skill_dir}/SKILL.md"
     STAGED=""
-    printf 'Installed Loop agent skill (%s/SKILL.md)\n' "$skill_dir"
+    printf 'Added the Loop skill for your agents (%s/SKILL.md)\n' "$skill_dir"
   fi
 
   claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -200,9 +191,6 @@ main() {
   chmod 0755 "$STAGED"
   mv -f "$STAGED" "${LOOP_BIN_DIR}/loop"
   STAGED=""
-
-  # Remove any legacy loop-cloud shim left on PATH by older installers.
-  remove_legacy_loop_cloud_shim
 
   printf 'Installed %s (%s)\n' "${LOOP_BIN_DIR}/loop" "$("${LOOP_BIN_DIR}/loop" --version)"
 

@@ -202,7 +202,7 @@ fn update(check: bool, json_mode: bool) -> Result<i32> {
         "current" => format!("Loop {current} is up to date."),
         "ahead" => format!("Loop {current} is newer than the latest release ({latest}). Keeping it."),
         "available" => format!("Loop {latest} is available (installed {current}). Run loop update."),
-        _ => format!("Updated Loop {current} → {latest}. Restart any running Loop daemon when convenient with loop down && loop up."),
+        _ => format!("Updated Loop {current} → {latest}. Restart Loop when it suits you: loop down && loop up."),
     };
     if json_mode {
         super::print_json(
@@ -211,7 +211,7 @@ fn update(check: bool, json_mode: bool) -> Result<i32> {
     } else {
         println!("{message}");
         if skill == "failed" {
-            eprintln!("The CLI updated but the bundled skill could not be refreshed.");
+            eprintln!("Loop was updated, but its skill file could not be refreshed.");
         }
     }
     Ok(0)

@@ -115,19 +115,29 @@ pub struct PeerRecord {
     /// Outbound authorization: whether we explicitly paired to call targets on this peer.
     #[serde(default)]
     pub outbound: bool,
-    /// Optional per-peer inbound target allowlist (glob patterns). `None` allows all normal targets.
+    /// Optional per-peer inbound target allowlist (glob patterns).
+    /// `None` grants full access ONLY when `full_access == true`; otherwise fails closed (nothing).
     #[serde(default)]
     pub allow_targets: Option<Vec<String>>,
-    /// Explicit trusted-machine flag (`loop allow <peer> --all`): required for `shell` targets.
+    /// Full "In the loop" access (`loop network` default or `loop allow <peer> --all`).
     #[serde(default)]
     pub full_access: bool,
     /// Optional Unix timestamp when temporary inbound access expires (fail-closed once reached).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    /// Grant TTL carried from a non-auto-allow invite until the owner runs `loop allow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_grant_ttl_secs: Option<u64>,
     #[serde(default)]
     pub addrs: Vec<String>,
     #[serde(default)]
     pub relay_url: Option<String>,
+    /// Last-seen remote targets advertised by this peer (shown as `offline` when unreachable).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_targets: Vec<crate::protocol::TargetSummary>,
+    /// Unix timestamp when `cached_targets` was last refreshed from the peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_targets_at: Option<u64>,
     pub updated_at: u64,
 }
 
@@ -171,7 +181,19 @@ pub struct InviteRecord {
     pub auto_allow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_targets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub full_access: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InviteOptions {
+    pub ttl_secs: u64,
+    pub max_uses: u32,
+    pub auto_allow: bool,
+    pub allow_targets: Option<Vec<String>>,
+    pub full_access: bool,
     pub grant_ttl_secs: Option<u64>,
 }
 
@@ -179,6 +201,7 @@ pub struct InviteRecord {
 pub struct ConsumedInvite {
     pub auto_allow: bool,
     pub allow_targets: Option<Vec<String>>,
+    pub full_access: bool,
     pub grant_ttl_secs: Option<u64>,
 }
 
@@ -202,6 +225,8 @@ pub enum ExposedTarget {
         timeout_secs: u64,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instructions: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -212,6 +237,8 @@ pub enum ExposedTarget {
         addr: String,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instructions: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -222,6 +249,8 @@ pub enum ExposedTarget {
         path: String,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instructions: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -241,12 +270,16 @@ pub enum ExposedTarget {
         allow_args: bool,
         #[serde(default)]
         allowed_subcommands: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_tools: Vec<String>,
         #[serde(default)]
         cwd: Option<String>,
         #[serde(default)]
         env_allow: Vec<String>,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instructions: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -262,6 +295,8 @@ pub enum ExposedTarget {
         timeout_secs: u64,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        instructions: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -297,7 +332,8 @@ impl ExposedTarget {
             ExposedTarget::Cmd { .. } => "cmd",
             ExposedTarget::Tcp { .. } => "tcp",
             ExposedTarget::Unix { .. } => "unix",
-            ExposedTarget::Pipe { .. } => "pipe",
+            ExposedTarget::Pipe { mcp: true, .. } => "mcp",
+            ExposedTarget::Pipe { mcp: false, .. } => "pipe",
             ExposedTarget::Shell { .. } => "shell",
         }
     }
@@ -328,6 +364,16 @@ impl ExposedTarget {
 
     pub fn is_expired(&self, now: u64) -> bool {
         self.expires_at().is_some_and(|exp| exp <= now)
+    }
+
+    pub fn instructions(&self) -> &str {
+        match self {
+            ExposedTarget::Cmd { instructions, .. }
+            | ExposedTarget::Tcp { instructions, .. }
+            | ExposedTarget::Unix { instructions, .. }
+            | ExposedTarget::Pipe { instructions, .. }
+            | ExposedTarget::Shell { instructions, .. } => instructions,
+        }
     }
 
     pub fn summary(&self) -> String {
@@ -371,22 +417,28 @@ impl ExposedTarget {
                 }
             }
             ExposedTarget::Pipe {
+                mcp,
                 program,
                 fixed_args,
                 allowed_subcommands,
+                allowed_tools,
                 description,
                 ..
             } => {
                 if !description.is_empty() {
                     description.clone()
                 } else {
+                    let scheme = if *mcp { "mcp" } else { "pipe" };
                     let mut base = if fixed_args.is_empty() {
-                        format!("pipe://{program}")
+                        format!("{scheme}://{program}")
                     } else {
-                        format!("pipe://{program} {}", fixed_args.join(" "))
+                        format!("{scheme}://{program} {}", fixed_args.join(" "))
                     };
                     if !allowed_subcommands.is_empty() {
                         base.push_str(&format!(" [subcmds: {}]", allowed_subcommands.join(",")));
+                    }
+                    if !allowed_tools.is_empty() {
+                        base.push_str(&format!(" [actions: {}]", allowed_tools.join(",")));
                     }
                     base
                 }
@@ -397,9 +449,9 @@ impl ExposedTarget {
                 if !description.is_empty() {
                     description.clone()
                 } else if let Some(dir) = cwd {
-                    format!("open command runner (trusted peers only, cwd={dir})")
+                    format!("full access to this computer (trusted computers only, folder={dir})")
                 } else {
-                    "open command runner (trusted peers only; pass `-- <program> [args...]`)".into()
+                    "full access to this computer (trusted computers only; pass `-- <program> [args...]`)".into()
                 }
             }
         }
@@ -415,6 +467,8 @@ pub struct NodeState {
     pub peers: BTreeMap<String, PeerRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::network::Network>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub network_left: bool,
     #[serde(default)]
     pub invites: BTreeMap<String, InviteRecord>,
     #[serde(default)]
@@ -433,6 +487,7 @@ impl NodeState {
             name: label,
             peers: BTreeMap::new(),
             network: None,
+            network_left: false,
             invites: BTreeMap::new(),
             targets: BTreeMap::new(),
         }
@@ -442,154 +497,48 @@ impl NodeState {
         data_dir.join("state.json")
     }
 
-    /// Decode without writing. The earlier v3 capability branch deliberately used
-    /// "inbound" to keep v2 readers from treating an empty grant map as all tools.
-    fn decode(raw: &str) -> Result<(Self, bool)> {
+    fn decode(raw: &str) -> Result<Self> {
         #[derive(Deserialize)]
         struct Header {
             version: u8,
         }
         let version = serde_json::from_str::<Header>(raw)?.version;
-        if version == 3 {
-            return Self::import_pairings(raw).map(|s| (s, true));
-        }
         ensure!(
-            (1..=STATE_VERSION).contains(&version),
+            version == STATE_VERSION,
             "Unsupported Loop state version {version}. No changes made."
         );
-        let mut parsed: Self = serde_json::from_str(raw)?;
-        if version == 1 {
-            for peer in parsed.peers.values_mut() {
-                if peer.status == PeerStatus::Allowed {
-                    peer.outbound = true;
-                }
-            }
-            parsed.version = STATE_VERSION;
-        }
-        Ok((parsed, false))
+        Ok(serde_json::from_str(raw)?)
     }
 
-    fn import_pairings(raw: &str) -> Result<Self> {
-        use serde_json::{json, Value};
-        let mut doc: Value = serde_json::from_str(raw)?;
-        let node = doc
-            .as_object_mut()
-            .context("Expected a saved Loop configuration")?;
-        ensure!(
-            node.keys().all(|k| matches!(
-                k.as_str(),
-                "version"
-                    | "name"
-                    | "peers"
-                    | "network"
-                    | "sockets"
-                    | "invites"
-                    | "targets"
-                    | "hooks"
-            )),
-            "Unsupported v3 features. Use a separate LOOP_DIR. No changes made."
-        );
-        for key in ["hooks", "targets", "invites"] {
-            ensure!(
-                node.get(key)
-                    .is_none_or(|v| v.as_object().is_some_and(|o| o.is_empty())),
-                "Cannot safely import v3 {key}. Use a separate LOOP_DIR. No changes made."
-            );
-        }
-        let peers = node
-            .get_mut("peers")
-            .and_then(Value::as_object_mut)
-            .context("Missing v3 peer map")?;
-        for (id, peer) in peers.iter_mut() {
-            let p = peer.as_object_mut().context("Invalid saved peer")?;
-            ensure!(
-                p.get("endpointId").and_then(Value::as_str) == Some(id.as_str())
-                    && p.keys().all(|k| matches!(
-                        k.as_str(),
-                        "endpointId"
-                            | "name"
-                            | "inbound"
-                            | "outbound"
-                            | "grants"
-                            | "addrs"
-                            | "relayUrl"
-                            | "updatedAt"
-                    )),
-                "Unsupported v3 peer configuration. No changes made."
-            );
-            ensure!(p.remove("grants").is_some_and(|v|v.as_object().is_some_and(|o|o.is_empty())),
-                "Cannot safely convert per-tool v3 permissions. Use a separate LOOP_DIR. No changes made.");
-            let inbound = p.remove("inbound").context("Missing v3 inbound policy")?;
-            p.insert("status".into(), inbound);
-            p.insert("allowTargets".into(), json!([]));
-            p.insert("fullAccess".into(), json!(false));
-        }
-        if let Some(net) = node.get_mut("network").filter(|n| !n.is_null()) {
-            let n = net.as_object_mut().context("Invalid v3 network")?;
-            ensure!(
-                n.keys().all(|k| matches!(
-                    k.as_str(),
-                    "signed"
-                        | "sockets"
-                        | "managed"
-                        | "shared"
-                        | "personal"
-                        | "invites"
-                        | "confirmed"
-                        | "removals"
-                )) && n
-                    .get("shared")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.is_empty()),
-                "Cannot safely convert v3 network shares. No changes made."
-            );
-            // Never turn personal sharing into unrestricted access to a future shell.
-            n.remove("personal");
-            n.insert("restricted".into(), json!(true));
-        }
-        node.insert("version".into(), json!(STATE_VERSION));
-        let parsed: Self = serde_json::from_value(doc.clone())?;
-        if let Some(network) = &parsed.network {
-            ensure!(
-                serde_json::to_value(network)?["signed"] == doc["network"]["signed"],
-                "Unsupported signed network membership. No changes made."
-            );
-            network.validate_import()?;
-        }
-        Ok(parsed)
-    }
-
-    pub fn check_saved_state(dir: &Path) -> Result<bool> {
+    pub fn check_saved_state(dir: &Path) -> Result<()> {
         let path = Self::state_path(dir);
-        if !path.try_exists()? {
-            return Ok(false);
+        if path.try_exists()? {
+            let _ = Self::decode(&std::fs::read_to_string(path)?)?;
         }
-        Ok(Self::decode(&std::fs::read_to_string(path)?)?.1)
+        Ok(())
     }
 
     pub fn load_or_create(data_dir: &Path, override_name: Option<String>) -> Result<Self> {
+        let validated_name = if let Some(raw) = override_name {
+            let clean = sanitize_label(&raw);
+            ensure!(
+                !clean.is_empty() && !is_reserved_peer_name(&clean),
+                "Invalid or reserved computer name \"{raw}\" (do not use an empty name or a reserved name like `local`, `self`, `all`, or `none`)."
+            );
+            Some(clean)
+        } else {
+            None
+        };
         let path = Self::state_path(data_dir);
         let mut state = if path.try_exists()? {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read {}", path.display()))?;
-            let (parsed, backup) = Self::decode(&raw)
-                .with_context(|| format!("Failed to parse {}", path.display()))?;
-            if backup {
-                let suffix = crate::identity::hex_encode(&crate::identity::random_bytes::<8>()?);
-                let file = data_dir.join(format!("state.v3-{suffix}.backup"));
-                atomic_write_private(&file, raw.as_bytes())
-                    .context("Could not back up v3 state. No changes made.")?;
-                eprintln!("Saved previous configuration to {}. Pairings retained. Select tools with `loop network share` or `loop allow` to share.",file.display());
-            }
-            parsed
+            Self::decode(&raw).with_context(|| format!("Failed to parse {}", path.display()))?
         } else {
-            Self::new(override_name.clone())
+            Self::new(validated_name.clone())
         };
-        if let Some(n) = override_name {
-            let clean = sanitize_label(&n);
-            if !clean.is_empty() && !is_reserved_peer_name(&clean) {
-                state.name = clean;
-            }
+        if let Some(clean) = validated_name {
+            state.name = clean;
         }
         state.prune_expired();
         state.save(data_dir)?;
@@ -647,27 +596,20 @@ impl NodeState {
         (changed, expired_peers)
     }
 
-    pub fn add_invite(
-        &mut self,
-        code: &str,
-        ttl_secs: u64,
-        max_uses: u32,
-        auto_allow: bool,
-        allow_targets: Option<Vec<String>>,
-        grant_ttl_secs: Option<u64>,
-    ) -> InviteRecord {
+    pub fn add_invite(&mut self, code: &str, opts: InviteOptions) -> InviteRecord {
         self.prune_expired_invites();
         let now = now_unix_secs();
         let hash = sha256_hex(code.as_bytes());
         let rec = InviteRecord {
             code_hash: hash.clone(),
             created_at: now,
-            expires_at: now.saturating_add(ttl_secs.max(60)),
-            max_uses: max_uses.max(1),
+            expires_at: now.saturating_add(opts.ttl_secs.max(60)),
+            max_uses: opts.max_uses.max(1),
             uses: 0,
-            auto_allow,
-            allow_targets,
-            grant_ttl_secs,
+            auto_allow: opts.auto_allow,
+            allow_targets: opts.allow_targets,
+            full_access: opts.full_access,
+            grant_ttl_secs: opts.grant_ttl_secs,
         };
         self.invites.insert(hash, rec.clone());
         rec
@@ -690,6 +632,7 @@ impl NodeState {
         let consumed = ConsumedInvite {
             auto_allow: inv.auto_allow,
             allow_targets: inv.allow_targets.clone(),
+            full_access: inv.full_access,
             grant_ttl_secs: inv.grant_ttl_secs,
         };
         if inv.uses >= inv.max_uses {
@@ -705,7 +648,7 @@ impl NodeState {
     pub fn find_peer_id(&self, query: &str) -> Result<String> {
         let q = query.trim();
         if q.is_empty() {
-            return Err(anyhow!("Peer identifier cannot be empty"));
+            return Err(anyhow!("Enter a computer name or ID"));
         }
         if self.peers.contains_key(q) {
             return Ok(q.to_string());
@@ -732,7 +675,7 @@ impl NodeState {
         }
         if name_matches.len() > 1 {
             return Err(anyhow!(
-                "Peer name \"{q}\" is ambiguous; specify the deviceId or full endpoint ID"
+                "More than one computer is called \"{q}\"; use its ID or full Loop ID"
             ));
         }
 
@@ -748,15 +691,15 @@ impl NodeState {
                 .collect();
             prefix_matches.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
             return match prefix_matches.len() {
-                0 => Err(anyhow!("Peer \"{q}\" not found")),
+                0 => Err(anyhow!("Computer \"{q}\" not found")),
                 1 => Ok(prefix_matches[0].endpoint_id.clone()),
                 _ => Err(anyhow!(
-                    "Peer prefix \"{q}\" is ambiguous; specify the full endpoint ID"
+                    "More than one computer starts with \"{q}\"; use the full Loop ID"
                 )),
             };
         }
 
-        Err(anyhow!("Peer \"{q}\" not found"))
+        Err(anyhow!("Computer \"{q}\" not found"))
     }
 }
 
@@ -781,11 +724,11 @@ pub fn validate_target_name(raw: &str) -> Result<String> {
     let name = raw.trim().to_lowercase();
     if name.is_empty() || name.len() > 64 {
         return Err(anyhow!(
-            "Target name must be 1..64 lowercase letters, digits, '.', '_', or '-'"
+            "The app name must be 1 to 64 lowercase letters, digits, '.', '_', or '-'"
         ));
     }
     if is_reserved_peer_name(&name) {
-        return Err(anyhow!("Target name \"{name}\" is reserved"));
+        return Err(anyhow!("The app name \"{name}\" is reserved"));
     }
     let valid = name
         .chars()
@@ -796,7 +739,7 @@ pub fn validate_target_name(raw: &str) -> Result<String> {
             .is_some_and(|c| c.is_ascii_alphanumeric());
     if !valid {
         return Err(anyhow!(
-            "Invalid target name \"{raw}\": use lowercase letters, digits, '.', '_', or '-'"
+            "Invalid app name \"{raw}\": use lowercase letters, digits, '.', '_', or '-'"
         ));
     }
     Ok(name)
@@ -815,49 +758,18 @@ mod tests {
             allow_targets: None,
             full_access: false,
             expires_at: None,
+            pending_grant_ttl_secs: None,
             addrs: vec![],
             relay_url: None,
+            cached_targets: vec![],
+            cached_targets_at: None,
             updated_at: 1,
         }
     }
 
     #[test]
-    fn v3_import_retains_pairings_without_widening_and_backs_up_once() {
-        let data = serde_json::json!({"version":3,"name":"fixture","hooks":{},"targets":{},"invites":{},"sockets":[],
-            "peers":{"demo":{"endpointId":"demo","name":"test","inbound":"allowed","outbound":true,"grants":{},"updatedAt":1}}});
-        let root = std::env::temp_dir().join(crate::identity::hex_encode(
-            &crate::identity::random_bytes::<12>().unwrap(),
-        ));
-        let path = NodeState::state_path(&root);
-        let raw = data.to_string();
-        atomic_write_private(&path, raw.as_bytes()).unwrap();
-        assert!(NodeState::check_saved_state(&root).unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
-        let state = NodeState::load_or_create(&root, None).unwrap();
-        assert!(state.peers["demo"].outbound);
-        assert!(!state.peers["demo"].full_access);
-        assert_eq!(state.peers["demo"].allow_targets, Some(vec![]));
-        assert!(!NodeState::check_saved_state(&root).unwrap());
-        NodeState::load_or_create(&root, None).unwrap();
-        let backups: Vec<_> = std::fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "backup"))
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), raw);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn v3_import_rejects_lossy_permissions_and_future_formats() {
-        let mut data = serde_json::json!({"version":3,"name":"fixture","peers":{"test":{"endpointId":"test","name":"test","inbound":"allowed","grants":{"files":{"remaining":1}},"updatedAt":1}}});
-        assert!(NodeState::decode(&data.to_string()).is_err());
-        data["peers"] = serde_json::json!({});
-        data["targets"] = serde_json::json!({"files":{}});
-        assert!(NodeState::decode(&data.to_string()).is_err());
-        data["targets"] = serde_json::json!({});
-        data["version"] = serde_json::json!(4);
+    fn decode_rejects_unsupported_state_versions() {
+        let data = serde_json::json!({"version": 99, "name": "fixture"});
         assert!(NodeState::decode(&data.to_string()).is_err());
     }
 
@@ -910,7 +822,17 @@ mod tests {
     #[test]
     fn invite_single_use_and_expiry() {
         let mut st = NodeState::new(Some("host".into()));
-        st.add_invite("LOOP-TEST-1111-2222", 3600, 1, false, None, None);
+        st.add_invite(
+            "LOOP-TEST-1111-2222",
+            InviteOptions {
+                ttl_secs: 3600,
+                max_uses: 1,
+                auto_allow: false,
+                allow_targets: None,
+                full_access: false,
+                grant_ttl_secs: None,
+            },
+        );
         assert!(!st.consume_invite("LOOP-TEST-1111-2222").unwrap().auto_allow);
         assert!(st.consume_invite("LOOP-TEST-1111-2222").is_err());
     }

@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -23,6 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_ORIGIN: &str = "https://useloop.sh";
 const OAUTH_SCOPE: &str = "mcp:tools";
@@ -40,10 +40,14 @@ pub struct AuthSession {
     #[serde(default)]
     pub revocation_endpoint: Option<String>,
     pub signed_in_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_computer: Option<crate::connect::Pair>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AuthServerMeta {
+    loop_core_connect: Option<u8>,
+    loop_core_login_proof: Option<u8>,
     authorization_endpoint: Option<String>,
     token_endpoint: Option<String>,
     device_authorization_endpoint: Option<String>,
@@ -51,9 +55,9 @@ struct AuthServerMeta {
     registration_endpoint: Option<String>,
 }
 
-struct HttpResponse {
-    status: u16,
-    body: String,
+pub(crate) struct HttpResponse {
+    pub status: u16,
+    pub body: String,
 }
 
 pub fn default_origin() -> String {
@@ -70,9 +74,8 @@ pub fn validate_origin(raw: &str) -> Result<String> {
     let is_loopback =
         origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost");
     ensure!(
-        (is_https || is_loopback)
-            && !origin.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "Invalid Loop origin \"{origin}\" (expected https:// or loopback http://)."
+        (is_https || is_loopback) && !origin.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "Invalid Loop address \"{origin}\" (use https://, or http:// on this computer)."
     );
     Ok(origin)
 }
@@ -86,22 +89,110 @@ pub fn load_session(data_dir: &Path) -> Option<AuthSession> {
     serde_json::from_slice::<AuthSession>(&bytes).ok()
 }
 
-fn load_cli_login_origin(data_dir: &Path) -> Option<String> {
-    let bytes = fs::read(data_dir.join("login-account.json")).ok()?;
-    let v: Value = serde_json::from_slice(&bytes).ok()?;
-    v["origin"].as_str().map(str::to_owned)
-}
-
-fn save_session(data_dir: &Path, session: &AuthSession) -> Result<()> {
+pub(crate) fn save_session(data_dir: &Path, session: &AuthSession) -> Result<()> {
     ensure_private_dir(data_dir)?;
     let bytes = serde_json::to_vec_pretty(session)?;
     atomic_write_private(&auth_file(data_dir), &bytes)
-        .context("Failed to save Loop OAuth session")?;
+        .context("Could not save your Loop sign-in")?;
     Ok(())
 }
 
+/// Seconds before the stored expiry at which a saved `loop login` access token counts as expired,
+/// so a hub call does not race the deadline.
+const ACCESS_TOKEN_EXPIRY_SKEW_SECS: u64 = 30;
+
+fn access_token_expired(session: &AuthSession, now: u64) -> bool {
+    session
+        .expires_at
+        .is_some_and(|exp| exp <= now.saturating_add(ACCESS_TOKEN_EXPIRY_SKEW_SECS))
+}
+
+/// Renews the saved `loop login` access token with its refresh token at the token endpoint saved
+/// by `loop login`, then saves the updated session atomically (0600). `stale_access_token` is the
+/// token the caller found expired or rejected: when another process already replaced it, the
+/// saved session is returned without another refresh. Tokens never appear in errors.
+pub async fn refresh_session(data_dir: &Path, stale_access_token: &str) -> Result<AuthSession> {
+    let _operation = account_lock(data_dir)?;
+    let mut session = load_session(data_dir)
+        .ok_or_else(|| anyhow!("Not signed in to Loop (run `loop login`)"))?;
+    if session.access_token != stale_access_token
+        && !access_token_expired(&session, now_unix_secs())
+    {
+        return Ok(session);
+    }
+    let refresh_token = session
+        .refresh_token
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow!("Your Loop sign-in expired and cannot be renewed. Run `loop login` again.")
+        })?;
+    let body = Zeroizing::new(form_encode(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &refresh_token),
+        ("client_id", &session.client_id),
+    ]));
+    let resp = http_request(
+        "POST",
+        &session.token_endpoint,
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Accept", "application/json"),
+        ],
+        Some(&body),
+    )
+    .await
+    .context("Could not renew your Loop sign-in")?;
+    drop(body);
+    let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+    if !(200..300).contains(&resp.status) {
+        let code = parsed["error"].as_str().map(crate::sanitize_terminal_text).unwrap_or_default();
+        bail!(
+            "Loop did not renew your sign-in (code {}{}). Run `loop login` again.",
+            resp.status,
+            if code.is_empty() { String::new() } else { format!(": {code}") }
+        );
+    }
+    let access_token = parsed["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| anyhow!("Loop did not send a renewed sign-in"))?;
+    let now = now_unix_secs();
+    session.access_token = access_token.to_string();
+    if let Some(rotated) = parsed["refresh_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        session.refresh_token = Some(rotated.to_string());
+    }
+    session.expires_at = parsed["expires_in"].as_u64().map(|secs| now.saturating_add(secs));
+    save_session(data_dir, &session)?;
+    Ok(session)
+}
+
+/// Returns the saved `loop login` session for `origin`, renewing its access token first when the
+/// stored expiry has passed. A failed renewal keeps the saved session so the hub can answer 401.
+pub async fn current_session_for_origin(data_dir: &Path, origin: &str) -> Option<AuthSession> {
+    let session = load_session(data_dir)?;
+    if session.origin.trim().trim_end_matches('/') != origin.trim().trim_end_matches('/') {
+        return None;
+    }
+    if !access_token_expired(&session, now_unix_secs()) || session.refresh_token.is_none() {
+        return Some(session);
+    }
+    match refresh_session(data_dir, &session.access_token).await {
+        Ok(renewed) => Some(renewed),
+        Err(err) => {
+            eprintln!("Note: {err:#}");
+            Some(session)
+        }
+    }
+}
+
 pub fn is_signed_in(data_dir: &Path) -> bool {
-    load_session(data_dir).is_some() || load_cli_login_origin(data_dir).is_some()
+    load_session(data_dir).is_some()
 }
 
 pub fn status_json(data_dir: &Path) -> Value {
@@ -112,17 +203,11 @@ pub fn status_json(data_dir: &Path) -> Value {
             "signedIn": true,
             "method": "oauth",
             "origin": s.origin,
+            "computerPaired": s.paired_computer.is_some(),
             "signedInAt": s.signed_in_at,
             "expiresAt": s.expires_at,
             "expired": expired,
             "canRefresh": s.refresh_token.is_some(),
-        });
-    }
-    if let Some(origin) = load_cli_login_origin(data_dir) {
-        return json!({
-            "signedIn": true,
-            "method": "loop_login",
-            "origin": origin,
         });
     }
     json!({
@@ -146,7 +231,7 @@ fn quote_curl_value(s: &str) -> String {
     out
 }
 
-async fn http_request(
+pub(crate) async fn http_request(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
@@ -156,7 +241,7 @@ async fn http_request(
     let is_loopback = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
     ensure!(
         is_https || is_loopback,
-        "Refusing non-HTTPS request to {url}"
+        "Loop will not connect to {url} without https://"
     );
 
     let mut cfg = String::new();
@@ -173,6 +258,7 @@ async fn http_request(
     }
 
     let mut cmd = Command::new("curl");
+    cmd.kill_on_drop(true).args(["--max-filesize", "2097152"]);
     cmd.args([
         "-q",
         "-sS",
@@ -193,7 +279,7 @@ async fn http_request(
 
     let mut child = cmd
         .spawn()
-        .context("curl is required for Loop OAuth sign-in")?;
+        .context("curl is needed to sign in to Loop")?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(cfg.as_bytes()).await?;
         drop(stdin);
@@ -202,7 +288,7 @@ async fn http_request(
     let out = child.wait_with_output().await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!("HTTP request failed: {stderr}");
+        bail!("Could not reach Loop: {stderr}");
     }
 
     parse_http_response(&String::from_utf8_lossy(&out.stdout))
@@ -215,7 +301,7 @@ fn parse_http_response(raw: &str) -> Result<HttpResponse> {
             .find("\r\n\r\n")
             .map(|idx| (idx, 4))
             .or_else(|| rest.find("\n\n").map(|idx| (idx, 2)))
-            .ok_or_else(|| anyhow!("Malformed HTTP response"))?;
+            .ok_or_else(|| anyhow!("Loop sent an answer that cannot be read"))?;
         let head = &rest[..split.0];
         let after = &rest[split.0 + split.1..];
         let status_line = head.lines().next().unwrap_or_default();
@@ -223,8 +309,16 @@ fn parse_http_response(raw: &str) -> Result<HttpResponse> {
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
-            .ok_or_else(|| anyhow!("Missing HTTP status in response"))?;
-        if status == 100 && after.starts_with("HTTP/") {
+            .ok_or_else(|| anyhow!("Loop sent an answer that cannot be read"))?;
+        // Skip 1xx interim responses (e.g. 100 Continue) and proxy CONNECT tunnel headers
+        // (e.g. HTTP/1.1 200 Connection established) when another HTTP response block follows.
+        if (status == 100
+            || (status == 200
+                && status_line
+                    .to_ascii_lowercase()
+                    .contains("connection established")))
+            && after.starts_with("HTTP/")
+        {
             rest = after;
             continue;
         }
@@ -285,7 +379,7 @@ fn form_encode(pairs: &[(&str, &str)]) -> String {
         .join("&")
 }
 
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open")
         .arg(url)
@@ -303,7 +397,7 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
-async fn discover_endpoints(origin: &str) -> (String, String, String, String, String) {
+async fn discover_endpoints(origin: &str) -> (String, String, String, String, String, bool) {
     let meta_url = format!("{origin}/.well-known/oauth-authorization-server");
     let meta = http_request("GET", &meta_url, &[("Accept", "application/json")], None)
         .await
@@ -332,7 +426,15 @@ async fn discover_endpoints(origin: &str) -> (String, String, String, String, St
         .and_then(|m| m.device_authorization_endpoint.clone())
         .unwrap_or_else(|| format!("{origin}/oauth/device/code"));
 
-    (auth_ep, token_ep, register_ep, revoke_ep, device_ep)
+    (
+        auth_ep,
+        token_ep,
+        register_ep,
+        revoke_ep,
+        device_ep,
+        meta.as_ref()
+            .is_some_and(|m| m.loop_core_connect == Some(1) && m.loop_core_login_proof == Some(1)),
+    )
 }
 
 async fn register_client(register_ep: &str, redirect_uri: &str) -> Result<String> {
@@ -355,21 +457,21 @@ async fn register_client(register_ep: &str, redirect_uri: &str) -> Result<String
         Some(&payload),
     )
     .await
-    .context("Failed to register OAuth client with Loop")?;
+    .context("Could not start the sign-in with Loop")?;
 
     ensure!(
         (200..300).contains(&resp.status),
-        "Loop OAuth registration failed (HTTP {}): {}",
+        "Could not start the sign-in with Loop (code {}): {}",
         resp.status,
         resp.body.trim()
     );
 
     let parsed: Value = serde_json::from_str(&resp.body)
-        .context("Invalid JSON from Loop OAuth registration endpoint")?;
+        .context("Loop sent an answer that cannot be read")?;
     parsed["client_id"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| anyhow!("Loop OAuth registration did not return a client_id"))
+        .ok_or_else(|| anyhow!("Loop did not finish starting the sign-in"))
 }
 
 async fn wait_for_oauth_callback(listener: TcpListener, expected_state: &str) -> Result<String> {
@@ -438,7 +540,7 @@ async fn wait_for_oauth_callback(listener: TcpListener, expected_state: &str) ->
                     .as_bytes(),
                 )
                 .await;
-            bail!("OAuth state mismatch or missing authorization code.");
+            bail!("The sign-in did not match. Try again.");
         }
 
         let html = "<!doctype html><html><body style='font-family:system-ui;padding:40px'><h2>Signed in to Loop</h2><p>Loop is now signed in. You can close this tab.</p></body></html>";
@@ -455,13 +557,64 @@ async fn wait_for_oauth_callback(listener: TcpListener, expected_state: &str) ->
     }
 }
 
-pub async fn login_browser(data_dir: &Path, origin: &str, no_open: bool) -> Result<AuthSession> {
+// Serialize account changes across CLI, setup and dashboard processes.
+pub(crate) fn account_lock(root: &Path) -> Result<loop_pipe::sys::DaemonLock> {
+    loop_pipe::sys::DaemonLock::acquire(&root.join("account-operation"))
+        .context("Another Loop sign-in or sign-out is in progress")
+}
+pub async fn account_command(data_dir: &Path, args: &[String], json_mode: bool) -> Result<i32> {
+    ensure!(args.len() == 1, "Usage: loop account status|login|logout");
+    match args[0].as_str() {
+        "status" => {}
+        "login" => {
+            let _operation = account_lock(data_dir)?;
+            if !load_session(data_dir).is_some_and(|s| s.paired_computer.is_some()) {
+                let session = login_device(data_dir, DEFAULT_ORIGIN, false, false).await?;
+                save_session(data_dir, &session)?;
+            }
+        }
+        "logout" => return cmd_logout(data_dir, &[], json_mode).await,
+        _ => bail!("Usage: loop account status|login|logout"),
+    }
+    let mut status = status_json(data_dir);
+    if let Some(owner) = load_session(data_dir)
+        .and_then(|s| s.paired_computer)
+        .and_then(|p| p.network_owner)
+    {
+        use loop_pipe::protocol::{DaemonData, DaemonRequest};
+        let req = DaemonRequest::Network { action: loop_pipe::network::Action::Status };
+        status["networkReady"] = json!(matches!(
+            loop_pipe::client::rpc_call(data_dir, &req).await,
+            Ok(DaemonData::Network(n)) if n.owner_endpoint == owner
+        ));
+    }
+    if json_mode {
+        crate::print_json(&status);
+    } else if status["networkReady"] == false {
+        println!("Signed in. Waiting for your network owner.");
+    } else if status["computerPaired"] == true {
+        println!("Signed in to Loop.");
+    } else if status["signedIn"] == true {
+        println!("Account only. Run loop login to connect this computer.");
+    } else {
+        println!("Signed out of Loop.");
+    }
+    Ok(0)
+}
+
+pub async fn login_browser(data_dir: &Path, origin: &str, no_open: bool, no_relay: bool) -> Result<AuthSession> {
     let origin = validate_origin(origin)?;
-    let (auth_ep, token_ep, register_ep, revoke_ep, _) = discover_endpoints(&origin).await;
+    if origin == DEFAULT_ORIGIN {
+        return login_device(data_dir, &origin, no_open, no_relay).await;
+    }
+    let (auth_ep, token_ep, register_ep, revoke_ep, _, core) = discover_endpoints(&origin).await;
+    if core {
+        return login_device(data_dir, &origin, no_open, no_relay).await;
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .context("Failed to bind local loopback port for OAuth callback")?;
+        .context("Could not open a local address for the sign-in")?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
@@ -507,20 +660,20 @@ pub async fn login_browser(data_dir: &Path, origin: &str, no_open: bool) -> Resu
         Some(&body),
     )
     .await
-    .context("Failed to exchange Loop authorization code")?;
+    .context("Could not finish signing in to Loop")?;
 
     ensure!(
         (200..300).contains(&resp.status),
-        "Loop token exchange failed (HTTP {}): {}",
+        "Could not finish signing in to Loop (code {}): {}",
         resp.status,
         resp.body.trim()
     );
 
     let tok: Value =
-        serde_json::from_str(&resp.body).context("Invalid JSON from Loop token endpoint")?;
+        serde_json::from_str(&resp.body).context("Loop sent an answer that cannot be read")?;
     let access_token = tok["access_token"]
         .as_str()
-        .ok_or_else(|| anyhow!("Missing access_token in Loop OAuth response"))?
+        .ok_or_else(|| anyhow!("Loop did not send a sign-in"))?
         .to_string();
     let refresh_token = tok["refresh_token"].as_str().map(str::to_owned);
     let now = now_unix_secs();
@@ -529,6 +682,7 @@ pub async fn login_browser(data_dir: &Path, origin: &str, no_open: bool) -> Resu
         .map(|secs| now.saturating_add(secs));
 
     let session = AuthSession {
+        paired_computer: None,
         origin,
         client_id,
         access_token,
@@ -538,31 +692,51 @@ pub async fn login_browser(data_dir: &Path, origin: &str, no_open: bool) -> Resu
         revocation_endpoint: Some(revoke_ep),
         signed_in_at: now,
     };
-    save_session(data_dir, &session)?;
+    ensure!(!load_session(data_dir).is_some_and(|s| s.paired_computer.is_some()), "Sign out of the current network first");
     Ok(session)
 }
 
-pub async fn login_device(data_dir: &Path, origin: &str, no_open: bool) -> Result<AuthSession> {
+async fn login_device(data_dir: &Path, origin: &str, no_open: bool, no_relay: bool) -> Result<AuthSession> {
     let origin = validate_origin(origin)?;
-    let (_, token_ep, register_ep, revoke_ep, device_ep) = discover_endpoints(&origin).await;
-    let client_id = register_client(&register_ep, "http://127.0.0.1/callback").await?;
-
-    let body = form_encode(&[("client_id", &client_id), ("scope", OAUTH_SCOPE)]);
+    let (_, mut token_ep, register_ep, revoke_ep, device_ep, core) =
+        discover_endpoints(&origin).await;
+    ensure!(!load_session(data_dir).is_some_and(|s| s.paired_computer.is_some()), "Already connected. Sign out before switching accounts.");
+    ensure!(core || origin != DEFAULT_ORIGIN, "Network sign-in is unavailable on this server. Your existing account is unchanged.");
+    let mut owner = String::new();
+    let (client_id, body, content_type) = if core {
+        ensure!(
+            device_ep == format!("{origin}/oauth/device/code"),
+            "Invalid Loop address"
+        );
+        token_ep = format!("{origin}/oauth/device/token");
+        start_daemon_background(data_dir, None, crate::env_relay_url().as_deref(), no_relay).await?;
+        let request = crate::connect::pair_request(data_dir).await?;
+        owner = request["network_owner"].as_str().unwrap_or_default().to_owned();
+        (
+            "loop-core".to_owned(),
+            request.to_string(),
+            "application/json",
+        )
+    } else {
+        let id = register_client(&register_ep, "http://127.0.0.1/callback").await?;
+        let body = form_encode(&[("client_id", &id), ("scope", OAUTH_SCOPE)]);
+        (id, body, "application/x-www-form-urlencoded")
+    };
     let resp = http_request(
         "POST",
         &device_ep,
         &[
-            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Content-Type", content_type),
             ("Accept", "application/json"),
         ],
         Some(&body),
     )
     .await
-    .context("Failed to start Loop device sign-in")?;
+    .context("Could not start signing in to Loop")?;
 
     ensure!(
         (200..300).contains(&resp.status),
-        "Loop device sign-in failed (HTTP {}): {}",
+        "Signing in to Loop failed (code {}): {}",
         resp.status,
         resp.body.trim()
     );
@@ -576,6 +750,12 @@ pub async fn login_device(data_dir: &Path, origin: &str, no_open: bool) -> Resul
         .as_str()
         .or_else(|| dc["verification_uri"].as_str())
         .ok_or_else(|| anyhow!("Missing verification_uri"))?;
+    let proof = if core {
+        ensure!(uri.starts_with(&format!("{origin}/")), "Unexpected sign-in address");
+        Some(crate::connect::login_proof(data_dir, device_code, &owner)?)
+    } else {
+        None
+    };
     let mut interval = dc["interval"].as_u64().unwrap_or(5).max(1);
     let expires_in = dc["expires_in"].as_u64().unwrap_or(600);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(expires_in);
@@ -589,14 +769,18 @@ pub async fn login_device(data_dir: &Path, origin: &str, no_open: bool) -> Resul
         tokio::time::sleep(Duration::from_secs(interval)).await;
         ensure!(
             tokio::time::Instant::now() < deadline,
-            "Loop device sign-in expired."
+            "The sign-in code has expired. Try again."
         );
 
-        let poll_body = form_encode(&[
+        let mut fields = vec![
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ("device_code", device_code),
-            ("client_id", &client_id),
-        ]);
+            ("client_id", client_id.as_str()),
+        ];
+        if let Some(signature) = proof.as_deref() {
+            fields.push(("device_signature", signature));
+        }
+        let poll_body = form_encode(&fields);
         let poll = http_request(
             "POST",
             &token_ep,
@@ -611,8 +795,17 @@ pub async fn login_device(data_dir: &Path, origin: &str, no_open: bool) -> Resul
         let parsed: Value = serde_json::from_str(&poll.body).unwrap_or_else(|_| json!({}));
         if (200..300).contains(&poll.status) {
             if let Some(access_token) = parsed["access_token"].as_str() {
+                ensure!(!core || parsed["paired_computer"].is_object(), "This computer was not connected. Sign in again.");
                 let now = now_unix_secs();
                 let session = AuthSession {
+                    paired_computer: if core && !parsed["paired_computer"].is_null() {
+                        Some(
+                            serde_json::from_value(parsed["paired_computer"].clone())
+                                .context("Loop did not send what this computer needs to join")?,
+                        )
+                    } else {
+                        None
+                    },
                     origin,
                     client_id,
                     access_token: access_token.to_string(),
@@ -624,7 +817,6 @@ pub async fn login_device(data_dir: &Path, origin: &str, no_open: bool) -> Resul
                     revocation_endpoint: Some(revoke_ep),
                     signed_in_at: now,
                 };
-                save_session(data_dir, &session)?;
                 return Ok(session);
             }
         }
@@ -640,21 +832,11 @@ pub async fn login_device(data_dir: &Path, origin: &str, no_open: bool) -> Resul
                 bail!("Loop sign-in failed: {desc}");
             }
             None => bail!(
-                "Unexpected response during Loop device sign-in (HTTP {})",
+                "Unexpected answer while signing in to Loop (code {})",
                 poll.status
             ),
         }
     }
-}
-
-fn prompt_line(prompt: &str) -> Result<String> {
-    print!("{prompt} ");
-    io::stdout().flush()?;
-    let mut s = String::new();
-    if io::stdin().read_line(&mut s)? == 0 {
-        return Ok(String::new());
-    }
-    Ok(s.trim().to_owned())
 }
 
 pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Result<i32> {
@@ -687,7 +869,7 @@ pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Res
             "--only" => {
                 only_arg = Some(
                     args.get(i + 1)
-                        .ok_or_else(|| anyhow!("--only requires comma-separated tool names"))?
+                        .ok_or_else(|| anyhow!("--only needs comma-separated action names"))?
                         .clone(),
                 );
                 i += 2;
@@ -712,12 +894,13 @@ pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Res
                 i += 1;
             }
             other => bail!(
-                "Usage: loop login [--agents codex,claude] [--only <tools>] [--ttl <dur>] [--origin <url>] [--device] [--no-open] [--disconnect] (unknown: {other})"
+                "Usage: loop login [--origin <url>] [--device] [--no-open] [--no-relay] [--agents <names>] [--only <tools>] [--ttl <dur>] (unknown: {other})"
             ),
         }
     }
 
-    let agent_names: Vec<String> = agents_arg
+    let origin = validate_origin(&origin)?;
+    let mut agent_names: Vec<String> = agents_arg
         .unwrap_or_else(|| "assistant,codex,claude".to_string())
         .split(',')
         .map(|s| s.trim().to_string())
@@ -727,67 +910,59 @@ pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Res
         crate::profiles::validate(a)?;
     }
 
-    // 1. Complete Loop OAuth sign-in.
-    let session = if device {
-        login_device(data_dir, &origin, no_open).await?
+    // Fail fast on invalid `--only` selections if the local daemon is already running,
+    // before opening the browser OAuth flow.
+    let prevalidated_grants = if let Some(ref only) = only_arg {
+        if loop_pipe::client::rpc_call(data_dir, &loop_pipe::protocol::DaemonRequest::Status)
+            .await
+            .is_ok()
+        {
+            Some(crate::profiles::resolve_selected(data_dir, only).await?)
+        } else {
+            None
+        }
     } else {
-        login_browser(data_dir, &origin, no_open).await?
+        None
     };
 
-    // 2. Ensure the local Loop daemon is running so the agent plugin is immediately usable.
-    let daemon = start_daemon_background(
-        data_dir,
-        None,
-        crate::env_relay_url().as_deref(),
-        no_relay,
-    )
-    .await;
+    let _operation = account_lock(data_dir)?;
+    // 1. Complete Loop OAuth sign-in.
+    let current = load_session(data_dir);
+    let session = if let Some(existing) = current.filter(|s| s.origin == origin && s.paired_computer.is_some()) {
+        existing
+    } else if device {
+        login_device(data_dir, &origin, no_open, no_relay).await?
+    } else {
+        login_browser(data_dir, &origin, no_open, no_relay).await?
+    };
 
+    // 2. Ensure the local Loop daemon is running so local agents can connect immediately.
+    let daemon =
+        start_daemon_background(data_dir, None, crate::env_relay_url().as_deref(), no_relay).await;
+
+    // Do not publish a new device credential until its restrictions are installed.
+    if session.paired_computer.is_some() && (only_arg.is_some() || ttl_secs.is_some()) {
+        ensure!(
+            daemon.as_ref().is_ok_and(|s| s.plugin_ready),
+            "Restart Loop with the latest version before you add this computer with limited access"
+        );
+        if !agent_names.iter().any(|v| v == "hosted") {
+            agent_names.push("hosted".into());
+        }
+    }
     let mut authorized_agents: Vec<String> = Vec::new();
     let mut granted_tools: Vec<String> = Vec::new();
 
+    // Local agents see My Loop dynamically by default. Only write custom per-agent restrictions
+    // or TTLs when the owner explicitly passes `--only` or `--ttl`.
     if let Ok(ref st) = daemon {
-        if st.plugin_ready && !agent_names.is_empty() {
-            let grants = if let Some(ref only) = only_arg {
-                Some(crate::profiles::resolve_selected(data_dir, only).await?)
-            } else if !json_mode && io::stdin().is_terminal() && io::stdout().is_terminal() {
-                let avail = crate::profiles::available(data_dir).await.unwrap_or_default();
-                if avail.is_empty() {
-                    println!(
-                        "No tools exposed yet. Expose installed commands or MCP servers with `loop expose`, then run `loop agents add codex --only <tool>`."
-                    );
-                    None
-                } else {
-                    println!("\nAvailable tools in My Loop:");
-                    for g in &avail {
-                        println!(
-                            "  {}/{}{}",
-                            g.computer,
-                            g.tool,
-                            if g.kind == "mcp" {
-                                " · MCP server"
-                            } else {
-                                ""
-                            }
-                        );
-                    }
-                    let answer = prompt_line(&format!(
-                        "Grant to {} (comma-separated, Enter for all listed, or 'skip'):",
-                        agent_names.join(", ")
-                    ))?;
-                    if answer.eq_ignore_ascii_case("skip") {
-                        None
-                    } else if answer.is_empty() {
-                        Some(avail)
-                    } else {
-                        Some(crate::profiles::resolve_selected(data_dir, &answer).await?)
-                    }
-                }
-            } else {
-                None
-            };
-
-            if let Some(grants) = grants {
+        if st.plugin_ready && !agent_names.is_empty() && (only_arg.is_some() || ttl_secs.is_some())
+        {
+            if let Some(ref only) = only_arg {
+                let grants = match prevalidated_grants {
+                    Some(grants) => grants,
+                    None => crate::profiles::resolve_selected(data_dir, only).await?,
+                };
                 granted_tools = grants
                     .iter()
                     .map(|g| format!("{}/{}", g.computer, g.tool))
@@ -797,34 +972,58 @@ pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Res
                         .await?;
                     authorized_agents.push(agent.clone());
                 }
+            } else {
+                for agent in &agent_names {
+                    crate::profiles::enroll_my_loop(data_dir, agent, ttl_secs, true).await?;
+                    authorized_agents.push(agent.clone());
+                }
             }
         }
     }
 
+    save_session(data_dir, &session)?;
     if json_mode {
         crate::print_json(&json!({
             "ok": true,
             "origin": session.origin,
             "expiresAt": session.expires_at,
             "daemonOnline": daemon.is_ok(),
+            "computerPaired": session.paired_computer.is_some(),
+            "defaultAccess": "My Loop",
             "authorizedAgents": authorized_agents,
             "tools": granted_tools,
         }));
     } else {
         println!("Signed in to Loop ({}).", session.origin);
-        if !authorized_agents.is_empty() {
+        if session.paired_computer.is_some() {
+            println!("This computer is added. Run `loop network status` to check.");
+        } else {
+            println!("Signed in. Use `loop network join` to connect this computer.");
+        }
+        if !authorized_agents.is_empty() && !granted_tools.is_empty() {
             println!(
-                "Authorized {} for: {}",
+                "Limited these agents ({}) to: {}",
                 authorized_agents.join(", "),
                 granted_tools.join(", ")
             );
-            println!("Your Codex and Claude Code plugins are ready to use.");
-        } else if daemon.is_ok() {
             println!(
-                "Loop daemon is online. Grant tools anytime with `loop agents add codex --only <tool>` or `loop setup`."
+                "Use `loop agents config {}` to copy the settings for your agent.",
+                authorized_agents[0]
             );
+        } else if !authorized_agents.is_empty() {
+            println!(
+                "Gave these agents access to everything in your Loop for a time: {}",
+                authorized_agents.join(", ")
+            );
+            println!(
+                "Use `loop agents config {}` to copy the settings for your agent.",
+                authorized_agents[0]
+            );
+        } else if daemon.is_ok() {
+            println!("Loop is running. By default, unrestricted agents can use computer tools and the apps you add with `loop add`.");
+            println!("Use `loop agents config` for the settings, or `loop agents add <name> --only <action>` to limit an agent.");
         } else if let Err(err) = daemon {
-            eprintln!("Note: signed in, but could not start local Loop daemon automatically ({err:#}). Run `loop up` when ready.");
+            eprintln!("Note: you are signed in, but Loop could not start on this computer ({err:#}). Run `loop up` when you are ready.");
         }
     }
     Ok(0)
@@ -832,25 +1031,35 @@ pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Res
 
 pub async fn cmd_logout(data_dir: &Path, args: &[String], json_mode: bool) -> Result<i32> {
     ensure!(args.is_empty(), "Usage: loop logout");
+    let _operation = account_lock(data_dir)?;
     let path = auth_file(data_dir);
     if let Some(session) = load_session(data_dir) {
-        if let Some(revoke_ep) = &session.revocation_endpoint {
+        let mut remote_confirmed = true;
+        if let Some(pair) = session.paired_computer.clone() {
+            remote_confirmed = matches!(
+                tokio::time::timeout(Duration::from_secs(6), crate::connect::logout(data_dir, &session.origin, pair)).await,
+                Ok(Ok(()))
+            );
+        }
+        fs::remove_file(&path).context("Could not sign out on this computer")?;
+        if let Some(revoke_ep) = session.revocation_endpoint.as_ref().filter(|_| session.paired_computer.is_none()) {
             let token = session
                 .refresh_token
                 .as_deref()
                 .unwrap_or(&session.access_token);
             let body = form_encode(&[("token", token), ("client_id", &session.client_id)]);
-            let _ = http_request(
+            remote_confirmed = matches!(tokio::time::timeout(Duration::from_secs(8), http_request(
                 "POST",
                 revoke_ep,
                 &[("Content-Type", "application/x-www-form-urlencoded")],
                 Some(&body),
-            )
-            .await;
+            )).await, Ok(Ok(response)) if (200..300).contains(&response.status));
         }
-        let _ = fs::remove_file(&path);
+        if !remote_confirmed {
+            eprintln!("Signed out locally. Loop could not confirm cloud revocation.");
+        }
         if json_mode {
-            crate::print_json(&json!({"ok": true, "signedOut": true}));
+            crate::print_json(&json!({"ok": true, "signedOut": true, "remoteConfirmed": remote_confirmed}));
         } else {
             println!("Signed out of Loop.");
         }
@@ -860,4 +1069,143 @@ pub async fn cmd_logout(data_dir: &Path, args: &[String], json_mode: bool) -> Re
         println!("Not currently signed in to Loop.");
     }
     Ok(0)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One-shot mock OAuth token endpoint: reads one full request, answers `status` + `response`,
+    /// and returns the raw request text.
+    pub(crate) async fn spawn_mock_token_endpoint(
+        status: u16,
+        response: Value,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(idx) = text.find("\r\n\r\n") {
+                    let len = text[..idx]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= idx + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let body = response.to_string();
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        (format!("http://127.0.0.1:{}/oauth/token", addr.port()), handle)
+    }
+
+    pub(crate) fn test_session(origin: &str, token_endpoint: &str, expires_at: Option<u64>) -> AuthSession {
+        AuthSession {
+            origin: origin.into(),
+            client_id: "cid_test".into(),
+            access_token: "tok-old-access".into(),
+            refresh_token: Some("tok-refresh-1".into()),
+            expires_at,
+            token_endpoint: token_endpoint.into(),
+            revocation_endpoint: None,
+            signed_in_at: 1,
+            paired_computer: None,
+        }
+    }
+
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "loop-auth-{tag}-{}",
+            hex_encode(&random_bytes::<8>().unwrap())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn current_session_for_origin_renews_expired_access_token_and_saves_0600() {
+        let dir = temp_data_dir("renew");
+        let (token_ep, handle) = spawn_mock_token_endpoint(
+            200,
+            json!({"access_token": "tok-new-access", "refresh_token": "tok-refresh-2", "expires_in": 3600, "token_type": "Bearer"}),
+        )
+        .await;
+        save_session(&dir, &test_session("https://hub.example", &token_ep, Some(10))).unwrap();
+
+        let renewed = current_session_for_origin(&dir, "https://hub.example/").await.unwrap();
+        assert_eq!(renewed.access_token, "tok-new-access");
+        let raw = handle.await.unwrap();
+        assert!(raw.starts_with("POST /oauth/token HTTP/1.1"));
+        let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert!(body.contains("grant_type=refresh_token"), "{body}");
+        assert!(body.contains("refresh_token=tok-refresh-1"), "{body}");
+        assert!(body.contains("client_id=cid_test"), "{body}");
+
+        let saved = load_session(&dir).unwrap();
+        assert_eq!(saved.access_token, "tok-new-access");
+        assert_eq!(saved.refresh_token.as_deref(), Some("tok-refresh-2"));
+        assert!(saved.expires_at.unwrap() > now_unix_secs() + 3000);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("auth.json")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A token that is not expired is used as-is (no token endpoint call), and another origin
+        // never receives the saved session.
+        assert_eq!(
+            current_session_for_origin(&dir, "https://hub.example").await.unwrap().access_token,
+            "tok-new-access"
+        );
+        assert!(current_session_for_origin(&dir, "https://other.example").await.is_none());
+
+        // Another process already replaced the rejected token: no second refresh.
+        let again = refresh_session(&dir, "tok-old-access").await.unwrap();
+        assert_eq!(again.access_token, "tok-new-access");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_session_rejection_keeps_saved_session_and_hides_tokens() {
+        let dir = temp_data_dir("renew-fail");
+        let (token_ep, handle) =
+            spawn_mock_token_endpoint(400, json!({"error": "invalid_grant"})).await;
+        save_session(&dir, &test_session("https://hub.example", &token_ep, None)).unwrap();
+        let err = refresh_session(&dir, "tok-old-access").await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("invalid_grant") && msg.contains("loop login"), "{msg}");
+        assert!(!msg.contains("tok-refresh-1") && !msg.contains("tok-old-access"));
+        handle.await.unwrap();
+        assert_eq!(load_session(&dir).unwrap().access_token, "tok-old-access");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_http_response_skips_100_and_proxy_connect() {
+        let raw = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\ncontent-type: application/json\r\n\r\n{\"ok\":true}";
+        let resp = parse_http_response(raw).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "{\"ok\":true}");
+    }
 }

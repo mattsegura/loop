@@ -1,6 +1,6 @@
 [package]
 name = "loop-pipe"
-version = "5.0.1"
+version = "6.0.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "A minimal, extensible agent network that you can make your own (Rust + iroh QUIC)."
@@ -16,15 +16,22 @@ name = "loop"
 path = "src/main.rs"
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1"
 base64 = "0.22"
 getrandom = "0.4"
 iroh = "1.7"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

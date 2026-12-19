@@ -1467,18 +1467,25 @@ dependencies = [
 
 [[package]]
 name = "loop-pipe"
-version = "5.0.1"
+version = "6.0.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "base64 0.22.1",
  "getrandom 0.4.4",
  "iroh",
  "libc",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
  "semver",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

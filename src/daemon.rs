@@ -14,8 +14,9 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::{watch, Mutex};
 
+use crate::audit::{self, ActivityEntry, AuditContext};
 use crate::client::control_socket_path;
-use crate::exec::{bridge_pipe_child, run_whitelisted_cmd, spawn_pipe_target};
+use crate::exec::{bridge_mcp_pipe_child, bridge_pipe_child, run_whitelisted_cmd, spawn_pipe_target};
 use crate::identity::{load_or_create_secret_key, now_unix_secs, sha256_hex, short_device_id};
 use crate::protocol::{
     read_json_line, write_json_line, DaemonData, DaemonReply, DaemonRequest, PeerRequest,
@@ -32,12 +33,139 @@ use crate::transport::{
     bridge_buffered, PeerTransport, HANDSHAKE_TIMEOUT, HEADER_READ_TIMEOUT, TUNNEL_SETUP_TIMEOUT,
     UNKNOWN_PEER_IDLE_TIMEOUT,
 };
-use crate::whitelist::{peer_may_access_target, validate_pipe_invocation};
+use crate::whitelist::{action_match, peer_action_policy, validate_pipe_invocation, ActionPolicy};
 
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const LOG_SUPPRESS_WINDOW: Duration = Duration::from_secs(60);
+const MAX_LOG_LIMITER_KEYS: usize = 256;
+
+#[derive(Default)]
+struct LogRateLimiter {
+    entries: std::collections::HashMap<String, (std::time::Instant, u64)>,
+}
+
+fn log_rate_limited(limiter: &std::sync::Mutex<LogRateLimiter>, key: &str, message: &str) {
+    let now = std::time::Instant::now();
+    let mut guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((last_logged, suppressed)) = guard.entries.get_mut(key) {
+        if now.duration_since(*last_logged) < LOG_SUPPRESS_WINDOW {
+            *suppressed = suppressed.saturating_add(1);
+            return;
+        }
+        let count = *suppressed;
+        *last_logged = now;
+        *suppressed = 0;
+        drop(guard);
+        if count > 0 {
+            eprintln!("[loop] {message} (suppressed {count} repeats in last 60s)");
+        } else {
+            eprintln!("[loop] {message}");
+        }
+        return;
+    }
+    if guard.entries.len() >= MAX_LOG_LIMITER_KEYS {
+        guard
+            .entries
+            .retain(|_, (last, _)| now.duration_since(*last) < LOG_SUPPRESS_WINDOW);
+        if guard.entries.len() >= MAX_LOG_LIMITER_KEYS {
+            if let Some(oldest) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (last, _))| *last)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest);
+            }
+        }
+    }
+    guard.entries.insert(key.to_string(), (now, 0));
+    drop(guard);
+    eprintln!("[loop] {message}");
+}
+
+fn is_benign_disconnect(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NotConnected
+            )
+        })
+    })
+}
+
+pub type BoxFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Caller context the daemon validated for a direct `mcp_call` over `loop.sock`.
+#[derive(Debug, Default)]
+pub struct McpCallContext {
+    /// Canonical existing directory used only as the default `exec` working directory when the
+    /// call gives no `cwd` of its own.
+    pub default_exec_cwd: Option<PathBuf>,
+    /// Verified signed capability limiting this call (enforced like `loop mcp --capability-token`).
+    pub capability: Option<crate::envelope::AutonomousEnvelope>,
+}
+
+/// Hooks provided by the CLI binary so the library daemon can answer
+/// `effective_access` and `mcp_call` directly over `loop.sock` without spawning a subprocess.
+pub trait DaemonBridge: Send + Sync + 'static {
+    fn cloud_paired(&self, _data_dir: &std::path::Path) -> Option<bool> {
+        None
+    }
+
+    /// Called after local target state changes (add, replace, remove, or expire)
+    /// so the Cloud relay can push the updated catalog immediately.
+    fn notify_target_change(&self) {}
+
+    fn effective_access(
+        &self,
+        _data_dir: &std::path::Path,
+        _endpoint_id: &str,
+        _agent: &str,
+        _map: crate::protocol::MapReplyData,
+    ) -> Result<crate::protocol::EffectiveAccessReply> {
+        Err(anyhow!(
+            "Effective access inspection is not enabled in this daemon build."
+        ))
+    }
+
+    fn mcp_call<'a>(
+        &'a self,
+        _data_dir: &'a std::path::Path,
+        _agent: &'a str,
+        _tool: &'a str,
+        _arguments: serde_json::Value,
+        _operation_id: Option<String>,
+        _context: McpCallContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async {
+            Err(anyhow!(
+                "Direct MCP dispatch is not enabled in this daemon build."
+            ))
+        })
+    }
+}
+
+struct CloudFnBridge(fn(&std::path::Path) -> Option<bool>);
+
+impl DaemonBridge for CloudFnBridge {
+    fn cloud_paired(&self, data_dir: &std::path::Path) -> Option<bool> {
+        (self.0)(data_dir)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn noop_bridge() -> Arc<dyn DaemonBridge> {
+    Arc::new(CloudFnBridge(|_| None))
+}
 
 #[derive(Clone)]
 pub(crate) struct SharedDaemon {
+    pub(crate) bridge: Arc<dyn DaemonBridge>,
     pub(crate) network_changes: watch::Sender<Option<String>>,
     pub(crate) store: StateStore,
     pub(crate) transport: Arc<PeerTransport>,
@@ -52,6 +180,25 @@ pub struct DaemonOptions {
 }
 
 pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
+    run_daemon_with_cloud(opts, std::future::pending(), |_| None).await
+}
+
+/// The CLI supplies its cloud transport and a public pairing flag. Only the
+/// process holding the daemon lock may start the transport.
+pub async fn run_daemon_with_cloud(
+    opts: DaemonOptions,
+    cloud: impl std::future::Future<Output = ()> + Send + 'static,
+    cloud_paired: fn(&std::path::Path) -> Option<bool>,
+) -> Result<()> {
+    run_daemon_with_bridge(opts, cloud, Arc::new(CloudFnBridge(cloud_paired))).await
+}
+
+/// Starts the daemon with full CLI bridge hooks (`cloud_paired`, `effective_access`, `mcp_call`).
+pub async fn run_daemon_with_bridge(
+    opts: DaemonOptions,
+    cloud: impl std::future::Future<Output = ()> + Send + 'static,
+    bridge: Arc<dyn DaemonBridge>,
+) -> Result<()> {
     // Acquire an exclusive OS lock on data_dir before loading state or binding sockets.
     let _daemon_lock = DaemonLock::acquire(&opts.data_dir)?;
 
@@ -92,7 +239,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     let endpoint = match builder.bind().await {
         Ok(endpoint) => endpoint,
         Err(_) if initial_state.network.is_some() => make_builder()?.bind().await?,
-        Err(err) => return Err(err).context("Failed to bind iroh QUIC endpoint"),
+        Err(err) => return Err(err).context("Could not open Loop’s secure link on this computer"),
     };
     if let Some(net) = &mut initial_state.network {
         net.sockets = endpoint.bound_sockets();
@@ -111,27 +258,33 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     if sock_path.exists() {
         if UnixStream::connect(&sock_path).await.is_ok() {
             return Err(anyhow!(
-                "Another Loop daemon is already listening on {}",
+                "Loop is already running here ({})",
                 sock_path.display()
             ));
         }
         let _ = std::fs::remove_file(&sock_path);
     }
     let ctrl_listener = UnixListener::bind(&sock_path)
-        .with_context(|| format!("Failed to bind control socket {}", sock_path.display()))?;
+        .with_context(|| format!("Could not open the Loop control file {}", sock_path.display()))?;
     set_private_file_mode(&sock_path)?;
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let shared = SharedDaemon {
+        bridge,
         network_changes: watch::channel(None).0,
         store: StateStore::new(opts.data_dir.clone(), initial_state),
         transport: Arc::new(PeerTransport::new(endpoint.clone())),
         shutdown_tx,
     };
 
+    // Start with a ready-to-use solo My Loop on first startup unless explicitly left/removed.
+    if let Err(err) = crate::network::ensure_default(&shared).await {
+        eprintln!("[loop] failed to initialize default My Loop: {err:#}");
+    }
+
     let node_name = shared.store.read(|st| st.name.clone()).await;
     eprintln!(
-        "[loop] daemon ready: name={} endpoint={} sock={}",
+        "[loop] Loop is ready: name={} loop-id={} control-file={}",
         node_name,
         endpoint.id(),
         sock_path.display()
@@ -140,24 +293,44 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
     // Accept incoming P2P QUIC connections with bounded concurrency.
     let accept_shared = shared.clone();
     let mut accept_shutdown = shared.shutdown_tx.subscribe();
+    let accept_log_limiter = Arc::new(std::sync::Mutex::new(LogRateLimiter::default()));
     let accept_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = accept_shutdown.changed() => break,
                 incoming = accept_shared.transport.endpoint().accept() => {
                     let Some(inc) = incoming else { break };
+                    let remote_addr = format!("{:?}", inc.remote_addr());
                     let Some(handshake_permit) = accept_shared.transport.try_acquire_handshake() else {
-                        eprintln!("[loop] rejecting inbound QUIC connection (handshake cap reached)");
+                        log_rate_limited(
+                            &accept_log_limiter,
+                            "handshake_cap",
+                            &format!("rejecting inbound QUIC connection from={remote_addr} (handshake cap reached)"),
+                        );
                         continue;
                     };
                     let s = accept_shared.clone();
+                    let limiter = accept_log_limiter.clone();
                     tokio::spawn(async move {
                         let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, inc).await;
                         drop(handshake_permit);
                         match accepted {
                             Ok(Ok(conn)) => handle_peer_conn(s, conn, false).await,
-                            Ok(Err(err)) => eprintln!("[loop] incoming QUIC accept error: {err:#}"),
-                            Err(_) => eprintln!("[loop] incoming QUIC handshake timed out"),
+                            Ok(Err(err)) => {
+                                let msg = format!("{err:#}");
+                                log_rate_limited(
+                                    &limiter,
+                                    &format!("accept:{remote_addr}:{msg}"),
+                                    &format!("incoming QUIC accept error from={remote_addr}: {msg}"),
+                                );
+                            }
+                            Err(_) => {
+                                log_rate_limited(
+                                    &limiter,
+                                    &format!("timeout:{remote_addr}"),
+                                    &format!("incoming QUIC handshake timed out from={remote_addr}"),
+                                );
+                            }
                         }
                     });
                 }
@@ -165,6 +338,9 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         }
     });
 
+    // JoinSet also aborts the worker if the daemon future is cancelled.
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(cloud);
     let network_task = tokio::spawn(crate::network::maintain(shared.clone()));
     let reaper_task = tokio::spawn(run_expiry_reaper(shared.clone()));
 
@@ -185,7 +361,9 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
                     let s = shared.clone();
                     tokio::spawn(async move {
                         if let Err(err) = handle_local_client(s, stream).await {
-                            eprintln!("[loop] local client error: {err:#}");
+                            if !is_benign_disconnect(&err) {
+                                eprintln!("[loop] local client error: {err:#}");
+                            }
                         }
                     });
                 }
@@ -193,6 +371,7 @@ pub async fn run_daemon(opts: DaemonOptions) -> Result<()> {
         }
     }
 
+    workers.shutdown().await;
     reaper_task.abort();
     network_task.abort();
     accept_task.abort();
@@ -210,17 +389,18 @@ async fn run_expiry_reaper(shared: SharedDaemon) {
             _ = wait_true(&mut shutdown_rx) => break,
             _ = interval.tick() => {
                 let now = now_unix_secs();
-                let has_expired = shared
+                let (has_expired_targets, has_expired_peers) = shared
                     .store
                     .read(|st| {
-                        st.targets.values().any(|t| t.is_expired(now))
-                            || st
-                                .peers
-                                .values()
-                                .any(|p| p.status == PeerStatus::Allowed && p.is_inbound_expired(now))
+                        (
+                            st.targets.values().any(|t| t.is_expired(now)),
+                            st.peers.values().any(|p| {
+                                p.status == PeerStatus::Allowed && p.is_inbound_expired(now)
+                            }),
+                        )
                     })
                     .await;
-                if !has_expired {
+                if !has_expired_targets && !has_expired_peers {
                     continue;
                 }
                 if let Ok(expired_peers) = shared
@@ -228,6 +408,9 @@ async fn run_expiry_reaper(shared: SharedDaemon) {
                     .update_if(|st| Ok(st.prune_expired()))
                     .await
                 {
+                    if has_expired_targets {
+                        shared.bridge.notify_target_change();
+                    }
                     for id in expired_peers {
                         let outbound = shared
                             .store
@@ -459,6 +642,13 @@ async fn handle_peer_conn(
     drop(conn_permit);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TunnelKindFilter {
+    Any,
+    McpOnly,
+    ServiceOnly,
+}
+
 async fn handle_incoming_peer_stream(
     shared: SharedDaemon,
     conn: iroh::endpoint::Connection,
@@ -473,29 +663,40 @@ async fn handle_incoming_peer_stream(
         read_json_line::<_, PeerRequest>(&mut reader),
     )
     .await
-    .context("Timed out waiting for peer request header")??;
+    .context("Timed out waiting for the other computer")??;
     let Some(req) = req else {
         return Ok(());
     };
 
-    let checked = matches!(
-        &req,
-        PeerRequest::RunCommand { .. } | PeerRequest::OpenMcp { .. }
-    );
+    let checked_cmd = matches!(&req, PeerRequest::RunCommand { .. });
+    let tunnel_filter = match &req {
+        PeerRequest::OpenMcp { .. } => TunnelKindFilter::McpOnly,
+        PeerRequest::OpenService { .. } => TunnelKindFilter::ServiceOnly,
+        _ => TunnelKindFilter::Any,
+    };
     let req = match req {
-        PeerRequest::RunCommand { target, args } => PeerRequest::Run {
+        PeerRequest::RunCommand {
+            target,
+            args,
+            envelope_json,
+        } => PeerRequest::Run {
             target,
             args,
             pty: None,
+            envelope_json,
         },
-        PeerRequest::OpenMcp { target } => PeerRequest::Tunnel {
-            target,
-            args: vec![],
-        },
+        PeerRequest::OpenMcp { target } | PeerRequest::OpenService { target } => {
+            PeerRequest::Tunnel {
+                target,
+                args: vec![],
+            }
+        }
         other => other,
     };
     match req {
-        PeerRequest::RunCommand { .. } | PeerRequest::OpenMcp { .. } => unreachable!(),
+        PeerRequest::RunCommand { .. }
+        | PeerRequest::OpenMcp { .. }
+        | PeerRequest::OpenService { .. } => unreachable!(),
         notice @ (PeerRequest::NetworkRemoved { .. } | PeerRequest::NetworkDeparture { .. }) => {
             let ids = match notice {
                 PeerRequest::NetworkRemoved {
@@ -527,8 +728,13 @@ async fn handle_incoming_peer_stream(
             let result = crate::network::enroll(&shared, &remote_id, code, contact)
                 .await
                 .map_err(|err| err.to_string());
+            let failed = result.is_err();
             write_json_line(&mut send, &PeerResponse::NetworkReply { result }).await?;
             let _ = send.finish();
+            if failed {
+                // Ensure the remote peer receives the rejection reason before closing an unknown conn.
+                let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+            }
         }
         PeerRequest::NetworkSync { roster, contact } => {
             let result = crate::network::receive(&shared, &remote_id, roster, Some(contact))
@@ -560,7 +766,7 @@ async fn handle_incoming_peer_stream(
                                 ok: false,
                                 status: "revoked".into(),
                                 host_name,
-                                error: Some("This peer was revoked on the host.".into()),
+                                error: Some("This computer lost its access on the host.".into()),
                             });
                         }
                     }
@@ -584,6 +790,7 @@ async fn handle_incoming_peer_stream(
             if let Some(reply) = precheck_reject {
                 write_json_line(&mut send, &reply).await?;
                 let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
                 return Ok(());
             }
 
@@ -599,7 +806,7 @@ async fn handle_incoming_peer_stream(
                                     ok: false,
                                     status: "revoked".into(),
                                     host_name,
-                                    error: Some("This peer was revoked on the host.".into()),
+                                    error: Some("This computer lost its access on the host.".into()),
                                 },
                             ));
                         }
@@ -608,10 +815,10 @@ async fn handle_incoming_peer_stream(
                     // A device has one grant. Combining two clocks can silently extend
                     // a temporary share to the lifetime of an existing grant.
                     if st.peers.get(&remote_id).is_some_and(|p|p.allows_inbound())
-                        && st.invites.get(&code_hash).is_some_and(|i|i.grant_ttl_secs.is_some() || i.allow_targets.is_some()) {
+                        && st.invites.get(&code_hash).is_some_and(|i|i.grant_ttl_secs.is_some() || i.allow_targets.is_some() || i.full_access) {
                         return Ok((false,PeerResponse::JoinReply{
                             ok:false,status:"rejected".into(),host_name,
-                            error:Some("Already connected. Ask the owner to update the existing grant.".into())
+                            error:Some("Already connected. Ask the person who owns that computer to change the existing access.".into())
                         }));
                     }
                     let consumed = match st.consume_invite(&code) {
@@ -641,12 +848,37 @@ async fn handle_incoming_peer_stream(
                         .grant_ttl_secs
                         .map(|ttl| now.saturating_add(ttl));
 
-                    let (allow_targets, full_access, expires_at) = if was_allowed {
-                        let prev = existing.as_ref().unwrap();
-                        (prev.allow_targets.clone(), prev.full_access, prev.expires_at)
+                    let invite_allow_targets = if consumed.full_access {
+                        None
                     } else {
-                        (consumed.allow_targets, false, invite_expires)
+                        Some(consumed.allow_targets.unwrap_or_default())
                     };
+                    let (allow_targets, full_access, expires_at, pending_grant_ttl_secs) =
+                        if was_allowed {
+                            let prev = existing.as_ref().unwrap();
+                            (
+                                prev.allow_targets.clone(),
+                                prev.full_access,
+                                prev.expires_at,
+                                None,
+                            )
+                        } else if status == PeerStatus::Allowed {
+                            (
+                                invite_allow_targets,
+                                consumed.full_access,
+                                invite_expires,
+                                None,
+                            )
+                        } else {
+                            // Carry invite grant TTL until the owner runs `loop allow` so the
+                            // TTL clock starts at approval and is never silently discarded.
+                            (
+                                invite_allow_targets,
+                                consumed.full_access,
+                                None,
+                                consumed.grant_ttl_secs,
+                            )
+                        };
 
                     // Keep our existing locally pinned label if already enrolled so a remote peer
                     // cannot rename itself to collide with another peer.
@@ -654,6 +886,10 @@ async fn handle_incoming_peer_stream(
                         .as_ref()
                         .map(|p| p.name.clone())
                         .unwrap_or(clean_name);
+                    let (cached_targets, cached_targets_at) = existing
+                        .as_ref()
+                        .map(|p| (p.cached_targets.clone(), p.cached_targets_at))
+                        .unwrap_or_else(|| (vec![], None));
 
                     st.peers.insert(
                         remote_id.clone(),
@@ -665,8 +901,11 @@ async fn handle_incoming_peer_stream(
                             allow_targets,
                             full_access,
                             expires_at,
+                            pending_grant_ttl_secs,
                             addrs,
                             relay_url,
+                            cached_targets,
+                            cached_targets_at,
                             updated_at: now,
                         },
                     );
@@ -692,8 +931,12 @@ async fn handle_incoming_peer_stream(
                     error: Some(format!("Failed to persist join: {err}")),
                 },
             };
+            let failed = matches!(&reply, PeerResponse::JoinReply { ok: false, .. });
             write_json_line(&mut send, &reply).await?;
             let _ = send.finish();
+            if failed {
+                let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+            }
         }
 
         PeerRequest::Map => {
@@ -708,7 +951,7 @@ async fn handle_incoming_peer_stream(
                             machine,
                             targets: vec![],
                             access: Some(PeerStatus::Denied),
-                            error: Some("Peer is not enrolled on this host.".into()),
+                            error: Some("This computer is not known on the host.".into()),
                         };
                     };
                     if !peer.allows_inbound() {
@@ -719,7 +962,7 @@ async fn handle_incoming_peer_stream(
                             targets: vec![],
                             access: Some(eff),
                             error: Some(format!(
-                                "Peer inbound status is \"{}\"; host must run `loop allow {}`.",
+                                "Access on the host is \"{}\". There, run `loop allow {} --only <items>` (or `--all`).",
                                 eff.as_str(),
                                 short_device_id(&remote_id)
                             )),
@@ -728,8 +971,30 @@ async fn handle_incoming_peer_stream(
                     let targets: Vec<TargetSummary> = st
                         .targets
                         .values()
-                        .filter(|t| peer_may_access_target(peer, t))
-                        .map(target_to_summary)
+                        .filter_map(|t| {
+                            let policy = peer_action_policy(peer, t)?;
+                            let mut summary = target_to_summary(t);
+                            if let Some(caller_list) = policy.caller_allow {
+                                if summary.kind == "mcp" {
+                                    if summary.allowed_tools.is_empty() {
+                                        summary.allowed_tools = caller_list;
+                                    } else {
+                                        summary.allowed_tools.retain(|existing| {
+                                            caller_list.iter().any(|p| action_match(p, existing))
+                                        });
+                                    }
+                                } else if summary.kind == "cmd" {
+                                    if summary.allowed_subcommands.is_empty() {
+                                        summary.allowed_subcommands = caller_list;
+                                    } else {
+                                        summary.allowed_subcommands.retain(|existing| {
+                                            caller_list.iter().any(|p| action_match(p, existing))
+                                        });
+                                    }
+                                }
+                            }
+                            Some(summary)
+                        })
                         .collect();
                     PeerResponse::MapReply {
                         access: None,
@@ -741,11 +1006,54 @@ async fn handle_incoming_peer_stream(
                 })
                 .await;
 
+            let failed = matches!(&reply, PeerResponse::MapReply { ok: false, .. });
             write_json_line(&mut send, &reply).await?;
             let _ = send.finish();
+            if failed {
+                let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+            }
         }
 
-        PeerRequest::Run { target, args, pty } => {
+        PeerRequest::Run {
+            target,
+            args,
+            pty,
+            envelope_json,
+        } => {
+            if let Some(ref raw_env) = envelope_json {
+                let validation_err = match crate::envelope::AutonomousEnvelope::from_json_strict(raw_env) {
+                    Ok(env) => {
+                        if env.signature.is_some() || env.signer_public_key.is_some() {
+                            if let Err(e) = env.verify_envelope_signature() {
+                                Some(format!("Envelope signature verification failed: {e}"))
+                            } else if env.expires_at_unix.is_some_and(|exp| now_unix_secs() >= exp) {
+                                Some("Autonomous envelope has expired".into())
+                            } else {
+                                None
+                            }
+                        } else if env.expires_at_unix.is_some_and(|exp| now_unix_secs() >= exp) {
+                            Some("Autonomous envelope has expired".into())
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) => Some(format!("Invalid envelope_json: {e}")),
+                };
+                if let Some(err_msg) = validation_err {
+                    write_json_line(
+                        &mut send,
+                        &RunServerMsg::Exit {
+                            code: 126,
+                            timed_out: false,
+                            truncated: false,
+                            error: Some(err_msg),
+                        },
+                    )
+                    .await?;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+            }
             let Some(_run_permit) = shared.transport.try_acquire_run() else {
                 write_json_line(
                     &mut send,
@@ -754,7 +1062,7 @@ async fn handle_incoming_peer_stream(
                         timed_out: false,
                         truncated: false,
                         error: Some(
-                            "Host command concurrency limit reached; retry shortly.".into(),
+                            "The host is busy running other commands. Try again in a moment.".into(),
                         ),
                     },
                 )
@@ -768,13 +1076,13 @@ async fn handle_incoming_peer_stream(
                 .read(|st| {
                     let now = now_unix_secs();
                     let Some(peer) = st.peers.get(&remote_id) else {
-                        return Err((126, "Peer is not enrolled on this host.".to_string()));
+                        return Err((126, "This computer is not known on the host.".to_string()));
                     };
                     if !peer.allows_inbound() {
                         return Err((
                             126,
                             format!(
-                                "Peer inbound status is \"{}\", not allowed.",
+                                "Access on the host is \"{}\", which is not allowed.",
                                 peer.effective_status(now).as_str()
                             ),
                         ));
@@ -787,29 +1095,69 @@ async fn handle_incoming_peer_stream(
                     else {
                         return Err((
                             127,
-                            format!("Target \"{target}\" is not exposed on this host."),
+                            format!("\"{target}\" is not shared on this computer."),
                         ));
                     };
-                    if checked && exposed.kind_str()!="cmd" {return Err((126,"Command has changed. Refresh tools.".into()));}
-                    if !peer_may_access_target(peer, &exposed) {
+                    if checked_cmd && exposed.kind_str() != "cmd" {
+                        return Err((126, "This command has changed. Look up the actions again.".into()));
+                    }
+                    let Some(action_policy) = peer_action_policy(peer, &exposed) else {
                         let msg = if exposed.requires_full_access() && !peer.full_access {
-                            format!(
-                                "Target \"{target}\" requires trusted full access (host must run `loop allow {} --all`).",
-                                peer.name
-                            )
+                            let network_managed = st
+                                .network
+                                .as_ref()
+                                .is_some_and(|n| n.managed.contains(&remote_id));
+                            if network_managed {
+                                format!(
+                                    "\"{target}\" needs full access (on the host, run `loop network share --all` or `loop allow {} --all`).",
+                                    peer.name
+                                )
+                            } else {
+                                format!(
+                                    "\"{target}\" needs full access (on the host, run `loop allow {} --all`).",
+                                    peer.name
+                                )
+                            }
                         } else {
-                            format!("Peer is not allowed to access target \"{target}\".")
+                            format!("This computer is not allowed to use \"{target}\".")
                         };
                         return Err((126, msg));
+                    };
+                    if exposed.kind_str() == "cmd" && action_policy.caller_allow.is_some() {
+                        let allowed = args
+                            .first()
+                            .is_some_and(|sub| action_policy.allows(sub));
+                        if !allowed {
+                            let label = args.first().map(String::as_str).unwrap_or("<none>");
+                            return Err((
+                                126,
+                                format!(
+                                    "Action \"{label}\" is not allowed for \"{target}\" by this share."
+                                ),
+                            ));
+                        }
                     }
                     let deadline = min_expiry(peer.expires_at, exposed.expires_at());
-                    Ok((exposed, deadline))
+                    Ok((peer.name.clone(), exposed, deadline))
                 })
                 .await;
 
-            let (exposed, deadline) = match auth_res {
+            let (peer_label, exposed, deadline) = match auth_res {
                 Ok(v) => v,
                 Err((code, msg)) => {
+                    audit::record(
+                        shared.store.data_dir(),
+                        ActivityEntry {
+                            ts: now_unix_secs(),
+                            caller: format!("peer:{}", short_device_id(&remote_id)),
+                            caller_id: Some(short_device_id(&remote_id)),
+                            app: target.clone(),
+                            action: args.first().cloned(),
+                            kind: "cmd".into(),
+                            outcome: "denied".into(),
+                            detail: Some(msg.clone()),
+                        },
+                    );
                     write_json_line(
                         &mut send,
                         &RunServerMsg::Exit {
@@ -824,6 +1172,19 @@ async fn handle_incoming_peer_stream(
                     return Ok(());
                 }
             };
+            audit::record(
+                shared.store.data_dir(),
+                ActivityEntry {
+                    ts: now_unix_secs(),
+                    caller: format!("peer:{peer_label}"),
+                    caller_id: Some(short_device_id(&remote_id)),
+                    app: exposed.name().to_string(),
+                    action: args.first().cloned(),
+                    kind: exposed.kind_str().into(),
+                    outcome: "allowed".into(),
+                    detail: None,
+                },
+            );
 
             let (cancel_rx, _cancel_guard) =
                 spawn_peer_cancel_monitor(&shared, &conn, remote_ep, deadline).await;
@@ -862,11 +1223,11 @@ async fn handle_incoming_peer_stream(
                 .read(|st| {
                     let now = now_unix_secs();
                     let Some(peer) = st.peers.get(&remote_id) else {
-                        return Err("Peer is not enrolled on this host.".to_string());
+                        return Err("This computer is not known on the host.".to_string());
                     };
                     if !peer.allows_inbound() {
                         return Err(format!(
-                            "Access denied for tunnel target \"{target}\" (peer status: {}).",
+                            "Access to \"{target}\" was refused (status: {}).",
                             peer.effective_status(now).as_str()
                         ));
                     }
@@ -876,23 +1237,44 @@ async fn handle_incoming_peer_stream(
                         .filter(|t| !t.is_expired(now))
                         .cloned()
                     else {
-                        return Err(format!("Target \"{target}\" is not exposed on this host."));
+                        return Err(format!("\"{target}\" is not shared on this computer."));
                     };
-                    if !peer_may_access_target(peer, &exposed) {
-                        return Err(format!("Access denied for tunnel target \"{target}\"."));
-                    }
-                    if checked && exposed.kind_str() != "mcp" {
-                        return Err("This is not a shared MCP server.".into());
+                    let Some(action_policy) = peer_action_policy(peer, &exposed) else {
+                        return Err(format!("Access to \"{target}\" was refused."));
+                    };
+                    match tunnel_filter {
+                        TunnelKindFilter::McpOnly if exposed.kind_str() != "mcp" => {
+                            return Err("This is not a shared MCP app.".into());
+                        }
+                        TunnelKindFilter::ServiceOnly
+                            if !matches!(exposed.kind_str(), "tcp" | "unix") =>
+                        {
+                            return Err("This is not a shared service on a computer.".into());
+                        }
+                        _ => {}
                     }
                     validate_pipe_invocation(&exposed, &args).map_err(|e| e.to_string())?;
                     let deadline = min_expiry(peer.expires_at, exposed.expires_at());
-                    Ok((exposed, deadline))
+                    Ok((peer.name.clone(), exposed, action_policy, deadline))
                 })
                 .await;
 
-            let (exposed, deadline) = match auth_res {
+            let (peer_label, exposed, action_policy, deadline) = match auth_res {
                 Ok(v) => v,
                 Err(msg) => {
+                    audit::record(
+                        shared.store.data_dir(),
+                        ActivityEntry {
+                            ts: now_unix_secs(),
+                            caller: format!("peer:{}", short_device_id(&remote_id)),
+                            caller_id: Some(short_device_id(&remote_id)),
+                            app: target.clone(),
+                            action: None,
+                            kind: "tunnel".into(),
+                            outcome: "denied".into(),
+                            detail: Some(msg.clone()),
+                        },
+                    );
                     write_json_line(
                         &mut send,
                         &PeerResponse::TunnelReply {
@@ -905,6 +1287,18 @@ async fn handle_incoming_peer_stream(
                     return Ok(());
                 }
             };
+            let peer_audit = AuditContext {
+                data_dir: shared.store.data_dir().to_path_buf(),
+                caller: format!("peer:{peer_label}"),
+                caller_id: Some(short_device_id(&remote_id)),
+                app: exposed.name().to_string(),
+                kind: exposed.kind_str().into(),
+            };
+            if !matches!(exposed, ExposedTarget::Pipe { mcp: true, .. })
+                || action_policy.is_unrestricted()
+            {
+                peer_audit.record(None, "allowed", None);
+            }
 
             let (mut cancel_rx, _cancel_guard) =
                 spawn_peer_cancel_monitor(&shared, &conn, remote_ep, deadline).await;
@@ -1016,6 +1410,7 @@ async fn handle_incoming_peer_stream(
                     }
                 }
                 ExposedTarget::Pipe {
+                    mcp,
                     program,
                     fixed_args,
                     cwd,
@@ -1027,7 +1422,7 @@ async fn handle_incoming_peer_stream(
                             &mut send,
                             &PeerResponse::TunnelReply {
                                 ok: false,
-                                error: Some("Host process concurrency limit reached.".into()),
+                                error: Some("The host is busy running other programs. Try again in a moment.".into()),
                             },
                         )
                         .await?;
@@ -1050,7 +1445,19 @@ async fn handle_incoming_peer_stream(
                                 },
                             )
                             .await?;
-                            bridge_pipe_child(reader, send, spawned, cancel_rx).await;
+                            if mcp && !action_policy.is_unrestricted() {
+                                bridge_mcp_pipe_child(
+                                    reader,
+                                    send,
+                                    spawned,
+                                    action_policy,
+                                    Some(peer_audit),
+                                    cancel_rx,
+                                )
+                                .await;
+                            } else {
+                                bridge_pipe_child(reader, send, spawned, cancel_rx).await;
+                            }
                         }
                         Err(err) => {
                             write_json_line(
@@ -1071,7 +1478,7 @@ async fn handle_incoming_peer_stream(
                         &PeerResponse::TunnelReply {
                             ok: false,
                             error: Some(format!(
-                                "Target \"{target}\" is a command target; use `loop run` instead."
+                                "\"{target}\" is a program; run `loop use` without `--listen`."
                             )),
                         },
                     )
@@ -1174,6 +1581,125 @@ async fn wait_true(rx: &mut watch::Receiver<bool>) {
 
 /* ---------- Local Unix Control Socket Handler ---------- */
 
+// The CLI's agent::reserve lives in the binary. Share its operations/<sha256(id)>
+// namespace and exclusive-create rule here in the library. Never remove a claim,
+// even if the process dies before writing its binding or receiving an exit frame.
+pub(crate) fn control_receipt(
+    root: PathBuf,
+    req: crate::protocol::ReceiptRequest,
+) -> Result<DaemonData> {
+    use crate::protocol::{ReceiptAction, ReceiptOutcome};
+    use std::fs::File;
+    use std::io::Write;
+
+    let hash_valid = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    anyhow::ensure!(
+        hash_valid(&req.caller_scope)
+            && hash_valid(&req.digest)
+            && !req.operation_id.trim().is_empty()
+            && req.operation_id.len() <= 512
+            && !req.target.trim().is_empty()
+            && req.target.len() <= 1024
+            && matches!(req.action, ReceiptAction::Complete) == req.outcome.is_some(),
+        "Invalid operation receipt request."
+    );
+    let key = serde_json::to_vec(&(&req.caller_scope, &req.operation_id))?;
+    let receipt_id = format!("cloud_{}", sha256_hex(&key));
+    let binding = sha256_hex(&serde_json::to_vec(&(&req.target, &req.digest))?);
+    anyhow::ensure!(root.is_dir(), "Loop data directory unavailable.");
+    let dir = root.join("operations");
+    ensure_private_dir(&dir)?;
+    let claim = dir.join(sha256_hex(receipt_id.as_bytes()));
+    let completion = claim.with_extension("outcome");
+    let persist = |path: &std::path::Path, bytes: &[u8]| -> Result<()> {
+        let mut file = File::create_new(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        File::open(&dir)?.sync_all()?;
+        Ok(())
+    };
+    let reply = |status: &str| DaemonData::Control {
+        receipt_id: receipt_id.clone(),
+        status: status.to_owned(),
+    };
+    if matches!(req.action, ReceiptAction::Reserve) {
+        persist(&claim, binding.as_bytes()).context("Cannot reserve this operation ID")?;
+        return Ok(reply("reserved"));
+    }
+    if !claim.try_exists()? && matches!(req.action, ReceiptAction::Status) {
+        return Ok(reply("missing"));
+    }
+    anyhow::ensure!(
+        std::fs::read_to_string(&claim)? == binding,
+        "Operation ID already reserved for a different command or computer."
+    );
+    if let Some(outcome) = req.outcome {
+        let encoded = serde_json::to_vec(&outcome)?;
+        if let Err(err) = persist(&completion, &encoded) {
+            // A repeated completion is safe only for an identical terminal state.
+            if !err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+                || std::fs::read(&completion)? != encoded
+            {
+                return Err(err);
+            }
+        }
+    }
+    if !completion.try_exists()? {
+        return Ok(reply("reserved"));
+    }
+    Ok(reply(
+        match serde_json::from_slice(&std::fs::read(completion)?)? {
+            ReceiptOutcome::Succeeded => "succeeded",
+            ReceiptOutcome::Failed => "failed",
+            ReceiptOutcome::Unknown => "unknown",
+        },
+    ))
+}
+
+/// Verifies an optional `capability_token` from a control-socket request with the daemon's
+/// trusted issuer key (`LOOP_TRUSTED_ISSUER_KEY`). Returns `None` when no token was sent, so
+/// requests without one behave exactly as before.
+pub(crate) fn verify_socket_capability(
+    capability_token: Option<&str>,
+) -> Result<Option<crate::envelope::AutonomousEnvelope>> {
+    let Some(token) = capability_token else {
+        return Ok(None);
+    };
+    let trusted_key = std::env::var(crate::envelope::TRUSTED_ISSUER_KEY_ENV).ok();
+    crate::envelope::verify_socket_capability_token(token, trusted_key.as_deref(), now_unix_secs())
+        .map(Some)
+}
+
+/// Requires an optional socket capability token to allow `target` (and `action`, if any).
+fn authorize_socket_capability(
+    capability_token: Option<&str>,
+    target: &str,
+    action: Option<&str>,
+) -> Result<()> {
+    match verify_socket_capability(capability_token)? {
+        Some(capability) => crate::envelope::enforce_capability_target(&capability, target, action),
+        None => Ok(()),
+    }
+}
+
+async fn write_run_rejection(
+    mut w: tokio::net::unix::OwnedWriteHalf,
+    err: anyhow::Error,
+) -> Result<()> {
+    write_json_line(
+        &mut w,
+        &RunServerMsg::Exit {
+            code: 126,
+            timed_out: false,
+            truncated: false,
+            error: Some(format!("{err:#}")),
+        },
+    )
+    .await
+}
+
 async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result<()> {
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -1188,18 +1714,77 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
     };
 
     match req {
-        DaemonRequest::RunCommand { target, args } => {
-            return handle_local_run(shared, target, args, None, reader, w, true).await;
+        DaemonRequest::RunCommand {
+            target,
+            args,
+            envelope_json,
+            capability_token,
+        } => {
+            let action = args.first().map(String::as_str);
+            if let Err(err) = authorize_socket_capability(capability_token.as_deref(), &target, action)
+            {
+                return write_run_rejection(w, err).await;
+            }
+            return handle_local_run(shared, target, args, None, envelope_json, reader, w, true)
+                .await;
         }
-        DaemonRequest::OpenMcp { target } => {
-            return handle_local_tunnel(shared, target, vec![], reader, w, true).await;
+        DaemonRequest::OpenMcp {
+            target,
+            capability_token,
+        } => {
+            if let Err(err) =
+                authorize_socket_capability(capability_token.as_deref(), &target, None)
+            {
+                let mut w = w;
+                return write_json_line(&mut w, &DaemonReply::err(format!("{err:#}"))).await;
+            }
+            return handle_local_tunnel(
+                shared,
+                target,
+                vec![],
+                reader,
+                w,
+                TunnelKindFilter::McpOnly,
+            )
+            .await;
         }
-        DaemonRequest::Run { target, args, pty } => {
-            handle_local_run(shared, target, args, pty, reader, w,false).await?;
+        DaemonRequest::OpenService {
+            target,
+            capability_token,
+        } => {
+            if let Err(err) =
+                authorize_socket_capability(capability_token.as_deref(), &target, None)
+            {
+                let mut w = w;
+                return write_json_line(&mut w, &DaemonReply::err(format!("{err:#}"))).await;
+            }
+            return handle_local_tunnel(
+                shared,
+                target,
+                vec![],
+                reader,
+                w,
+                TunnelKindFilter::ServiceOnly,
+            )
+            .await;
+        }
+        DaemonRequest::Run {
+            target,
+            args,
+            pty,
+            envelope_json,
+            capability_token,
+        } => {
+            if let Err(err) =
+                authorize_socket_capability(capability_token.as_deref(), &target, None)
+            {
+                return write_run_rejection(w, err).await;
+            }
+            handle_local_run(shared, target, args, pty, envelope_json, reader, w, false).await?;
             return Ok(());
         }
         DaemonRequest::Tunnel { target, args } => {
-            handle_local_tunnel(shared, target, args, reader, w,false).await?;
+            handle_local_tunnel(shared, target, args, reader, w, TunnelKindFilter::Any).await?;
             return Ok(());
         }
         DaemonRequest::Shutdown => {
@@ -1222,11 +1807,13 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_local_run<R, W>(
     shared: SharedDaemon,
     raw_target: String,
     args: Vec<String>,
     pty: Option<PtySize>,
+    envelope_json: Option<String>,
     mut client_reader: BufReader<R>,
     mut client_writer: W,
     checked: bool,
@@ -1235,8 +1822,42 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let ep_id = shared.transport.endpoint_id();
-    let route = match resolve_route(&shared.store, &ep_id, &raw_target).await {
+    if let Some(ref raw_env) = envelope_json {
+        let validation_err = match crate::envelope::AutonomousEnvelope::from_json_strict(raw_env) {
+            Ok(env) => {
+                if (env.signature.is_some() || env.signer_public_key.is_some())
+                    && env.verify_envelope_signature().is_err()
+                {
+                    Some("Envelope signature verification failed".into())
+                } else if env.expires_at_unix.is_some_and(|exp| now_unix_secs() >= exp) {
+                    Some("Autonomous envelope has expired".into())
+                } else {
+                    None
+                }
+            }
+            Err(e) => Some(format!("Invalid envelope_json: {e}")),
+        };
+        if let Some(err_msg) = validation_err {
+            write_json_line(
+                &mut client_writer,
+                &RunServerMsg::Exit {
+                    code: 126,
+                    timed_out: false,
+                    truncated: false,
+                    error: Some(err_msg),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let s_for_cb = shared.clone();
+    let route = match resolve_route(&shared.store, &shared.transport, &raw_target, move |conn| {
+        spawn_outbound_acceptor(&s_for_cb, conn)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             write_json_line(
@@ -1262,7 +1883,7 @@ where
                         code: 126,
                         timed_out: false,
                         truncated: false,
-                        error: Some("Command has changed. Refresh tools.".into()),
+                        error: Some("This command has changed. Look up the actions again.".into()),
                     },
                 )
                 .await;
@@ -1274,7 +1895,7 @@ where
                         code: 126,
                         timed_out: false,
                         truncated: false,
-                        error: Some("Host command concurrency limit reached.".into()),
+                        error: Some("The host is busy running other commands. Try again in a moment.".into()),
                     },
                 )
                 .await?;
@@ -1313,7 +1934,7 @@ where
                             code: 1,
                             timed_out: false,
                             truncated: false,
-                            error: Some(format!("Failed to reach peer \"{}\": {e:#}", peer.name)),
+                            error: Some(format!("Could not reach \"{}\": {e:#}", peer.name)),
                         },
                     )
                     .await?;
@@ -1330,12 +1951,14 @@ where
                     PeerRequest::RunCommand {
                         target: target_name,
                         args,
+                        envelope_json,
                     }
                 } else {
                     PeerRequest::Run {
                         target: target_name,
                         args,
                         pty,
+                        envelope_json,
                     }
                 },
             )
@@ -1397,10 +2020,10 @@ where
             if !saw_exit {
                 let err_msg = match stream_err {
                     Some(ref e) if e.to_lowercase().contains("peer revoked") => {
-                        "Peer access was revoked by the remote host.".to_string()
+                        "The other computer ended this computer’s access.".to_string()
                     }
-                    Some(e) => format!("Remote connection closed: {e}"),
-                    None => "Remote peer closed the command stream unexpectedly.".to_string(),
+                    Some(e) => format!("The connection to the other computer closed: {e}"),
+                    None => "The other computer closed the connection unexpectedly.".to_string(),
                 };
                 let _ = write_json_line(
                     &mut client_writer,
@@ -1426,10 +2049,14 @@ async fn handle_local_tunnel(
     args: Vec<String>,
     client_reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut client_writer: tokio::net::unix::OwnedWriteHalf,
-    checked: bool,
+    filter: TunnelKindFilter,
 ) -> Result<()> {
-    let ep_id = shared.transport.endpoint_id();
-    let route = match resolve_route(&shared.store, &ep_id, &raw_target).await {
+    let s_for_cb = shared.clone();
+    let route = match resolve_route(&shared.store, &shared.transport, &raw_target, move |conn| {
+        spawn_outbound_acceptor(&s_for_cb, conn)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             write_json_line(&mut client_writer, &DaemonReply::err(e.to_string())).await?;
@@ -1439,12 +2066,22 @@ async fn handle_local_tunnel(
 
     match route {
         ResolvedRoute::Local { target } => {
-            if checked && target.kind_str() != "mcp" {
-                return write_json_line(
-                    &mut client_writer,
-                    &DaemonReply::err("This is not a shared MCP server."),
-                )
-                .await;
+            match filter {
+                TunnelKindFilter::McpOnly if target.kind_str() != "mcp" => {
+                    return write_json_line(
+                        &mut client_writer,
+                        &DaemonReply::err("This is not a shared MCP app."),
+                    )
+                    .await;
+                }
+                TunnelKindFilter::ServiceOnly if !matches!(target.kind_str(), "tcp" | "unix") => {
+                    return write_json_line(
+                        &mut client_writer,
+                        &DaemonReply::err("This is not a shared service on a computer."),
+                    )
+                    .await;
+                }
+                _ => {}
             }
             if let Err(err) = validate_pipe_invocation(&target, &args) {
                 write_json_line(&mut client_writer, &DaemonReply::err(err.to_string())).await?;
@@ -1455,12 +2092,20 @@ async fn handle_local_tunnel(
             if *shutdown_rx.borrow() {
                 let _ = write_json_line(
                     &mut client_writer,
-                    &DaemonReply::err("Daemon is shutting down or target expired."),
+                    &DaemonReply::err("Loop is shutting down, or this app has expired."),
                 )
                 .await;
                 return Ok(());
             }
 
+            let local_action_policy = ActionPolicy::for_target(&target);
+            let local_audit = AuditContext {
+                data_dir: shared.store.data_dir().to_path_buf(),
+                caller: "local".into(),
+                caller_id: None,
+                app: target.name().to_string(),
+                kind: target.kind_str().into(),
+            };
             match target {
                 ExposedTarget::Tcp { addr, .. } => {
                     let conn_res = tokio::select! {
@@ -1472,7 +2117,7 @@ async fn handle_local_tunnel(
                             if *shutdown_rx.borrow() {
                                 let _ = write_json_line(
                                     &mut client_writer,
-                                    &DaemonReply::err("Daemon is shutting down."),
+                                    &DaemonReply::err("Loop is shutting down."),
                                 )
                                 .await;
                                 return Ok(());
@@ -1481,6 +2126,7 @@ async fn handle_local_tunnel(
                                 &mut client_writer,
                                 &DaemonReply::ok(DaemonData::TunnelReady(TunnelReadyReply {
                                     ok: true,
+                                    remote_unverified: false,
                                 })),
                             )
                             .await?;
@@ -1511,7 +2157,7 @@ async fn handle_local_tunnel(
                         None => {
                             let _ = write_json_line(
                                 &mut client_writer,
-                                &DaemonReply::err("Daemon is shutting down."),
+                                &DaemonReply::err("Loop is shutting down."),
                             )
                             .await;
                             return Ok(());
@@ -1528,7 +2174,7 @@ async fn handle_local_tunnel(
                             if *shutdown_rx.borrow() {
                                 let _ = write_json_line(
                                     &mut client_writer,
-                                    &DaemonReply::err("Daemon is shutting down."),
+                                    &DaemonReply::err("Loop is shutting down."),
                                 )
                                 .await;
                                 return Ok(());
@@ -1537,6 +2183,7 @@ async fn handle_local_tunnel(
                                 &mut client_writer,
                                 &DaemonReply::ok(DaemonData::TunnelReady(TunnelReadyReply {
                                     ok: true,
+                                    remote_unverified: false,
                                 })),
                             )
                             .await?;
@@ -1567,7 +2214,7 @@ async fn handle_local_tunnel(
                         None => {
                             let _ = write_json_line(
                                 &mut client_writer,
-                                &DaemonReply::err("Daemon is shutting down."),
+                                &DaemonReply::err("Loop is shutting down."),
                             )
                             .await;
                             return Ok(());
@@ -1575,6 +2222,7 @@ async fn handle_local_tunnel(
                     }
                 }
                 ExposedTarget::Pipe {
+                    mcp,
                     program,
                     fixed_args,
                     cwd,
@@ -1584,7 +2232,7 @@ async fn handle_local_tunnel(
                     let Some(_run_permit) = shared.transport.try_acquire_run() else {
                         write_json_line(
                             &mut client_writer,
-                            &DaemonReply::err("Host process concurrency limit reached."),
+                            &DaemonReply::err("The host is busy running other programs. Try again in a moment."),
                         )
                         .await?;
                         return Ok(());
@@ -1601,11 +2249,29 @@ async fn handle_local_tunnel(
                                 &mut client_writer,
                                 &DaemonReply::ok(DaemonData::TunnelReady(TunnelReadyReply {
                                     ok: true,
+                                    remote_unverified: false,
                                 })),
                             )
                             .await?;
-                            bridge_pipe_child(client_reader, client_writer, spawned, shutdown_rx)
+                            if mcp && !local_action_policy.is_unrestricted() {
+                                bridge_mcp_pipe_child(
+                                    client_reader,
+                                    client_writer,
+                                    spawned,
+                                    local_action_policy,
+                                    Some(local_audit),
+                                    shutdown_rx,
+                                )
                                 .await;
+                            } else {
+                                bridge_pipe_child(
+                                    client_reader,
+                                    client_writer,
+                                    spawned,
+                                    shutdown_rx,
+                                )
+                                .await;
+                            }
                         }
                         Err(err) => {
                             write_json_line(
@@ -1620,7 +2286,7 @@ async fn handle_local_tunnel(
                     write_json_line(
                         &mut client_writer,
                         &DaemonReply::err(format!(
-                            "Target \"{name}\" is a command target; use `loop run` instead."
+                            "\"{name}\" is a program; run `loop use` without `--listen`."
                         )),
                     )
                     .await?;
@@ -1638,7 +2304,7 @@ async fn handle_local_tunnel(
                 Err(e) => {
                     write_json_line(
                         &mut client_writer,
-                        &DaemonReply::err(format!("Failed to connect to peer: {e:#}")),
+                        &DaemonReply::err(format!("Could not connect to the other computer: {e:#}")),
                     )
                     .await?;
                     return Ok(());
@@ -1650,15 +2316,17 @@ async fn handle_local_tunnel(
 
             write_json_line(
                 &mut quic_send,
-                &if checked {
-                    PeerRequest::OpenMcp {
+                &match filter {
+                    TunnelKindFilter::McpOnly => PeerRequest::OpenMcp {
                         target: target_name,
-                    }
-                } else {
-                    PeerRequest::Tunnel {
+                    },
+                    TunnelKindFilter::ServiceOnly => PeerRequest::OpenService {
+                        target: target_name,
+                    },
+                    TunnelKindFilter::Any => PeerRequest::Tunnel {
                         target: target_name,
                         args,
-                    }
+                    },
                 },
             )
             .await?;
@@ -1674,7 +2342,7 @@ async fn handle_local_tunnel(
                 Ok(Ok(None)) => {
                     write_json_line(
                         &mut client_writer,
-                        &DaemonReply::err("Peer closed tunnel before reply."),
+                        &DaemonReply::err("The other computer closed the connection before it answered."),
                     )
                     .await?;
                     return Ok(());
@@ -1682,7 +2350,7 @@ async fn handle_local_tunnel(
                 Ok(Err(e)) => {
                     write_json_line(
                         &mut client_writer,
-                        &DaemonReply::err(format!("Invalid tunnel reply from peer: {e}")),
+                        &DaemonReply::err(format!("Invalid answer from the other computer: {e}")),
                     )
                     .await?;
                     return Ok(());
@@ -1690,7 +2358,7 @@ async fn handle_local_tunnel(
                 Err(_) => {
                     write_json_line(
                         &mut client_writer,
-                        &DaemonReply::err("Timed out waiting for peer tunnel reply."),
+                        &DaemonReply::err("Timed out waiting for the other computer."),
                     )
                     .await?;
                     return Ok(());
@@ -1701,7 +2369,10 @@ async fn handle_local_tunnel(
                 PeerResponse::TunnelReply { ok: true, .. } => {
                     write_json_line(
                         &mut client_writer,
-                        &DaemonReply::ok(DaemonData::TunnelReady(TunnelReadyReply { ok: true })),
+                        &DaemonReply::ok(DaemonData::TunnelReady(TunnelReadyReply {
+                            ok: true,
+                            remote_unverified: false,
+                        })),
                     )
                     .await?;
                     let client_leftover = client_reader.buffer().to_vec();
@@ -1744,14 +2415,14 @@ async fn handle_local_tunnel(
                 PeerResponse::TunnelReply { ok: false, error } => {
                     write_json_line(
                         &mut client_writer,
-                        &DaemonReply::err(error.unwrap_or_else(|| "Peer refused tunnel.".into())),
+                        &DaemonReply::err(error.unwrap_or_else(|| "The other computer refused.".into())),
                     )
                     .await?;
                 }
                 _ => {
                     write_json_line(
                         &mut client_writer,
-                        &DaemonReply::err("Unexpected peer response to tunnel."),
+                        &DaemonReply::err("The other computer sent an unexpected answer."),
                     )
                     .await?;
                 }

@@ -2,6 +2,7 @@
 // Fail-closed command execution (no implicit shell, minimal env allowlist, process-group
 // isolation, timeout, peer-revocation/cancellation propagation, output cap, and streaming).
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,12 +14,14 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex};
 
+use crate::audit::AuditContext;
 use crate::protocol::{
-    b64_decode, b64_encode, read_json_line, write_json_line, RunClientMsg, RunServerMsg,
+    b64_decode, b64_encode, read_json_line, read_json_line_capped, write_json_line,
+    write_json_line_capped, RunClientMsg, RunServerMsg, MAX_MCP_FRAME_BYTES,
 };
 use crate::state::{ExposedTarget, MAX_CMD_TIMEOUT_SECS};
 use crate::sys::kill_process_group;
-use crate::whitelist::validate_cmd_invocation;
+use crate::whitelist::{validate_cmd_invocation, ActionPolicy};
 
 pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB total stdout+stderr cap
 pub(crate) const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -102,7 +105,7 @@ where
                 return send_exit_error(
                     &client_writer,
                     126,
-                    "Open target requires a program after `--`".into(),
+                    "This app needs a program after `--`".into(),
                 )
                 .await;
             };
@@ -115,7 +118,7 @@ where
                 *timeout_secs,
             )
         }
-        _ => return Err(anyhow!("Not an executable command target")),
+        _ => return Err(anyhow!("This app cannot run programs")),
     };
 
     let mut cmd = Command::new(program);
@@ -282,7 +285,7 @@ where
             _ = wait_cancelled(&mut cancel_rx) => {
                 cancelled = true;
                 exit_code = 130;
-                run_error = Some("Command cancelled (peer disconnected or revoked)".into());
+                run_error = Some("Command cancelled (the other computer disconnected or lost access)".into());
                 kill_process_group(child_pid);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -318,7 +321,7 @@ where
                                 _ = wait_cancelled(&mut cancel_rx) => {
                                     cancelled = true;
                                     exit_code = 130;
-                                    run_error = Some("Command cancelled (peer disconnected or revoked)".into());
+                                    run_error = Some("Command cancelled (the other computer disconnected or lost access)".into());
                                     kill_process_group(child_pid);
                                     let _ = child.kill().await;
                                     let _ = child.wait().await;
@@ -363,7 +366,7 @@ where
                         if cancel_on_eof {
                             cancelled = true;
                             exit_code = 130;
-                            run_error = Some("Client disconnected".into());
+                            run_error = Some("The other computer disconnected".into());
                             kill_process_group(child_pid);
                             let _ = child.kill().await;
                             let _ = child.wait().await;
@@ -373,7 +376,7 @@ where
                     Err(_) => {
                         cancelled = true;
                         exit_code = 130;
-                        run_error = Some("Client stream reset".into());
+                        run_error = Some("The connection was reset".into());
                         kill_process_group(child_pid);
                         let _ = child.kill().await;
                         let _ = child.wait().await;
@@ -418,7 +421,7 @@ where
             err_handle.abort();
             if cancelled {
                 exit_code = 130;
-                run_error = Some("Command cancelled (peer disconnected or revoked)".into());
+                run_error = Some("Command cancelled (the other computer disconnected or lost access)".into());
             } else {
                 timed_out = true;
                 exit_code = 124;
@@ -535,7 +538,7 @@ pub fn spawn_pipe_target(
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("Failed to spawn pipe target \"{program}\""))?;
+        .with_context(|| format!("Could not start the data stream program \"{program}\""))?;
     let pg_guard = ProcessGroupGuard(child.id());
     let stdin = child.stdin.take().context("Missing pipe child stdin")?;
     let stdout = child.stdout.take().context("Missing pipe child stdout")?;
@@ -574,46 +577,277 @@ pub async fn bridge_pipe_child<R, W>(
     let leftover = a_reader.buffer().to_vec();
     let mut a_read = a_reader.into_inner();
 
-    let mut a2b = tokio::spawn(async move {
+    let a2b = tokio::spawn(async move {
         if !leftover.is_empty() && stdin.write_all(&leftover).await.is_err() {
             return;
         }
         let _ = tokio::io::copy(&mut a_read, &mut stdin).await;
         let _ = stdin.shutdown().await;
     });
-    let mut b2a = tokio::spawn(async move {
+    let b2a = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut stdout, &mut a_write).await;
         let _ = a_write.shutdown().await;
     });
 
-    tokio::select! {
-        _ = async { let _ = tokio::join!(&mut a2b, &mut b2a); } => {
-            if tokio::time::timeout(Duration::from_millis(200), child.wait())
-                .await
-                .is_ok()
-            {
+    supervise_pipe_bridge(a2b, b2a, &mut child, &mut cancel_rx, &mut pg_guard).await;
+}
+
+/// Supervises bidirectional pipe tasks alongside child exit and peer cancellation.
+/// Tracks completion flags explicitly so a finished `JoinHandle` is never polled twice.
+async fn supervise_pipe_bridge(
+    mut a2b: tokio::task::JoinHandle<()>,
+    mut b2a: tokio::task::JoinHandle<()>,
+    child: &mut tokio::process::Child,
+    cancel_rx: &mut watch::Receiver<bool>,
+    pg_guard: &mut ProcessGroupGuard,
+) {
+    let mut a2b_done = false;
+    let mut b2a_done = false;
+    let mut exited_early = false;
+
+    while !(a2b_done && b2a_done) {
+        tokio::select! {
+            _ = &mut a2b, if !a2b_done => {
+                a2b_done = true;
+            }
+            _ = &mut b2a, if !b2a_done => {
+                b2a_done = true;
+            }
+            _ = child.wait() => {
+                exited_early = true;
+                if !a2b_done {
+                    a2b.abort();
+                }
+                if !b2a_done
+                    && tokio::time::timeout(Duration::from_millis(200), &mut b2a)
+                        .await
+                        .is_err()
+                {
+                    b2a.abort();
+                }
                 pg_guard.disarm();
+                break;
+            }
+            _ = wait_cancelled(cancel_rx) => {
+                exited_early = true;
+                if !a2b_done {
+                    a2b.abort();
+                }
+                if !b2a_done {
+                    b2a.abort();
+                }
+                kill_process_group(child.id());
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+                pg_guard.disarm();
+                break;
             }
         }
-        _ = child.wait() => {
-            a2b.abort();
-            if tokio::time::timeout(Duration::from_millis(200), &mut b2a)
+    }
+
+    if !exited_early
+        && tokio::time::timeout(Duration::from_millis(200), child.wait())
+            .await
+            .is_ok()
+    {
+        pg_guard.disarm();
+    }
+}
+
+/// Host-side fail-closed JSON-RPC bridge for `ExposedTarget::Pipe { mcp: true }` when an
+/// action-level allowlist (`ActionPolicy`) is active.
+/// Filters `tools/list` responses and enforces `policy.allows(name)` on every `tools/call`
+/// before forwarding to the MCP child process; rejects non-tool methods fail-closed.
+pub async fn bridge_mcp_pipe_child<R, W>(
+    mut a_reader: BufReader<R>,
+    a_write: W,
+    spawned: SpawnedPipe,
+    policy: ActionPolicy,
+    audit: Option<AuditContext>,
+    mut cancel_rx: watch::Receiver<bool>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    const MAX_PENDING_LIST_IDS: usize = 128;
+
+    let SpawnedPipe {
+        mut child,
+        mut stdin,
+        stdout,
+        mut pg_guard,
+    } = spawned;
+
+    if *cancel_rx.borrow() {
+        return;
+    }
+
+    let a_write_shared = Arc::new(Mutex::new(a_write));
+    let tools_list_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+    let write_for_a2b = a_write_shared.clone();
+    let list_ids_for_a2b = tools_list_ids.clone();
+    let policy_for_a2b = policy.clone();
+    let audit_for_a2b = audit;
+
+    let a2b = tokio::spawn(async move {
+        let send_err = |writer: &Arc<Mutex<W>>, id: &serde_json::Value, code: i32, msg: &str| {
+            let writer = writer.clone();
+            let reply = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            });
+            async move {
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &reply).await.is_ok()
+            }
+        };
+
+        while let Ok(Some(msg)) = read_json_line::<_, serde_json::Value>(&mut a_reader).await {
+            if !msg.is_object() || msg.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+                if let Some(id) = msg.get("id") {
+                    if !send_err(&write_for_a2b, id, -32600, "Invalid JSON-RPC request.").await {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+                match method {
+                    "initialize"
+                    | "notifications/initialized"
+                    | "notifications/cancelled"
+                    | "ping" => {
+                        if write_json_line(&mut stdin, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    "tools/list" => {
+                        if let Some(id) = msg.get("id") {
+                            let mut ids = list_ids_for_a2b.lock().await;
+                            if ids.len() >= MAX_PENDING_LIST_IDS {
+                                drop(ids);
+                                if !send_err(
+                                    &write_for_a2b,
+                                    id,
+                                    -32000,
+                                    "Too many pending tools/list requests.",
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            ids.insert(id.to_string());
+                        }
+                        if write_json_line(&mut stdin, &msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    "tools/call" => {
+                        let tool_name = msg
+                            .get("params")
+                            .and_then(|p| p.get("name"))
+                            .and_then(|n| n.as_str());
+                        if tool_name.is_some_and(|name| policy_for_a2b.allows(name)) {
+                            if let Some(ref ctx) = audit_for_a2b {
+                                ctx.record(tool_name, "allowed", None);
+                            }
+                            if write_json_line(&mut stdin, &msg).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            let label = tool_name.unwrap_or("<missing>");
+                            if let Some(ref ctx) = audit_for_a2b {
+                                ctx.record(
+                                    Some(label),
+                                    "denied",
+                                    Some("Action is not allowed by this share."),
+                                );
+                            }
+                            if let Some(id) = msg.get("id") {
+                                if !send_err(
+                                    &write_for_a2b,
+                                    id,
+                                    -32001,
+                                    &format!("Action \"{label}\" is not allowed by this share."),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = msg.get("id") {
+                            if !send_err(
+                                &write_for_a2b,
+                                id,
+                                -32601,
+                                "Method is not allowed by this share.",
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if msg.get("id").is_some()
+                && (msg.get("result").is_some() || msg.get("error").is_some())
+                && write_json_line(&mut stdin, &msg).await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = stdin.shutdown().await;
+    });
+
+    let write_for_b2a = a_write_shared.clone();
+    let list_ids_for_b2a = tools_list_ids.clone();
+
+    let b2a = tokio::spawn(async move {
+        let mut child_reader = BufReader::new(stdout);
+        while let Ok(Some(mut msg)) =
+            read_json_line_capped::<_, serde_json::Value>(&mut child_reader, MAX_MCP_FRAME_BYTES)
+                .await
+        {
+            if msg.get("method").is_none() {
+                if let Some(id) = msg.get("id") {
+                    let key = id.to_string();
+                    let is_tools_list = list_ids_for_b2a.lock().await.remove(&key);
+                    if is_tools_list {
+                        if let Some(tools) = msg
+                            .get_mut("result")
+                            .and_then(|r| r.get_mut("tools"))
+                            .and_then(|t| t.as_array_mut())
+                        {
+                            tools.retain(|entry| {
+                                entry
+                                    .get("name")
+                                    .and_then(|n| n.as_str())
+                                    .is_some_and(|name| policy.allows(name))
+                            });
+                        }
+                    }
+                }
+            }
+            let mut w = write_for_b2a.lock().await;
+            if write_json_line_capped(&mut *w, &msg, MAX_MCP_FRAME_BYTES)
                 .await
                 .is_err()
             {
-                b2a.abort();
+                break;
             }
-            pg_guard.disarm();
         }
-        _ = wait_cancelled(&mut cancel_rx) => {
-            a2b.abort();
-            b2a.abort();
-            kill_process_group(child.id());
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-            pg_guard.disarm();
-        }
-    }
+        let mut w = write_for_b2a.lock().await;
+        let _ = w.shutdown().await;
+    });
+
+    supervise_pipe_bridge(a2b, b2a, &mut child, &mut cancel_rx, &mut pg_guard).await;
 }
 
 #[cfg(all(test, unix))]
@@ -632,6 +866,7 @@ mod tests {
             env_allow: vec![],
             timeout_secs,
             description: String::new(),
+            instructions: String::new(),
             expires_at: None,
             ephemeral: false,
         }

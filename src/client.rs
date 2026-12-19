@@ -8,14 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::identity::sha256_hex;
 use crate::protocol::{
     b64_decode, b64_encode, read_json_line, write_json_line, DaemonData, DaemonReply,
-    DaemonRequest, RunClientMsg, RunServerMsg, StatusReply,
+    DaemonRequest, EffectiveAccessReply, McpCallReply, RunClientMsg, RunServerMsg, StatusReply,
 };
 use crate::sys::{ensure_private_dir, open_private_append};
 use crate::whitelist::validate_listen_addr;
@@ -56,7 +56,7 @@ pub async fn connect_daemon(data_dir: &Path) -> Result<UnixStream> {
     let sock = control_socket_path(data_dir)?;
     UnixStream::connect(&sock).await.with_context(|| {
         format!(
-            "Loop daemon is not running (socket {} unavailable). Start it with `loop up`.",
+            "Loop is not running (control file {} not found). Start it with `loop up`.",
             sock.display()
         )
     })
@@ -70,18 +70,18 @@ pub async fn rpc_call(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonData
     write_json_line(&mut w, req).await?;
     let reply: DaemonReply = read_json_line(&mut reader)
         .await?
-        .ok_or_else(|| anyhow!("Daemon closed connection without replying"))?;
+        .ok_or_else(|| anyhow!("Loop closed the connection without an answer"))?;
     if !reply.ok {
         return Err(anyhow!(
             "{}",
             reply
                 .error
-                .unwrap_or_else(|| "Daemon request failed".into())
+                .unwrap_or_else(|| "Loop could not do that".into())
         ));
     }
     let data = reply
         .data
-        .ok_or_else(|| anyhow!("Daemon returned empty success payload"))?;
+        .ok_or_else(|| anyhow!("Loop did not send back what was expected"))?;
     // Shutdown is acknowledged before QUIC has drained. Synchronize a subsequent
     // start with the daemon lock.
     if matches!(&data, DaemonData::Shutdown(_)) {
@@ -89,13 +89,73 @@ pub async fn rpc_call(data_dir: &Path, req: &DaemonRequest) -> Result<DaemonData
         while crate::sys::DaemonLock::acquire(data_dir).is_err() {
             if tokio::time::Instant::now() >= deadline {
                 return Err(anyhow!(
-                    "Shutdown accepted but the daemon lock is still held. Check loop status."
+                    "Loop is stopping but has not finished yet. Check `loop status`."
                 ));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
     Ok(data)
+}
+
+/// Evaluates effective access for a local agent profile across reachable local and peer targets.
+pub async fn effective_access(
+    data_dir: &Path,
+    agent: Option<&str>,
+) -> Result<EffectiveAccessReply> {
+    let DaemonData::EffectiveAccess(reply) = rpc_call(
+        data_dir,
+        &DaemonRequest::EffectiveAccess {
+            agent: agent.map(str::to_owned),
+        },
+    )
+    .await?
+    else {
+        return Err(anyhow!(
+            "Loop gave an unexpected answer (effective_access)"
+        ));
+    };
+    Ok(reply)
+}
+
+/// Dispatches a canonical or legacy Loop MCP tool call directly over `loop.sock` without spawning a subprocess.
+pub async fn mcp_call(
+    data_dir: &Path,
+    agent: Option<&str>,
+    tool: &str,
+    arguments: serde_json::Value,
+    operation_id: Option<&str>,
+) -> Result<McpCallReply> {
+    let DaemonData::McpCall(reply) = rpc_call(
+        data_dir,
+        &DaemonRequest::McpCall {
+            agent: agent.map(str::to_owned),
+            tool: tool.to_owned(),
+            arguments,
+            operation_id: operation_id.map(str::to_owned),
+            peer: None,
+            cwd: None,
+            capability_token: None,
+        },
+    )
+    .await?
+    else {
+        return Err(anyhow!("Loop gave an unexpected answer (mcp_call)"));
+    };
+    // A rejected call is an error for the typed client. A tool that ran and
+    // failed still returns its structured result, including any output.
+    if !reply.ok
+        && matches!(
+            reply.result["code"].as_str(),
+            Some("AGENT_ACCESS_DENIED" | "OPERATION_ALREADY_USED")
+        )
+    {
+        return Err(anyhow!(
+            "{}",
+            reply.result["error"].as_str().unwrap_or("Loop rejected the call.")
+        ));
+    }
+    Ok(reply)
 }
 
 /// Spawns `loop up --foreground` as a detached background process and waits until `loop.sock` answers.
@@ -153,7 +213,7 @@ pub async fn start_daemon_background(
 
     let mut child = cmd
         .spawn()
-        .context("Failed to spawn background loop daemon")?;
+        .context("Could not start Loop in the background")?;
 
     // Wait up to 8s for loop.sock to answer Status; clean up child on timeout.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -172,7 +232,7 @@ pub async fn start_daemon_background(
             }
             let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
             return Err(anyhow!(
-                "Loop daemon exited prematurely ({status}). Log ({}):\n{}",
+                "Loop stopped right after it started ({status}). Log ({}):\n{}",
                 log_path.display(),
                 tail.lines()
                     .rev()
@@ -191,12 +251,164 @@ pub async fn start_daemon_background(
             let _ = child.kill();
             let _ = child.wait();
             return Err(anyhow!(
-                "Timed out waiting for Loop daemon to start (check {})",
+                "Loop did not start in time (see the log at {})",
                 log_path.display()
             ));
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
+}
+
+/// Cancellable stdin reader that never strands a blocking `tokio::io::stdin()` thread
+/// across Tokio runtime shutdown (preventing `loop use --pty`, `loop use`, and stdio pipes
+/// from hanging after the remote side exits while local stdin is still open).
+#[cfg(unix)]
+struct StdinReaderHandle {
+    wake_write: Option<std::os::unix::io::OwnedFd>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl StdinReaderHandle {
+    fn spawn() -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(anyhow!(
+                "Failed to create stdin wakeup pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [wake_read.as_raw_fd(), wake_write.as_raw_fd()] {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        let thread = std::thread::Builder::new()
+            .name("loop-stdin".into())
+            .spawn(move || {
+                let wake_fd = wake_read.as_raw_fd();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: libc::STDIN_FILENO,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    if prc < 0 {
+                        if std::io::Error::last_os_error().kind()
+                            == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (pfds[1].revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                        != 0
+                    {
+                        break;
+                    }
+                    if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                        let n = unsafe {
+                            libc::read(
+                                libc::STDIN_FILENO,
+                                buf.as_mut_ptr() as *mut libc::c_void,
+                                buf.len(),
+                            )
+                        };
+                        if n > 0 {
+                            if tx.blocking_send(buf[..n as usize].to_vec()).is_err() {
+                                break;
+                            }
+                        } else if n == 0 {
+                            break;
+                        } else if std::io::Error::last_os_error().kind()
+                            == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    } else if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                        break;
+                    }
+                }
+            })
+            .context("Failed to spawn stdin reader thread")?;
+
+        Ok((
+            Self {
+                wake_write: Some(wake_write),
+                thread: Some(thread),
+            },
+            rx,
+        ))
+    }
+
+    fn stop(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        if let Some(fd) = self.wake_write.take() {
+            let b = [1u8];
+            unsafe {
+                let _ = libc::write(fd.as_raw_fd(), b.as_ptr() as *const libc::c_void, 1);
+            }
+            drop(fd);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StdinReaderHandle {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+#[cfg(not(unix))]
+struct StdinReaderHandle;
+
+#[cfg(not(unix))]
+impl StdinReaderHandle {
+    fn spawn() -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
+        use std::io::Read;
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 || tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok((Self, rx))
+    }
+
+    fn stop(self) {}
 }
 
 /// Runs a streaming command through the local daemon and pipes live stdin/stdout/stderr.
@@ -256,23 +468,23 @@ pub async fn run_streaming(
         None
     };
 
+    let (stdin_handle, stdin_rx) = if pipe_stdin {
+        let (h, rx) = StdinReaderHandle::spawn()?;
+        (Some(h), Some(rx))
+    } else {
+        (None, None)
+    };
+
     let stdin_writer = writer.clone();
     let stdin_task = tokio::spawn(async move {
-        if pipe_stdin {
-            let mut stdin = tokio::io::stdin();
-            let mut buf = [0u8; 8192];
-            loop {
-                match stdin.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let msg = RunClientMsg::Stdin {
-                            data: b64_encode(&buf[..n]),
-                        };
-                        let mut guard = stdin_writer.lock().await;
-                        if write_json_line(&mut *guard, &msg).await.is_err() {
-                            return;
-                        }
-                    }
+        if let Some(mut rx) = stdin_rx {
+            while let Some(chunk) = rx.recv().await {
+                let msg = RunClientMsg::Stdin {
+                    data: b64_encode(&chunk),
+                };
+                let mut guard = stdin_writer.lock().await;
+                if write_json_line(&mut *guard, &msg).await.is_err() {
+                    return;
                 }
             }
         }
@@ -341,7 +553,7 @@ pub async fn run_streaming(
                     }
                     None => {
                         final_error =
-                            Some("Daemon closed the command stream unexpectedly.".into());
+                            Some("Loop closed the connection unexpectedly.".into());
                         break;
                     }
                 }
@@ -349,7 +561,7 @@ pub async fn run_streaming(
             _ = &mut deadline => {
                 final_code = 124;
                 final_timed_out = true;
-                final_error = Some("Client timeout. Execution outcome unknown.".into());
+                final_error = Some("Timed out while waiting. It is not known whether the action ran.".into());
                 break;
             }
             _ = wait_client_cancel(in_raw_mode) => {
@@ -363,6 +575,10 @@ pub async fn run_streaming(
     }
 
     stdin_task.abort();
+    let _ = stdin_task.await;
+    if let Some(handle) = stdin_handle {
+        handle.stop();
+    }
     if let Some(handle) = resize_task {
         handle.abort();
     }
@@ -431,19 +647,28 @@ pub async fn run_local_tunnel_listener(
     let valid_listen = validate_listen_addr(listen_addr, allow_non_loopback)?;
 
     // Preflight target resolution before binding the local port.
-    let _ = rpc_call(
-        data_dir,
-        &DaemonRequest::CheckTunnel {
-            target: target.to_string(),
-        },
-    )
-    .await?;
+    let remote_unverified = matches!(
+        rpc_call(
+            data_dir,
+            &DaemonRequest::CheckTunnel {
+                target: target.to_string(),
+            },
+        )
+        .await?,
+        DaemonData::TunnelReady(r) if r.remote_unverified
+    );
 
     let listener = TcpListener::bind(&valid_listen)
         .await
-        .with_context(|| format!("Failed to bind local tunnel listener on {valid_listen}"))?;
+        .with_context(|| format!("Could not open a local address at {valid_listen}"))?;
     let bound = listener.local_addr()?;
-    eprintln!("Tunnel listening on {bound} -> {target} (press Ctrl+C to stop)");
+    if remote_unverified {
+        eprintln!(
+            "Opened {bound} for {target} (it is checked on the first use; press Ctrl+C to stop)"
+        );
+    } else {
+        eprintln!("Opened {bound} for {target} (press Ctrl+C to stop)");
+    }
 
     loop {
         tokio::select! {
@@ -453,7 +678,7 @@ pub async fn run_local_tunnel_listener(
                 let tgt = target.to_string();
                 tokio::spawn(async move {
                     if let Err(err) = forward_one_tunnel(&dir, &tgt, &mut tcp).await {
-                        eprintln!("[loop tunnel] stream error: {err:#}");
+                        eprintln!("[loop] connection error: {err:#}");
                     }
                 });
             }
@@ -479,11 +704,11 @@ async fn forward_one_tunnel(
     write_json_line(reader.get_mut(), &req).await?;
     let reply: DaemonReply = read_json_line(&mut reader)
         .await?
-        .ok_or_else(|| anyhow!("Daemon closed tunnel setup"))?;
+        .ok_or_else(|| anyhow!("Loop closed the connection while opening the service"))?;
     if !reply.ok {
         return Err(anyhow!(
             "{}",
-            reply.error.unwrap_or_else(|| "Tunnel refused".into())
+            reply.error.unwrap_or_else(|| "Loop could not open this service".into())
         ));
     }
 
@@ -530,6 +755,18 @@ pub async fn open_mcp_tunnel(data_dir: &Path, target: &str) -> Result<RawTunnel>
         data_dir,
         DaemonRequest::OpenMcp {
             target: target.into(),
+            capability_token: None,
+        },
+    )
+    .await
+}
+
+pub async fn open_service_tunnel(data_dir: &Path, target: &str) -> Result<RawTunnel> {
+    open_tunnel_request(
+        data_dir,
+        DaemonRequest::OpenService {
+            target: target.into(),
+            capability_token: None,
         },
     )
     .await
@@ -542,11 +779,11 @@ async fn open_tunnel_request(data_dir:&Path,req:DaemonRequest)->Result<RawTunnel
     write_json_line(&mut w, &req).await?;
     let reply: DaemonReply = read_json_line(&mut reader)
         .await?
-        .ok_or_else(|| anyhow!("Daemon closed pipe setup"))?;
+        .ok_or_else(|| anyhow!("Loop closed the connection while opening the data stream"))?;
     if !reply.ok {
         return Err(anyhow!(
             "{}",
-            reply.error.unwrap_or_else(|| "Pipe refused".into())
+            reply.error.unwrap_or_else(|| "Loop could not open this data stream".into())
         ));
     }
     Ok(RawTunnel { reader, writer: w })
@@ -560,9 +797,13 @@ pub async fn run_stdio_pipe(data_dir: &Path, target: &str, args: &[String]) -> R
         mut writer,
     } = open_raw_tunnel_with_args(data_dir, target, args).await?;
 
+    let (stdin_handle, mut stdin_rx) = StdinReaderHandle::spawn()?;
     let in2d = tokio::spawn(async move {
-        let mut stdin = tokio::io::stdin();
-        let _ = tokio::io::copy(&mut stdin, &mut writer).await;
+        while let Some(chunk) = stdin_rx.recv().await {
+            if writer.write_all(&chunk).await.is_err() {
+                return;
+            }
+        }
         let _ = writer.shutdown().await;
     });
     let mut d2out = tokio::spawn(async move {
@@ -574,11 +815,14 @@ pub async fn run_stdio_pipe(data_dir: &Path, target: &str, args: &[String]) -> R
     tokio::select! {
         _ = &mut d2out => {
             in2d.abort();
+            let _ = in2d.await;
         }
         _ = tokio::signal::ctrl_c() => {
             in2d.abort();
             d2out.abort();
+            let _ = in2d.await;
         }
     }
+    stdin_handle.stop();
     Ok(())
 }

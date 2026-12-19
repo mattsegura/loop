@@ -252,13 +252,13 @@ mod unix_impl {
                     return send_exit_error(
                         &client_writer,
                         126,
-                        "Open target requires a program after `--`".into(),
+                        "This app needs a program after `--`".into(),
                     )
                     .await;
                 };
                 (prog.as_str(), &[][..], rest, cwd.as_deref(), &[][..])
             }
-            _ => return Err(anyhow!("Not an executable command target")),
+            _ => return Err(anyhow!("This app cannot run programs")),
         };
 
         if let Some(dir) = cwd {
@@ -524,7 +524,7 @@ mod unix_impl {
                 _ = wait_cancelled(&mut cancel_rx) => {
                     cancelled = true;
                     exit_code = 130;
-                    run_error = Some("Command cancelled (peer disconnected, expired, or revoked)".into());
+                    run_error = Some("Command cancelled (the other computer disconnected, or its access ended)".into());
                     kill_process_group(child_pid);
                     let _ = child.kill().await;
                     let _ = child.wait().await;
@@ -549,7 +549,7 @@ mod unix_impl {
                                     _ = wait_cancelled(&mut cancel_rx) => {
                                         cancelled = true;
                                         exit_code = 130;
-                                        run_error = Some("Command cancelled (peer disconnected, expired, or revoked)".into());
+                                        run_error = Some("Command cancelled (the other computer disconnected, or its access ended)".into());
                                         kill_process_group(child_pid);
                                         let _ = child.kill().await;
                                         let _ = child.wait().await;
@@ -581,7 +581,7 @@ mod unix_impl {
                             if cancel_on_eof {
                                 cancelled = true;
                                 exit_code = 130;
-                                run_error = Some("Client disconnected".into());
+                                run_error = Some("The other computer disconnected".into());
                                 kill_process_group(child_pid);
                                 let _ = child.kill().await;
                                 let _ = child.wait().await;
@@ -591,7 +591,7 @@ mod unix_impl {
                         Err(_) => {
                             cancelled = true;
                             exit_code = 130;
-                            run_error = Some("Client stream reset".into());
+                            run_error = Some("The connection was reset".into());
                             kill_process_group(child_pid);
                             let _ = child.kill().await;
                             let _ = child.wait().await;
