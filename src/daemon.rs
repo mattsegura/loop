@@ -117,6 +117,10 @@ pub trait DaemonBridge: Send + Sync + 'static {
         None
     }
 
+    /// Called after local target state changes (add, replace, remove, or expire)
+    /// so the Cloud relay can push the updated catalog immediately.
+    fn notify_target_change(&self) {}
+
     fn effective_access(
         &self,
         _data_dir: &std::path::Path,
@@ -385,17 +389,18 @@ async fn run_expiry_reaper(shared: SharedDaemon) {
             _ = wait_true(&mut shutdown_rx) => break,
             _ = interval.tick() => {
                 let now = now_unix_secs();
-                let has_expired = shared
+                let (has_expired_targets, has_expired_peers) = shared
                     .store
                     .read(|st| {
-                        st.targets.values().any(|t| t.is_expired(now))
-                            || st
-                                .peers
-                                .values()
-                                .any(|p| p.status == PeerStatus::Allowed && p.is_inbound_expired(now))
+                        (
+                            st.targets.values().any(|t| t.is_expired(now)),
+                            st.peers.values().any(|p| {
+                                p.status == PeerStatus::Allowed && p.is_inbound_expired(now)
+                            }),
+                        )
                     })
                     .await;
-                if !has_expired {
+                if !has_expired_targets && !has_expired_peers {
                     continue;
                 }
                 if let Ok(expired_peers) = shared
@@ -403,6 +408,9 @@ async fn run_expiry_reaper(shared: SharedDaemon) {
                     .update_if(|st| Ok(st.prune_expired()))
                     .await
                 {
+                    if has_expired_targets {
+                        shared.bridge.notify_target_change();
+                    }
                     for id in expired_peers {
                         let outbound = shared
                             .store

@@ -976,6 +976,16 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
                     json!(cmd),
                     args
                 );
+                println!(
+                    "Antigravity (~/.gemini/config/mcp_config.json)\n{}",
+                    serde_json::to_string_pretty(&config)?
+                );
+                if let Some(session) = crate::auth::load_session(root) {
+                    let origin = session.origin.trim_end_matches('/');
+                    println!(
+                        "\nNote: You are signed in to {origin}. These snippets run local `loop mcp`, which omits Cloud-hosted apps.\nFor unified Cloud + local apps, connect to {origin}/mcp via `curl -fsSL {origin}/connect.mjs | node -`."
+                    );
+                }
             }
             config
         }

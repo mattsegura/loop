@@ -807,12 +807,15 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 })
                 .await
             {
-                Ok(unshared_from_network) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                    unshared_from_network,
-                    missing_env,
-                })),
+                Ok(unshared_from_network) => {
+                    shared.bridge.notify_target_change();
+                    DaemonReply::ok(DaemonData::Target(TargetReply {
+                        ok: true,
+                        target: summary,
+                        unshared_from_network,
+                        missing_env,
+                    }))
+                }
                 Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
             }
         }
@@ -856,12 +859,15 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 })
                 .await
             {
-                Ok(unshared_from_network) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                    unshared_from_network,
-                    missing_env: vec![],
-                })),
+                Ok(unshared_from_network) => {
+                    shared.bridge.notify_target_change();
+                    DaemonReply::ok(DaemonData::Target(TargetReply {
+                        ok: true,
+                        target: summary,
+                        unshared_from_network,
+                        missing_env: vec![],
+                    }))
+                }
                 Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
             }
         }
@@ -904,12 +910,15 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 })
                 .await
             {
-                Ok(unshared_from_network) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                    unshared_from_network,
-                    missing_env: vec![],
-                })),
+                Ok(unshared_from_network) => {
+                    shared.bridge.notify_target_change();
+                    DaemonReply::ok(DaemonData::Target(TargetReply {
+                        ok: true,
+                        target: summary,
+                        unshared_from_network,
+                        missing_env: vec![],
+                    }))
+                }
                 Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
             }
         }
@@ -998,12 +1007,15 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 })
                 .await
             {
-                Ok(unshared_from_network) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                    unshared_from_network,
-                    missing_env,
-                })),
+                Ok(unshared_from_network) => {
+                    shared.bridge.notify_target_change();
+                    DaemonReply::ok(DaemonData::Target(TargetReply {
+                        ok: true,
+                        target: summary,
+                        unshared_from_network,
+                        missing_env,
+                    }))
+                }
                 Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
             }
         }
@@ -1052,12 +1064,15 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 })
                 .await
             {
-                Ok(unshared_from_network) => DaemonReply::ok(DaemonData::Target(TargetReply {
-                    ok: true,
-                    target: summary,
-                    unshared_from_network,
-                    missing_env: vec![],
-                })),
+                Ok(unshared_from_network) => {
+                    shared.bridge.notify_target_change();
+                    DaemonReply::ok(DaemonData::Target(TargetReply {
+                        ok: true,
+                        target: summary,
+                        unshared_from_network,
+                        missing_env: vec![],
+                    }))
+                }
                 Err(e) => DaemonReply::err(format!("Failed to save state: {e}")),
             }
         }
@@ -1075,10 +1090,13 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 })
                 .await
             {
-                Ok(()) => DaemonReply::ok(DaemonData::Removed(RemovedReply {
-                    ok: true,
-                    removed: key,
-                })),
+                Ok(()) => {
+                    shared.bridge.notify_target_change();
+                    DaemonReply::ok(DaemonData::Removed(RemovedReply {
+                        ok: true,
+                        removed: key,
+                    }))
+                }
                 Err(e) => DaemonReply::err(e.to_string()),
             }
         }

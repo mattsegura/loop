@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{RwLock, Semaphore},
+    sync::{watch, Mutex, Notify, RwLock, Semaphore},
     time::sleep,
 };
 
@@ -141,6 +141,7 @@ pub async fn logout(root: &Path, origin: &str, pair: Pair) -> Result<()> {
         origin.to_owned(),
         pair,
         identity::load_or_create_secret_key(root)?,
+        Arc::new(Notify::new()),
     );
     link.request("/api/connect/core/logout", Some(json!({}))).await?;
     Ok(())
@@ -149,6 +150,24 @@ pub async fn logout(root: &Path, origin: &str, pair: Pair) -> Result<()> {
 const MAX_CONCURRENT_RELAY_CALLS: usize = 8;
 const MAX_QUEUED_RELAY_CALLS: usize = 32;
 const MAX_RELAY_RESULT_BYTES: usize = 768 * 1024;
+const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const CATALOG_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+
+struct CatalogState {
+    last_catalog: Option<Instant>,
+    last_fp: Option<String>,
+    all_ready: bool,
+}
+
+impl Default for CatalogState {
+    fn default() -> Self {
+        Self {
+            last_catalog: None,
+            last_fp: None,
+            all_ready: true,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Link {
@@ -159,10 +178,18 @@ struct Link {
     published: Arc<RwLock<HashMap<String, HostedApp>>>,
     exec_slots: Arc<Semaphore>,
     queue_slots: Arc<Semaphore>,
+    target_changes: Arc<Notify>,
+    catalog_lock: Arc<Mutex<()>>,
 }
 
 impl Link {
-    fn new(root: PathBuf, origin: String, pair: Pair, key: iroh::SecretKey) -> Self {
+    fn new(
+        root: PathBuf,
+        origin: String,
+        pair: Pair,
+        key: iroh::SecretKey,
+        target_changes: Arc<Notify>,
+    ) -> Self {
         Self {
             root,
             origin,
@@ -171,6 +198,8 @@ impl Link {
             published: Arc::new(RwLock::new(HashMap::new())),
             exec_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_RELAY_CALLS)),
             queue_slots: Arc::new(Semaphore::new(MAX_QUEUED_RELAY_CALLS)),
+            target_changes,
+            catalog_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -318,7 +347,14 @@ impl Link {
         };
         Ok(format!("{profile_sig}|{targets}"))
     }
-    async fn catalog(&self) -> Result<()> {
+    async fn catalog(&self) -> Result<bool> {
+        let _guard = self.catalog_lock.lock().await;
+        let (all_ready, _) = self.catalog_inner().await?;
+        Ok(all_ready)
+    }
+    async fn catalog_inner(&self) -> Result<(bool, Option<String>)> {
+        // Capture fingerprint before reading entries so changes during probing trigger a follow-up push.
+        let fp = self.target_fingerprint().await.ok();
         let Data::Status(st) = rpc_call(&self.root, &Req::Status).await? else {
             bail!("Loop is not running")
         };
@@ -327,6 +363,9 @@ impl Link {
             "Unexpected daemon"
         );
         let entries = mcp::actions::hosted_catalog_entries(&self.root).await?;
+        let all_ready = entries
+            .iter()
+            .all(|app| app.ready || app.kind != "mcp");
         let payload_tools: Vec<Value> = entries
             .iter()
             .map(|app| {
@@ -366,7 +405,39 @@ impl Link {
             .map(|app| (app.conn_id.clone(), app))
             .collect();
         *self.published.write().await = map;
-        Ok(())
+        Ok((all_ready, fp))
+    }
+    async fn refresh_catalog(&self, state: &Mutex<CatalogState>) -> Result<()> {
+        let _guard = self.catalog_lock.lock().await;
+        let fp = self.target_fingerprint().await.ok();
+        let should_push = {
+            let st = state.lock().await;
+            let fp_changed = fp.is_some() && fp != st.last_fp;
+            let retry_after = if st.all_ready {
+                CATALOG_REFRESH_INTERVAL
+            } else {
+                CATALOG_RETRY_INTERVAL
+            };
+            fp_changed || st.last_catalog.is_none_or(|t| t.elapsed() >= retry_after)
+        };
+        if !should_push {
+            return Ok(());
+        }
+        match self.catalog_inner().await {
+            Ok((all_ready, pushed_fp)) => {
+                let mut st = state.lock().await;
+                st.last_catalog = Some(Instant::now());
+                st.last_fp = pushed_fp.or(fp);
+                st.all_ready = all_ready;
+                Ok(())
+            }
+            Err(err) => {
+                let mut st = state.lock().await;
+                st.last_catalog = Some(Instant::now());
+                st.all_ready = false;
+                Err(err)
+            }
+        }
     }
     async fn live_catalog_snapshot(&self) -> Value {
         let published = self.published.read().await;
@@ -440,7 +511,9 @@ impl Link {
 
         let mut app = self.published.read().await.get(conn_id).cloned();
         if app.is_none() {
-            let _ = self.catalog().await;
+            if let Err(err) = self.catalog().await {
+                eprintln!("[loop] catalog refresh on dispatch miss failed: {err:#}");
+            }
             app = self.published.read().await.get(conn_id).cloned();
         }
         let app = app.ok_or_else(|| {
@@ -503,14 +576,15 @@ impl Link {
                 Some("publish_catalog") => {
                     let link = self.clone();
                     tokio::spawn(async move {
-                        let _ = link.catalog().await;
+                        let answer = match link.catalog().await {
+                            Ok(_) => json!({"callId": call_id, "result": {"ok": true}}),
+                            Err(err) => {
+                                eprintln!("[loop] publish_catalog failed: {err:#}");
+                                json!({"callId": call_id, "error": format!("Could not refresh catalog: {err}")})
+                            }
+                        };
+                        let _ = link.request("/api/connect/relay/respond", Some(answer)).await;
                     });
-                    let _ = self
-                        .request(
-                            "/api/connect/relay/respond",
-                            Some(json!({"callId": call_id, "result": {"ok": true}})),
-                        )
-                        .await;
                     continue;
                 }
                 Some("agent_catalog") => {
@@ -576,34 +650,57 @@ impl Link {
         }
         Ok(had_calls)
     }
-    async fn run(&self, failures: &mut u32) -> Result<()> {
-        let mut last_catalog: Option<Instant> = None;
+    async fn watch_target_changes(
+        &self,
+        synced: &watch::Receiver<bool>,
+        catalog_state: &Mutex<CatalogState>,
+    ) {
+        loop {
+            self.target_changes.notified().await;
+            if !*synced.borrow() {
+                continue;
+            }
+            if let Err(err) = self.refresh_catalog(catalog_state).await {
+                eprintln!("[loop] catalog refresh after target change failed: {err:#}");
+            }
+        }
+    }
+    async fn run_loop(
+        &self,
+        synced_tx: &watch::Sender<bool>,
+        catalog_state: &Mutex<CatalogState>,
+        failures: &mut u32,
+    ) -> Result<()> {
         let mut last_sync: Option<Instant> = None;
         let mut synced = false;
-        let mut last_fp: Option<String> = None;
         loop {
             // A credential alone does not authorize exposing an unrelated solo
             // workspace while we wait for the owner's signed invitation.
             if !synced || last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
                 synced = self.sync().await?;
+                synced_tx.send_replace(synced);
                 last_sync = Some(Instant::now());
                 if !synced {
                     sleep(Duration::from_secs(5)).await;
                     continue;
                 }
             }
-            let fp = self.target_fingerprint().await.ok();
-            let fp_changed = fp.is_some() && fp != last_fp;
-            if last_catalog.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) || fp_changed {
-                self.catalog().await?;
-                last_catalog = Some(Instant::now());
-                last_fp = fp;
-            }
+            self.refresh_catalog(catalog_state).await?;
             let had_calls = self.relay().await?;
             *failures = 0;
             if !had_calls {
                 sleep(Duration::from_millis(150)).await;
             }
+        }
+    }
+    async fn run(&self, failures: &mut u32) -> Result<()> {
+        let (synced_tx, synced_rx) = watch::channel(false);
+        let catalog_state = Mutex::new(CatalogState::default());
+        // Drive target-change refreshes alongside relay polling so changes push immediately
+        // without cancelling an in-flight long poll or dropping its claimed calls.
+        tokio::select! {
+            res = self.run_loop(&synced_tx, &catalog_state, failures) => res,
+            _ = self.watch_target_changes(&synced_rx, &catalog_state) => Ok(()),
         }
     }
 }
@@ -694,11 +791,11 @@ fn build_hosted_run_args(app: &HostedApp, tool_name: &str, args: &Value) -> Resu
             "Unknown action \"{tool_name}\" on \"{}\". Use \"run\".",
             app.name
         );
-        if app.allow_args {
-            raw_args
-        } else {
-            Vec::new()
-        }
+        ensure!(
+            app.allow_args || raw_args.is_empty(),
+            "This command takes no arguments."
+        );
+        raw_args
     };
     Ok(json!({
         "app": app.app_id,
@@ -987,12 +1084,18 @@ async fn maintain_link(link: &Link) {
     }
 }
 
-pub async fn serve(root: PathBuf) {
+pub async fn serve(root: PathBuf, target_changes: Arc<Notify>) {
     loop {
         if let Some(session) = auth::load_session(&root) {
             if let Some(pair) = session.paired_computer {
                 if let Ok(key) = identity::load_or_create_secret_key(&root) {
-                    let link = Link::new(root.clone(), session.origin, pair, key);
+                    let link = Link::new(
+                        root.clone(),
+                        session.origin,
+                        pair,
+                        key,
+                        target_changes.clone(),
+                    );
                     tokio::select! {
                         _ = maintain_link(&link) => {}
                         _ = watch_session(root.clone(), link.origin.clone(), link.pair.token.clone()) => {}

@@ -34,11 +34,17 @@ mod work;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-struct CliDaemonBridge;
+struct CliDaemonBridge {
+    target_changes: Arc<tokio::sync::Notify>,
+}
 
 impl DaemonBridge for CliDaemonBridge {
     fn cloud_paired(&self, data_dir: &Path) -> Option<bool> {
         Some(auth::load_session(data_dir).is_some_and(|s| s.paired_computer.is_some()))
+    }
+
+    fn notify_target_change(&self) {
+        self.target_changes.notify_one();
     }
 
     fn effective_access(
@@ -714,7 +720,8 @@ async fn run_cli() -> Result<i32> {
             }
 
             if foreground {
-                let cloud = connect::serve(data_dir.clone());
+                let target_changes = Arc::new(tokio::sync::Notify::new());
+                let cloud = connect::serve(data_dir.clone(), target_changes.clone());
                 run_daemon_with_bridge(
                     DaemonOptions {
                         data_dir,
@@ -723,7 +730,7 @@ async fn run_cli() -> Result<i32> {
                         no_relay,
                     },
                     cloud,
-                    Arc::new(CliDaemonBridge),
+                    Arc::new(CliDaemonBridge { target_changes }),
                 )
                 .await?;
                 return Ok(0);
@@ -796,14 +803,18 @@ async fn run_cli() -> Result<i32> {
                 );
                 println!("Apps on this computer: {}", status.target_count);
                 if let Some(session) = auth::load_session(&data_dir) {
+                    let origin = session.origin.trim_end_matches('/');
                     println!(
                         "Account: signed in ({}, {})",
-                        session.origin,
+                        origin,
                         if session.paired_computer.is_some() {
                             "computer added"
                         } else {
                             "account only"
                         }
+                    );
+                    println!(
+                        "Note: Local `loop mcp` omits Cloud-hosted apps; use {origin}/mcp (via `curl -fsSL {origin}/connect.mjs | node -`) for unified apps."
                     );
                 } else {
                     println!("Account: not signed in (run `loop login` to add this computer to your Loop account)");
@@ -2411,6 +2422,11 @@ async fn handle_add(data_dir: &Path, json: bool, args: &[String]) -> Result<i32>
                     "--allow-actions only applies to --mcp apps or commands (use --allow-subcmds for --pipe)."
                 ));
             }
+            if mode == AddMode::Mcp && (allow_args_flag || !allowed_subcommands.is_empty()) {
+                return Err(anyhow!(
+                    "MCP apps cannot be combined with --allow-args or --allow-subcmds (use --allow-actions to limit MCP actions)."
+                ));
+            }
             let Some((name, rest_pos)) = positionals.split_first() else {
                 return Err(anyhow!(
                     "Usage: loop add <name> {} -- <program> [args...]",
@@ -2634,6 +2650,252 @@ async fn handle_add(data_dir: &Path, json: bool, args: &[String]) -> Result<i32>
     Ok(0)
 }
 
+fn is_loop_mcp_command(command: &str, args: &[String]) -> bool {
+    Path::new(command.trim()).file_name() == Some(std::ffi::OsStr::new("loop"))
+        && args.iter().any(|a| a == "mcp")
+}
+
+fn json_config_uses_local_loop_mcp(contents: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(contents) else {
+        return false;
+    };
+    let Some(entry) = val.get("mcpServers").and_then(|s| s.get("loop")) else {
+        return false;
+    };
+    if ["url", "serverUrl", "httpUrl"]
+        .iter()
+        .any(|k| entry.get(*k).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()))
+    {
+        return false;
+    }
+    let Some(command) = entry.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let args: Vec<String> = entry
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    is_loop_mcp_command(command, &args)
+}
+
+fn unquote_toml_string(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    } else if let Some(rest) = s.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        Some(rest[..end].to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                let mut item = String::new();
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if escaped {
+                        item.push(c);
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        break;
+                    } else {
+                        item.push(c);
+                    }
+                }
+                out.push(item);
+            }
+            '\'' => {
+                let mut item = String::new();
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    item.push(c);
+                }
+                out.push(item);
+            }
+            ']' => break,
+            '#' => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn toml_config_uses_local_loop_mcp(contents: &str) -> bool {
+    let mut in_loop = false;
+    let mut has_url = false;
+    let mut command: Option<String> = None;
+    let mut args: Vec<String> = Vec::new();
+    let mut pending_args: Option<String> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if let Some(mut buf) = pending_args.take() {
+            buf.push(' ');
+            buf.push_str(line);
+            if buf.contains(']') {
+                args = parse_toml_string_array(&buf);
+            } else {
+                pending_args = Some(buf);
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+            let section = line[1..line.len() - 1].trim();
+            in_loop = section == "mcp_servers.loop";
+            continue;
+        }
+        if !in_loop {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "url" => {
+                if unquote_toml_string(val).is_some_and(|u| !u.trim().is_empty()) {
+                    has_url = true;
+                }
+            }
+            "command" => {
+                command = unquote_toml_string(val);
+            }
+            "args" => {
+                let trimmed = val.trim();
+                if let Some(rest) = trimmed.strip_prefix('[') {
+                    if rest.contains(']') {
+                        args = parse_toml_string_array(rest);
+                    } else {
+                        pending_args = Some(rest.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    !has_url && command.as_deref().is_some_and(|c| is_loop_mcp_command(c, &args))
+}
+
+fn local_mcp_split_brain_warnings(auth_status: &serde_json::Value) -> Vec<String> {
+    if auth_status["signedIn"] != true {
+        return Vec::new();
+    }
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let origin = auth_status["origin"]
+        .as_str()
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(auth::DEFAULT_ORIGIN);
+    let checks: [(&str, PathBuf, bool); 3] = [
+        ("Claude", home.join(".claude.json"), true),
+        ("Codex", home.join(".codex").join("config.toml"), false),
+        (
+            "Antigravity",
+            home.join(".gemini").join("config").join("mcp_config.json"),
+            true,
+        ),
+    ];
+    let mut warnings = Vec::new();
+    for (client, path, is_json) in checks {
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let uses_local = if is_json {
+            json_config_uses_local_loop_mcp(&contents)
+        } else {
+            toml_config_uses_local_loop_mcp(&contents)
+        };
+        if uses_local {
+            warnings.push(format!(
+                "{client} config ({}) points `loop` to local stdio `loop mcp`, which omits Cloud-hosted apps while signed in to {origin}. Switch to {origin}/mcp via `curl -fsSL {origin}/connect.mjs | node -` for unified apps.",
+                path.display()
+            ));
+        }
+    }
+    warnings
+}
+
+#[cfg(target_os = "macos")]
+fn doctor_autostart_status(data_dir: &Path) -> Option<serde_json::Value> {
+    let def = default_data_dir();
+    let a = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    let b = def.canonicalize().unwrap_or(def);
+    let label = if a == b {
+        "sh.useloop.loop".to_string()
+    } else {
+        let hex = loop_pipe::identity::sha256_hex(a.to_string_lossy().as_bytes());
+        format!("sh.useloop.loop.{}", &hex[..8])
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let path = home
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{label}.plist"));
+    let installed = path.exists();
+    let uid = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let loaded = uid.as_deref().is_some_and(|u| {
+        std::process::Command::new("launchctl")
+            .args(["print", &format!("gui/{u}/{label}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    Some(serde_json::json!({
+        "platform": "macos",
+        "label": label,
+        "installed": installed,
+        "loaded": loaded,
+        "path": path.to_string_lossy(),
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn doctor_autostart_status(_data_dir: &Path) -> Option<serde_json::Value> {
+    None
+}
+
 async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {
     if args.len() > 1 {
         return Err(anyhow!("Usage: loop doctor [peer[/target]]"));
@@ -2647,7 +2909,10 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
         .first()
         .map(|s| s.split('/').next().unwrap().to_owned());
     let has_filter = peer.is_some();
-    let report = if let Err(e) = rpc_call(data_dir, &DaemonRequest::Status).await {
+    let auth_status = auth::status_json(data_dir);
+    let autostart_status = doctor_autostart_status(data_dir);
+    let warnings = local_mcp_split_brain_warnings(&auth_status);
+    let mut report = if let Err(e) = rpc_call(data_dir, &DaemonRequest::Status).await {
         serde_json::json!({
             "ok": false,
             "daemon": "unreachable",
@@ -2712,6 +2977,15 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
             "issues": issues,
         })
     };
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("auth".into(), auth_status.clone());
+        if let Some(ref auto) = autostart_status {
+            obj.insert("autostart".into(), auto.clone());
+        }
+        if !warnings.is_empty() {
+            obj.insert("warnings".into(), serde_json::json!(warnings));
+        }
+    }
 
     if json {
         print_json(&report);
@@ -2727,11 +3001,42 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
                 println!("Loop cannot be reached: {err}");
             }
         }
+        if auth_status["signedIn"] == true {
+            let origin = auth_status["origin"]
+                .as_str()
+                .unwrap_or(auth::DEFAULT_ORIGIN);
+            let pairing = if auth_status["computerPaired"] == true {
+                "computer paired"
+            } else {
+                "account only"
+            };
+            let expiry = if auth_status["expired"] == true {
+                ", token expired"
+            } else {
+                ""
+            };
+            println!("Account: signed in ({origin}, {pairing}{expiry})");
+        } else {
+            println!("Account: not signed in");
+        }
+        if let Some(ref auto) = autostart_status {
+            let label = auto["label"].as_str().unwrap_or("sh.useloop.loop");
+            let state = match (auto["installed"].as_bool(), auto["loaded"].as_bool()) {
+                (Some(true), Some(true)) => "installed and loaded",
+                (Some(true), _) => "installed (not loaded)",
+                (_, Some(true)) => "loaded (plist missing)",
+                _ => "not installed",
+            };
+            println!("Autostart ({label}): {state}");
+        }
         if let Some(step) = report["nextStep"].as_str() {
             println!("{step}");
         }
         for issue in report["issues"].as_array().into_iter().flatten() {
             println!("{}", issue.as_str().unwrap_or_default());
+        }
+        for warning in &warnings {
+            println!("Warning: {warning}");
         }
     }
     Ok(if report["ok"] == false { 1 } else { 0 })
