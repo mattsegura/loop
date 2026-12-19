@@ -2655,21 +2655,59 @@ fn is_loop_mcp_command(command: &str, args: &[String]) -> bool {
         && args.iter().any(|a| a == "mcp")
 }
 
-fn json_config_uses_local_loop_mcp(contents: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(contents) else {
-        return false;
-    };
-    let Some(entry) = val.get("mcpServers").and_then(|s| s.get("loop")) else {
-        return false;
-    };
-    if ["url", "serverUrl", "httpUrl"]
-        .iter()
-        .any(|k| entry.get(*k).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()))
-    {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopMcpConfigState {
+    Unified,
+    LocalStdio,
+    Other,
+    Missing,
+}
+
+fn normalized_auth_origin(auth_status: &serde_json::Value) -> &str {
+    auth_status["origin"]
+        .as_str()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(auth::DEFAULT_ORIGIN)
+        .trim_end_matches('/')
+}
+
+fn url_matches_unified_mcp(raw_url: &str, origin: &str) -> bool {
+    let base_origin = origin.trim().trim_end_matches('/');
+    if base_origin.is_empty() {
         return false;
     }
+    let trimmed = raw_url.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    without_query.trim_end_matches('/') == format!("{base_origin}/mcp")
+}
+
+fn json_entry_url(entry: &serde_json::Value) -> Option<&str> {
+    ["url", "serverUrl", "httpUrl"].iter().find_map(|k| {
+        entry
+            .get(*k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn classify_json_loop_mcp(contents: &str, origin: &str) -> LoopMcpConfigState {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(contents) else {
+        return LoopMcpConfigState::Other;
+    };
+    let Some(entry) = val.get("mcpServers").and_then(|s| s.get("loop")) else {
+        return LoopMcpConfigState::Missing;
+    };
+    if let Some(url) = json_entry_url(entry) {
+        return if url_matches_unified_mcp(url, origin) {
+            LoopMcpConfigState::Unified
+        } else {
+            LoopMcpConfigState::Other
+        };
+    }
     let Some(command) = entry.get("command").and_then(|v| v.as_str()) else {
-        return false;
+        return LoopMcpConfigState::Other;
     };
     let args: Vec<String> = entry
         .get("args")
@@ -2680,7 +2718,16 @@ fn json_config_uses_local_loop_mcp(contents: &str) -> bool {
                 .collect()
         })
         .unwrap_or_default();
-    is_loop_mcp_command(command, &args)
+    if is_loop_mcp_command(command, &args) {
+        LoopMcpConfigState::LocalStdio
+    } else {
+        LoopMcpConfigState::Other
+    }
+}
+
+#[cfg(test)]
+fn json_config_uses_unified_loop_mcp(contents: &str, origin: &str) -> bool {
+    classify_json_loop_mcp(contents, origin) == LoopMcpConfigState::Unified
 }
 
 fn unquote_toml_string(raw: &str) -> Option<String> {
@@ -2749,11 +2796,28 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
     out
 }
 
-fn toml_config_uses_local_loop_mcp(contents: &str) -> bool {
+#[derive(Default)]
+struct TomlLoopMcp {
+    url: Option<String>,
+    server_url: Option<String>,
+    http_url: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+}
+
+impl TomlLoopMcp {
+    fn effective_url(&self) -> Option<&str> {
+        self.url
+            .as_deref()
+            .or(self.server_url.as_deref())
+            .or(self.http_url.as_deref())
+    }
+}
+
+fn parse_toml_loop_mcp(contents: &str) -> Option<TomlLoopMcp> {
+    let mut found_section = false;
     let mut in_loop = false;
-    let mut has_url = false;
-    let mut command: Option<String> = None;
-    let mut args: Vec<String> = Vec::new();
+    let mut entry = TomlLoopMcp::default();
     let mut pending_args: Option<String> = None;
 
     for raw_line in contents.lines() {
@@ -2762,7 +2826,7 @@ fn toml_config_uses_local_loop_mcp(contents: &str) -> bool {
             buf.push(' ');
             buf.push_str(line);
             if buf.contains(']') {
-                args = parse_toml_string_array(&buf);
+                entry.args = parse_toml_string_array(&buf);
             } else {
                 pending_args = Some(buf);
             }
@@ -2771,9 +2835,16 @@ fn toml_config_uses_local_loop_mcp(contents: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+        if line.starts_with("[[") && line.ends_with("]]") {
+            in_loop = false;
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
             let section = line[1..line.len() - 1].trim();
             in_loop = section == "mcp_servers.loop";
+            if in_loop {
+                found_section = true;
+            }
             continue;
         }
         if !in_loop {
@@ -2784,18 +2855,28 @@ fn toml_config_uses_local_loop_mcp(contents: &str) -> bool {
         };
         match key.trim() {
             "url" => {
-                if unquote_toml_string(val).is_some_and(|u| !u.trim().is_empty()) {
-                    has_url = true;
+                if let Some(u) = unquote_toml_string(val).filter(|u| !u.trim().is_empty()) {
+                    entry.url = Some(u);
+                }
+            }
+            "serverUrl" => {
+                if let Some(u) = unquote_toml_string(val).filter(|u| !u.trim().is_empty()) {
+                    entry.server_url = Some(u);
+                }
+            }
+            "httpUrl" => {
+                if let Some(u) = unquote_toml_string(val).filter(|u| !u.trim().is_empty()) {
+                    entry.http_url = Some(u);
                 }
             }
             "command" => {
-                command = unquote_toml_string(val);
+                entry.command = unquote_toml_string(val);
             }
             "args" => {
                 let trimmed = val.trim();
                 if let Some(rest) = trimmed.strip_prefix('[') {
                     if rest.contains(']') {
-                        args = parse_toml_string_array(rest);
+                        entry.args = parse_toml_string_array(rest);
                     } else {
                         pending_args = Some(rest.to_string());
                     }
@@ -2805,21 +2886,51 @@ fn toml_config_uses_local_loop_mcp(contents: &str) -> bool {
         }
     }
 
-    !has_url && command.as_deref().is_some_and(|c| is_loop_mcp_command(c, &args))
+    found_section.then_some(entry)
 }
 
-fn local_mcp_split_brain_warnings(auth_status: &serde_json::Value) -> Vec<String> {
+fn classify_toml_loop_mcp(contents: &str, origin: &str) -> LoopMcpConfigState {
+    let Some(entry) = parse_toml_loop_mcp(contents) else {
+        return LoopMcpConfigState::Missing;
+    };
+    if let Some(url) = entry.effective_url() {
+        return if url_matches_unified_mcp(url, origin) {
+            LoopMcpConfigState::Unified
+        } else {
+            LoopMcpConfigState::Other
+        };
+    }
+    if entry
+        .command
+        .as_deref()
+        .is_some_and(|c| is_loop_mcp_command(c, &entry.args))
+    {
+        LoopMcpConfigState::LocalStdio
+    } else {
+        LoopMcpConfigState::Other
+    }
+}
+
+#[cfg(test)]
+fn toml_config_uses_unified_loop_mcp(contents: &str, origin: &str) -> bool {
+    classify_toml_loop_mcp(contents, origin) == LoopMcpConfigState::Unified
+}
+
+#[derive(Default)]
+struct McpClientAudit {
+    unified_agents: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn audit_local_mcp_clients(auth_status: &serde_json::Value) -> McpClientAudit {
+    let mut audit = McpClientAudit::default();
     if auth_status["signedIn"] != true {
-        return Vec::new();
+        return audit;
     }
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
+        return audit;
     };
-    let origin = auth_status["origin"]
-        .as_str()
-        .map(|s| s.trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or(auth::DEFAULT_ORIGIN);
+    let origin = normalized_auth_origin(auth_status);
     let checks: [(&str, PathBuf, bool); 3] = [
         ("Claude", home.join(".claude.json"), true),
         ("Codex", home.join(".codex").join("config.toml"), false),
@@ -2829,24 +2940,32 @@ fn local_mcp_split_brain_warnings(auth_status: &serde_json::Value) -> Vec<String
             true,
         ),
     ];
-    let mut warnings = Vec::new();
     for (client, path, is_json) in checks {
         let Ok(contents) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let uses_local = if is_json {
-            json_config_uses_local_loop_mcp(&contents)
+        let state = if is_json {
+            classify_json_loop_mcp(&contents, origin)
         } else {
-            toml_config_uses_local_loop_mcp(&contents)
+            classify_toml_loop_mcp(&contents, origin)
         };
-        if uses_local {
-            warnings.push(format!(
+        match state {
+            LoopMcpConfigState::Unified => audit.unified_agents.push(client.to_owned()),
+            LoopMcpConfigState::LocalStdio => audit.warnings.push(format!(
                 "{client} config ({}) points `loop` to local stdio `loop mcp`, which omits Cloud-hosted apps while signed in to {origin}. Switch to {origin}/mcp via `curl -fsSL {origin}/connect.mjs | node -` for unified apps.",
                 path.display()
-            ));
+            )),
+            LoopMcpConfigState::Other | LoopMcpConfigState::Missing => {}
         }
     }
-    warnings
+    audit
+}
+
+struct DoctorMapSummary {
+    local_machine_name: Option<String>,
+    has_peers: bool,
+    local_target_count: usize,
+    total_target_count: usize,
 }
 
 #[cfg(target_os = "macos")]
@@ -2911,7 +3030,8 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
     let has_filter = peer.is_some();
     let auth_status = auth::status_json(data_dir);
     let autostart_status = doctor_autostart_status(data_dir);
-    let warnings = local_mcp_split_brain_warnings(&auth_status);
+    let mcp_audit = audit_local_mcp_clients(&auth_status);
+    let mut map_summary: Option<DoctorMapSummary> = None;
     let mut report = if let Err(e) = rpc_call(data_dir, &DaemonRequest::Status).await {
         serde_json::json!({
             "ok": false,
@@ -2969,6 +3089,16 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
                 );
             }
         }
+        map_summary = Some(DoctorMapSummary {
+            local_machine_name: m
+                .machines
+                .iter()
+                .find(|h| h.location == "local" && !h.name.trim().is_empty())
+                .map(|h| h.name.clone()),
+            has_peers: m.machines.iter().any(|h| h.location != "local"),
+            local_target_count: m.targets.iter().filter(|t| t.location == "local").count(),
+            total_target_count: m.targets.len(),
+        });
         serde_json::json!({
             "ok": issues.is_empty(),
             "daemon": "online",
@@ -2982,52 +3112,92 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
         if let Some(ref auto) = autostart_status {
             obj.insert("autostart".into(), auto.clone());
         }
-        if !warnings.is_empty() {
-            obj.insert("warnings".into(), serde_json::json!(warnings));
+        obj.insert(
+            "unifiedAgents".into(),
+            serde_json::json!(mcp_audit.unified_agents),
+        );
+        if !mcp_audit.warnings.is_empty() {
+            obj.insert("warnings".into(), serde_json::json!(mcp_audit.warnings));
         }
     }
 
     if json {
         print_json(&report);
     } else {
-        if report["ok"] == true {
-            let targets: Vec<&str> = report["targets"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default();
-            println!("Loop is running. Apps you can use: {}", targets.join(", "));
-        } else if report["daemon"] == "unreachable" {
+        if report["daemon"] == "unreachable" {
             if let Some(err) = report["error"].as_str() {
                 println!("Loop cannot be reached: {err}");
             }
         }
-        if auth_status["signedIn"] == true {
-            let origin = auth_status["origin"]
-                .as_str()
-                .unwrap_or(auth::DEFAULT_ORIGIN);
-            let pairing = if auth_status["computerPaired"] == true {
-                "computer paired"
+        let signed_in = auth_status["signedIn"] == true;
+        let paired = auth_status["computerPaired"] == true;
+        let expired = auth_status["expired"] == true;
+        let origin = normalized_auth_origin(&auth_status);
+        if signed_in {
+            if expired {
+                let pairing = if paired {
+                    "computer paired"
+                } else {
+                    "account only"
+                };
+                println!("Account: signed in ({origin}, {pairing}, token expired)");
+            } else if paired {
+                if let Some(ref summary) = map_summary {
+                    if let Some(ref name) = summary.local_machine_name {
+                        println!("ok    Connected to {origin} as {name}");
+                    } else {
+                        println!("ok    Connected to {origin} (computer paired)");
+                    }
+                } else {
+                    println!("Account: signed in ({origin}, computer paired)");
+                }
             } else {
-                "account only"
-            };
-            let expiry = if auth_status["expired"] == true {
-                ", token expired"
-            } else {
-                ""
-            };
-            println!("Account: signed in ({origin}, {pairing}{expiry})");
+                println!("ok    Signed in to {origin} (account only)");
+            }
         } else {
             println!("Account: not signed in");
         }
         if let Some(ref auto) = autostart_status {
             let label = auto["label"].as_str().unwrap_or("sh.useloop.loop");
-            let state = match (auto["installed"].as_bool(), auto["loaded"].as_bool()) {
-                (Some(true), Some(true)) => "installed and loaded",
-                (Some(true), _) => "installed (not loaded)",
-                (_, Some(true)) => "loaded (plist missing)",
-                _ => "not installed",
-            };
-            println!("Autostart ({label}): {state}");
+            match (auto["installed"].as_bool(), auto["loaded"].as_bool()) {
+                (Some(true), Some(true)) => println!("ok    {label} running"),
+                (Some(true), _) => println!("Autostart ({label}): installed (not loaded)"),
+                (_, Some(true)) => println!("Autostart ({label}): loaded (plist missing)"),
+                _ => println!("Autostart ({label}): not installed"),
+            }
+        }
+        if report["ok"] == true {
+            if let Some(ref summary) = map_summary {
+                if !summary.has_peers && signed_in && paired && !expired {
+                    let os_label = if cfg!(target_os = "macos") {
+                        "Mac"
+                    } else {
+                        "local"
+                    };
+                    let noun = if summary.local_target_count == 1 {
+                        "app"
+                    } else {
+                        "apps"
+                    };
+                    println!("ok    {} {os_label} {noun} synced", summary.local_target_count);
+                } else {
+                    let noun = if summary.total_target_count == 1 {
+                        "app"
+                    } else {
+                        "apps"
+                    };
+                    println!("ok    {} {noun} ready", summary.total_target_count);
+                }
+            }
+        }
+        if signed_in && !mcp_audit.unified_agents.is_empty() {
+            println!(
+                "ok    {} -> {origin}/mcp",
+                mcp_audit.unified_agents.join(", ")
+            );
+        }
+        if signed_in && mcp_audit.warnings.is_empty() {
+            println!("ok    0 split-brain warnings");
         }
         if let Some(step) = report["nextStep"].as_str() {
             println!("{step}");
@@ -3035,7 +3205,7 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
         for issue in report["issues"].as_array().into_iter().flatten() {
             println!("{}", issue.as_str().unwrap_or_default());
         }
-        for warning in &warnings {
+        for warning in &mcp_audit.warnings {
             println!("Warning: {warning}");
         }
     }
@@ -4521,5 +4691,98 @@ mod tests {
         assert!(items.is_empty());
         // Still rejected when neither --from-vault, --vault-key, nor --from-hub is set.
         assert!(parsed.vault.load(false).await.is_err());
+    }
+
+    #[test]
+    fn json_config_uses_unified_loop_mcp_classifies_url_keys_and_fallbacks() {
+        let origin = "https://useloop.sh/";
+        for raw in [
+            r#"{"mcpServers":{"loop":{"url":"https://useloop.sh/mcp"}}}"#,
+            r#"{"mcpServers":{"loop":{"serverUrl":"https://useloop.sh/mcp/"}}}"#,
+            r#"{"mcpServers":{"loop":{"httpUrl":"https://useloop.sh/mcp?mode=unified"}}}"#,
+            r#"{"mcpServers":{"loop":{"url":"","serverUrl":"https://useloop.sh/mcp/?v=1#h"}}}"#,
+        ] {
+            assert!(json_config_uses_unified_loop_mcp(raw, origin), "{raw}");
+            assert_eq!(
+                classify_json_loop_mcp(raw, origin),
+                LoopMcpConfigState::Unified
+            );
+        }
+        for raw in [
+            r#"{"mcpServers":{"loop":{"url":"https://other.example/mcp"}}}"#,
+            r#"{"mcpServers":{"loop":{"url":"https://useloop.sh/mcp/extra"}}}"#,
+            r#"{"mcpServers":{"loop":{"url":"https://useloop.sh/mcp2"}}}"#,
+            r#"{"mcpServers":{"loop":{"url":"http://useloop.sh/mcp"}}}"#,
+            r#"{"mcpServers":{"loop":{"url":"https://other.example/mcp","serverUrl":"https://useloop.sh/mcp"}}}"#,
+            r#"{"mcpServers":{"loop":{"command":"node","args":["other.js"]}}}"#,
+            "{not-json",
+        ] {
+            assert!(!json_config_uses_unified_loop_mcp(raw, origin), "{raw}");
+            assert_eq!(
+                classify_json_loop_mcp(raw, origin),
+                LoopMcpConfigState::Other
+            );
+        }
+        let local = r#"{"mcpServers":{"loop":{"command":"/usr/local/bin/loop","args":["mcp"]}}}"#;
+        assert!(!json_config_uses_unified_loop_mcp(local, origin));
+        assert_eq!(
+            classify_json_loop_mcp(local, origin),
+            LoopMcpConfigState::LocalStdio
+        );
+        let missing = r#"{"mcpServers":{"other":{"url":"https://useloop.sh/mcp"}}}"#;
+        assert!(!json_config_uses_unified_loop_mcp(missing, origin));
+        assert_eq!(
+            classify_json_loop_mcp(missing, origin),
+            LoopMcpConfigState::Missing
+        );
+    }
+
+    #[test]
+    fn toml_config_uses_unified_loop_mcp_classifies_sections_and_urls() {
+        let origin = "https://useloop.sh/";
+        for raw in [
+            "[mcp_servers.loop]\nurl = \"https://useloop.sh/mcp\"\n",
+            "[mcp_servers.loop]\nserverUrl = 'https://useloop.sh/mcp/' # trailing comment\n",
+            "[mcp_servers.loop]\nhttpUrl = \"https://useloop.sh/mcp?client=codex\"\n",
+            "[mcp_servers.loop]\nurl = \"https://useloop.sh/mcp/?v=1\"\n[mcp_servers.loop.headers]\nAuthorization = \"Bearer x\"\n",
+            "[mcp_servers.loop]\nurl = \"https://useloop.sh/mcp\"\n[[mcp_servers.other]]\nurl = \"https://other.example/mcp\"\n",
+        ] {
+            assert!(toml_config_uses_unified_loop_mcp(raw, origin), "{raw}");
+            assert_eq!(
+                classify_toml_loop_mcp(raw, origin),
+                LoopMcpConfigState::Unified
+            );
+        }
+        for raw in [
+            "[mcp_servers.loop]\nurl = \"https://other.example/mcp\"\n",
+            "[mcp_servers.loop]\nurl = \"https://useloop.sh/mcp/extra\"\n",
+            "[mcp_servers.loop]\nurl = \"http://useloop.sh/mcp\"\n",
+            "[mcp_servers.loop]\nurl = \"https://other.example/mcp\"\nserverUrl = \"https://useloop.sh/mcp\"\n",
+            "[mcp_servers.loop]\ncommand = \"node\"\nargs = [\"server.js\"]\n",
+        ] {
+            assert!(!toml_config_uses_unified_loop_mcp(raw, origin), "{raw}");
+            assert_eq!(
+                classify_toml_loop_mcp(raw, origin),
+                LoopMcpConfigState::Other
+            );
+        }
+        let local = "[mcp_servers.loop]\nurl = \"\"\ncommand = \"loop\"\nargs = [\n  \"mcp\",\n]\n";
+        assert!(!toml_config_uses_unified_loop_mcp(local, origin));
+        assert_eq!(
+            classify_toml_loop_mcp(local, origin),
+            LoopMcpConfigState::LocalStdio
+        );
+        let missing = "[mcp_servers.loop.headers]\nurl = \"https://useloop.sh/mcp\"\n";
+        assert!(!toml_config_uses_unified_loop_mcp(missing, origin));
+        assert_eq!(
+            classify_toml_loop_mcp(missing, origin),
+            LoopMcpConfigState::Missing
+        );
+        let after_array = "[[other]]\nurl = \"x\"\n[mcp_servers.other]\nurl = \"https://useloop.sh/mcp\"\n";
+        assert!(!toml_config_uses_unified_loop_mcp(after_array, origin));
+        assert_eq!(
+            classify_toml_loop_mcp(after_array, origin),
+            LoopMcpConfigState::Missing
+        );
     }
 }
