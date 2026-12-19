@@ -3271,7 +3271,7 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
                     env.capital.max_single_tx_cents = cents;
                 }
             }
-            for host in allow_hosts.into_iter().chain(service_hosts.into_iter()) {
+            for host in allow_hosts.into_iter().chain(service_hosts) {
                 if !host.trim().is_empty() {
                     env.network.allowed_hosts.push(host);
                 }
@@ -3386,7 +3386,7 @@ async fn handle_run(data_dir: &Path, args: &[String], json: bool) -> Result<i32>
                 env.capital.max_single_tx_cents = cents;
             }
         }
-        for host in allow_hosts.into_iter().chain(service_hosts.into_iter()) {
+        for host in allow_hosts.into_iter().chain(service_hosts) {
             if !host.trim().is_empty() {
                 env.network.allowed_hosts.push(host);
             }
@@ -3782,7 +3782,7 @@ async fn handle_wrap(data_dir: &Path, lead_json: bool, sub_raw: &[String]) -> Re
     for host in parsed
         .allow_hosts
         .into_iter()
-        .chain(service_hosts.into_iter())
+        .chain(service_hosts)
     {
         let trimmed = host.trim();
         if !trimmed.is_empty() && seen_hosts.insert(trimmed.to_ascii_lowercase()) {

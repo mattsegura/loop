@@ -289,12 +289,10 @@ fn port_listening(port: u16) -> bool {
 
 fn first_existing_marker(home: Option<&Path>, markers: &[&'static str]) -> Option<&'static str> {
     let home = home?;
-    for &rel in markers {
-        if home.join(rel).exists() {
-            return Some(rel);
-        }
-    }
-    None
+    markers
+        .iter()
+        .copied()
+        .find(|rel| home.join(rel).exists())
 }
 
 /// Discovers local CLIs, local sockets, and local services without running any binary or

@@ -75,7 +75,7 @@ fn parse_encoded_key(raw: &[u8]) -> Result<SecretBytes> {
     let raw = raw.trim_ascii();
     let mut key = Zeroizing::new(Vec::with_capacity(32));
     if raw.len() == 64 && raw.iter().all(u8::is_ascii_hexdigit) {
-        for pair in raw.chunks_exact(2) {
+        for pair in raw.as_chunks::<2>().0 {
             let digit = |b: u8| (b as char).to_digit(16).unwrap() as u8;
             key.push(digit(pair[0]) * 16 + digit(pair[1]));
         }

@@ -43,7 +43,7 @@ pub fn sanitize_terminal_text(s: &str) -> String {
                 // CSI: ESC [ ... final_byte (0x40..=0x7E)
                 Some('[') => {
                     chars.next();
-                    while let Some(c) = chars.next() {
+                    for c in chars.by_ref() {
                         if ('@'..='~').contains(&c) {
                             break;
                         }
@@ -70,7 +70,7 @@ pub fn sanitize_terminal_text(s: &str) -> String {
             },
             // 8-bit C1 CSI
             '\u{009B}' => {
-                while let Some(c) = chars.next() {
+                for c in chars.by_ref() {
                     if ('@'..='~').contains(&c) {
                         break;
                     }
@@ -78,7 +78,7 @@ pub fn sanitize_terminal_text(s: &str) -> String {
             }
             // 8-bit C1 OSC
             '\u{009D}' => {
-                while let Some(c) = chars.next() {
+                for c in chars.by_ref() {
                     if c == '\x07' || c == '\u{009C}' {
                         break;
                     }
@@ -1474,11 +1474,9 @@ async fn handle_connect(
         }
     }
 
-    if !initial_buf.is_empty() {
-        if upstream.write_all(&initial_buf).await.is_err() {
-            let _ = client.shutdown().await;
-            return Ok(());
-        }
+    if !initial_buf.is_empty() && upstream.write_all(&initial_buf).await.is_err() {
+        let _ = client.shutdown().await;
+        return Ok(());
     }
 
     tokio::select! {
@@ -2524,11 +2522,11 @@ async fn stream_redacted_response<S: AsyncRead + Unpin>(
         if !meter_usage || slice.is_empty() {
             return;
         }
-        if slice.windows(5).any(|w| w == b"usage") || !usage_capture.is_empty() {
-            if usage_capture.len() < MAX_USAGE_CAPTURE {
-                let take = slice.len().min(MAX_USAGE_CAPTURE - usage_capture.len());
-                usage_capture.extend_from_slice(&slice[..take]);
-            }
+        if (slice.windows(5).any(|w| w == b"usage") || !usage_capture.is_empty())
+            && usage_capture.len() < MAX_USAGE_CAPTURE
+        {
+            let take = slice.len().min(MAX_USAGE_CAPTURE - usage_capture.len());
+            usage_capture.extend_from_slice(&slice[..take]);
         }
     };
 

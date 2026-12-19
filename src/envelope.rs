@@ -1049,12 +1049,12 @@ fn canonicalize_json_value(val: Value) -> Value {
 
 fn hex_decode(input: &str) -> Option<Vec<u8>> {
     let s = input.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_val(pair[0])?;
         let lo = hex_val(pair[1])?;
         out.push((hi << 4) | lo);
@@ -1717,10 +1717,7 @@ fn is_valid_wildcard_suffix(suffix: &str) -> bool {
     let all_numeric_labels = suffix
         .split('.')
         .all(|lbl| !lbl.is_empty() && lbl.bytes().all(|b| b.is_ascii_digit()));
-    if all_numeric_labels {
-        return false;
-    }
-    true
+    !all_numeric_labels
 }
 
 /// Matches a concrete hostname against an exact host, `*.example.com` wildcard, or `*`.
@@ -2023,7 +2020,7 @@ fn shifted_base64_variants(secret_bytes: &[u8]) -> Vec<String> {
     off2.push(0u8);
     off2.push(0u8);
     off2.extend_from_slice(secret_bytes);
-    let end2 = ((2 + len) / 3) * 4;
+    let end2 = len.div_ceil(3) * 4;
     if end2 > 3 && end2 - 3 >= 8 {
         for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
             let enc = engine.encode(&off2);
