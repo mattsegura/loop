@@ -395,7 +395,102 @@ fn sanitize_terminal_text(s: &str) -> String {
     loop_pipe::proxy::sanitize_terminal_text(s)
 }
 
-fn print_expose_warnings(reply: &loop_pipe::protocol::TargetReply) {
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn file_looks_like_script_without_shebang(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let head = &buf[..n];
+    if head.starts_with(b"#!") {
+        return false;
+    }
+    head.iter()
+        .all(|&b| b == b'\t' || b == b'\n' || b == b'\r' || (0x20..0x7f).contains(&b))
+}
+
+fn resolve_program_on_path(program: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    let mut first_file = None;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        if first_file.is_none() && candidate.is_file() {
+            first_file = Some(candidate);
+        }
+    }
+    first_file
+}
+
+fn program_expose_warning(program: &str) -> Option<String> {
+    let resolved = if program.contains(std::path::is_separator) {
+        let path = Path::new(program);
+        if !path.exists() {
+            return Some(format!(
+                "Program path \"{program}\" does not exist; running it will fail until it exists."
+            ));
+        }
+        if !path.is_file() {
+            return Some(format!(
+                "Program path \"{program}\" is not a file; running it will fail."
+            ));
+        }
+        path.to_path_buf()
+    } else {
+        match resolve_program_on_path(program) {
+            Some(path) => path,
+            None => {
+                return Some(format!(
+                    "Program \"{program}\" was not found on PATH; running it will fail unless it is on Loop's PATH."
+                ));
+            }
+        }
+    };
+    if !is_executable_file(&resolved) {
+        return Some(format!(
+            "Program \"{}\" is not executable; run `chmod +x \"{}\"`.",
+            resolved.display(),
+            resolved.display()
+        ));
+    }
+    if file_looks_like_script_without_shebang(&resolved) {
+        return Some(format!(
+            "Program \"{}\" looks like a script without a `#!` shebang line; direct exec may fail.",
+            resolved.display()
+        ));
+    }
+    None
+}
+
+fn print_expose_warnings(reply: &loop_pipe::protocol::TargetReply, program: Option<&str>) {
+    if reply.target.kind == "pipe" {
+        eprintln!(
+            "Warning: \"{}\" uses --pipe, which is `loop use`-only and invisible to AI agents and useloop.sh. Use --mcp for agent-visible MCP servers.",
+            reply.target.name
+        );
+    }
+    if let Some(warning) = program.and_then(program_expose_warning) {
+        eprintln!("Warning: {warning}");
+    }
     if reply.unshared_from_network {
         eprintln!(
             "Note: adding \"{}\" again removed it from the items you shared with your network. Run `loop network share ...` to share it again.",
@@ -2636,7 +2731,7 @@ async fn handle_add(data_dir: &Path, json: bool, args: &[String]) -> Result<i32>
             reply.target.name,
             target_lifetime_suffix(reply.target.expires_at, reply.target.ephemeral)
         );
-        print_expose_warnings(&reply);
+        print_expose_warnings(&reply, None);
     } else {
         println!(
             "Added \"{}\" [{}] -> {}{}",
@@ -2645,7 +2740,12 @@ async fn handle_add(data_dir: &Path, json: bool, args: &[String]) -> Result<i32>
             reply.target.summary,
             target_lifetime_suffix(reply.target.expires_at, reply.target.ephemeral)
         );
-        print_expose_warnings(&reply);
+        let program = match &req {
+            DaemonRequest::ExposeCmd { program, .. }
+            | DaemonRequest::ExposePipe { program, .. } => Some(program.as_str()),
+            _ => None,
+        };
+        print_expose_warnings(&reply, program);
     }
     Ok(0)
 }
@@ -2969,7 +3069,19 @@ struct DoctorMapSummary {
 }
 
 #[cfg(target_os = "macos")]
-fn doctor_autostart_status(data_dir: &Path) -> Option<serde_json::Value> {
+fn macos_launch_agent_loaded(uid: Option<&str>, label: &str) -> bool {
+    uid.is_some_and(|u| {
+        std::process::Command::new("launchctl")
+            .args(["print", &format!("gui/{u}/{label}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn doctor_autostart_status(data_dir: &Path) -> Option<(serde_json::Value, Option<String>)> {
     let def = default_data_dir();
     let a = data_dir
         .canonicalize()
@@ -2982,37 +3094,131 @@ fn doctor_autostart_status(data_dir: &Path) -> Option<serde_json::Value> {
         format!("sh.useloop.loop.{}", &hex[..8])
     };
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let path = home
-        .join("Library")
-        .join("LaunchAgents")
-        .join(format!("{label}.plist"));
+    let launch_agents_dir = home.join("Library").join("LaunchAgents");
+    let path = launch_agents_dir.join(format!("{label}.plist"));
     let installed = path.exists();
     let uid = std::process::Command::new("id")
         .arg("-u")
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let loaded = uid.as_deref().is_some_and(|u| {
-        std::process::Command::new("launchctl")
-            .args(["print", &format!("gui/{u}/{label}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    });
-    Some(serde_json::json!({
-        "platform": "macos",
-        "label": label,
-        "installed": installed,
-        "loaded": loaded,
-        "path": path.to_string_lossy(),
-    }))
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let loaded = macos_launch_agent_loaded(uid.as_deref(), &label);
+    let legacy_label = "sh.useloop.relay";
+    let legacy_path = launch_agents_dir.join(format!("{legacy_label}.plist"));
+    let legacy_installed = legacy_path.exists();
+    let legacy_loaded = macos_launch_agent_loaded(uid.as_deref(), legacy_label);
+    let legacy_warning = if legacy_loaded || legacy_installed {
+        let uid_arg = uid.as_deref().unwrap_or("$(id -u)");
+        let bootout = format!("launchctl bootout gui/{uid_arg}/{legacy_label}");
+        if legacy_loaded && legacy_installed {
+            Some(format!(
+                "Legacy LaunchAgent {legacy_label} is loaded and may compete with {label}. Run `{bootout} && rm -f \"{}\"`.",
+                legacy_path.display()
+            ))
+        } else if legacy_loaded {
+            Some(format!(
+                "Legacy LaunchAgent {legacy_label} is loaded and may compete with {label}. Run `{bootout}`."
+            ))
+        } else {
+            Some(format!(
+                "Legacy LaunchAgent plist {} exists for {legacy_label} and may start a competing daemon. Remove it with `{bootout} 2>/dev/null || true; rm -f \"{}\"`.",
+                legacy_path.display(),
+                legacy_path.display()
+            ))
+        }
+    } else {
+        None
+    };
+    Some((
+        serde_json::json!({
+            "platform": "macos",
+            "label": label,
+            "installed": installed,
+            "loaded": loaded,
+            "path": path.to_string_lossy(),
+        }),
+        legacy_warning,
+    ))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn doctor_autostart_status(_data_dir: &Path) -> Option<serde_json::Value> {
+fn doctor_autostart_status(_data_dir: &Path) -> Option<(serde_json::Value, Option<String>)> {
     None
+}
+
+fn check_target_cwd_warning(name: &str, cwd: Option<&str>) -> Option<String> {
+    let dir = cwd?;
+    let cwd_path = Path::new(dir);
+    if !cwd_path.is_absolute() {
+        Some(format!(
+            "Local target \"{name}\" working folder (--cwd) is not an absolute path: {dir}"
+        ))
+    } else if !cwd_path.exists() {
+        Some(format!(
+            "Local target \"{name}\" working folder (--cwd) does not exist: {dir}"
+        ))
+    } else if !cwd_path.is_dir() {
+        Some(format!(
+            "Local target \"{name}\" working folder (--cwd) is not a directory: {dir}"
+        ))
+    } else {
+        None
+    }
+}
+
+fn check_local_target_health(
+    targets: &[loop_pipe::protocol::TargetSummary],
+    data_dir: &Path,
+) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(loop_pipe::state::NodeState::state_path(data_dir)) else {
+        return Vec::new();
+    };
+    let Ok(state) = serde_json::from_str::<loop_pipe::state::NodeState>(&raw) else {
+        return Vec::new();
+    };
+    if state.version != loop_pipe::state::STATE_VERSION {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    for summary in targets {
+        let Some(target) = state.targets.get(&summary.name) else {
+            continue;
+        };
+        match target {
+            loop_pipe::state::ExposedTarget::Cmd {
+                name, program, cwd, ..
+            }
+            | loop_pipe::state::ExposedTarget::Pipe {
+                name, program, cwd, ..
+            } => {
+                let prog_path = Path::new(program);
+                if prog_path.is_absolute() && !prog_path.exists() {
+                    warnings.push(format!(
+                        "Local target \"{name}\" program path does not exist: {program}"
+                    ));
+                }
+                if let Some(w) = check_target_cwd_warning(name, cwd.as_deref()) {
+                    warnings.push(w);
+                }
+            }
+            loop_pipe::state::ExposedTarget::Shell { name, cwd, .. } => {
+                if let Some(w) = check_target_cwd_warning(name, cwd.as_deref()) {
+                    warnings.push(w);
+                }
+            }
+            loop_pipe::state::ExposedTarget::Unix { name, path, .. } => {
+                if !Path::new(path).exists() {
+                    warnings.push(format!(
+                        "Local target \"{name}\" Unix socket path does not exist: {path}"
+                    ));
+                }
+            }
+            loop_pipe::state::ExposedTarget::Tcp { .. } => {}
+        }
+    }
+    warnings
 }
 
 async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i32> {
@@ -3029,8 +3235,14 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
         .map(|s| s.split('/').next().unwrap().to_owned());
     let has_filter = peer.is_some();
     let auth_status = auth::status_json(data_dir);
-    let autostart_status = doctor_autostart_status(data_dir);
+    let (autostart_status, legacy_relay_warning) =
+        doctor_autostart_status(data_dir).map_or((None, None), |(s, w)| (Some(s), w));
     let mcp_audit = audit_local_mcp_clients(&auth_status);
+    let has_split_brain_warnings = !mcp_audit.warnings.is_empty();
+    let mut warnings = mcp_audit.warnings;
+    if let Some(warn) = legacy_relay_warning {
+        warnings.push(warn);
+    }
     let mut map_summary: Option<DoctorMapSummary> = None;
     let mut report = if let Err(e) = rpc_call(data_dir, &DaemonRequest::Status).await {
         serde_json::json!({
@@ -3045,6 +3257,9 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
         else {
             return Err(anyhow!("Loop gave an unexpected answer (map)"));
         };
+        if let Ok(DaemonData::Targets(t)) = rpc_call(data_dir, &DaemonRequest::Targets).await {
+            warnings.extend(check_local_target_health(&t.targets, data_dir));
+        }
         let mut issues = Vec::new();
         if m.machines.is_empty() {
             issues.push(
@@ -3116,8 +3331,8 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
             "unifiedAgents".into(),
             serde_json::json!(mcp_audit.unified_agents),
         );
-        if !mcp_audit.warnings.is_empty() {
-            obj.insert("warnings".into(), serde_json::json!(mcp_audit.warnings));
+        if !warnings.is_empty() {
+            obj.insert("warnings".into(), serde_json::json!(warnings));
         }
     }
 
@@ -3196,7 +3411,7 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
                 mcp_audit.unified_agents.join(", ")
             );
         }
-        if signed_in && mcp_audit.warnings.is_empty() {
+        if signed_in && !has_split_brain_warnings {
             println!("ok    0 split-brain warnings");
         }
         if let Some(step) = report["nextStep"].as_str() {
@@ -3205,7 +3420,7 @@ async fn handle_doctor(data_dir: &Path, args: &[String], json: bool) -> Result<i
         for issue in report["issues"].as_array().into_iter().flatten() {
             println!("{}", issue.as_str().unwrap_or_default());
         }
-        for warning in &mcp_audit.warnings {
+        for warning in &warnings {
             println!("Warning: {warning}");
         }
     }

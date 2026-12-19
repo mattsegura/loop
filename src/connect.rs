@@ -152,6 +152,7 @@ const MAX_QUEUED_RELAY_CALLS: usize = 32;
 const MAX_RELAY_RESULT_BYTES: usize = 768 * 1024;
 const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const CATALOG_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+const DISPATCH_CATALOG_COOLDOWN: Duration = Duration::from_secs(10);
 
 struct CatalogState {
     last_catalog: Option<Instant>,
@@ -180,6 +181,7 @@ struct Link {
     queue_slots: Arc<Semaphore>,
     target_changes: Arc<Notify>,
     catalog_lock: Arc<Mutex<()>>,
+    last_dispatch_catalog_refresh: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Link {
@@ -200,6 +202,7 @@ impl Link {
             queue_slots: Arc::new(Semaphore::new(MAX_QUEUED_RELAY_CALLS)),
             target_changes,
             catalog_lock: Arc::new(Mutex::new(())),
+            last_dispatch_catalog_refresh: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -218,16 +221,19 @@ impl Link {
                     .is_some_and(|p| p.token == self.pair.token)
         })
     }
-    async fn request(&self, path: &str, data: Option<Value>) -> Result<Value> {
+    async fn send_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<auth::HttpResponse> {
         ensure!(self.active(), "Session changed");
-        let method = if data.is_some() { "POST" } else { "GET" };
         let ts = millis().to_string();
         let sig = URL.encode(
             self.key
                 .sign(format!("{method}\n{path}\n{ts}").as_bytes())
                 .to_bytes(),
         );
-        let body = data.map(|v| v.to_string());
         let res = auth::http_request(
             method,
             &format!("{}{path}", self.origin),
@@ -237,16 +243,63 @@ impl Link {
                 ("X-Loop-Device-Sig", &sig),
                 ("Content-Type", "application/json"),
             ],
-            body.as_deref(),
+            body,
         )
         .await?;
+        ensure!(self.active(), "Session changed");
+        Ok(res)
+    }
+    async fn request(&self, path: &str, data: Option<Value>) -> Result<Value> {
+        let method = if data.is_some() { "POST" } else { "GET" };
+        let body = data.map(|v| v.to_string());
+        let res = self.send_request(method, path, body.as_deref()).await?;
         ensure!(
             (200..300).contains(&res.status),
             "Loop Connect HTTP {}",
             res.status
         );
-        ensure!(self.active(), "Session changed");
         Ok(serde_json::from_str(&res.body)?)
+    }
+    async fn respond_relay(&self, call_id: &str, payload: Value) {
+        let body = payload.to_string();
+        for attempt in 0..2 {
+            if !self.active() {
+                eprintln!("[loop] relay respond skipped for call {call_id}: session changed");
+                return;
+            }
+            let retryable_err = match self
+                .send_request("POST", "/api/connect/relay/respond", Some(&body))
+                .await
+            {
+                Ok(res) if (200..300).contains(&res.status) => return,
+                Ok(res) if res.status >= 500 => format!("HTTP {}", res.status),
+                Ok(res) => {
+                    eprintln!(
+                        "[loop] relay respond failed for call {call_id}: HTTP {}",
+                        res.status
+                    );
+                    return;
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg == "Session changed" {
+                        eprintln!("[loop] relay respond aborted for call {call_id}: {msg}");
+                        return;
+                    }
+                    msg
+                }
+            };
+            if attempt == 0 {
+                eprintln!(
+                    "[loop] relay respond transient failure for call {call_id} ({retryable_err}); retrying once"
+                );
+                sleep(Duration::from_millis(250)).await;
+            } else {
+                eprintln!(
+                    "[loop] relay respond failed after retry for call {call_id}: {retryable_err}"
+                );
+            }
+        }
     }
     async fn net(&self, action: Action) -> Result<Data> {
         ensure!(self.active(), "Session changed");
@@ -342,7 +395,14 @@ impl Link {
             _ => String::new(),
         };
         let profile_sig = match Profile::active(&self.root, "hosted") {
-            Ok(p) => format!("{}:{:?}", p.generation, p.scope.mode),
+            Ok(p) => {
+                let grants_json = serde_json::to_vec(&p.scope.grants).unwrap_or_default();
+                let grants_hash = identity::sha256_hex(&grants_json);
+                format!(
+                    "{}:{:?}:{:?}:{grants_hash}",
+                    p.generation, p.scope.mode, p.scope.expires
+                )
+            }
             Err(_) => "revoked".to_string(),
         };
         Ok(format!("{profile_sig}|{targets}"))
@@ -459,6 +519,18 @@ impl Link {
         }
         Value::Object(out)
     }
+    async fn refresh_catalog_for_dispatch(&self, reason: &str) {
+        {
+            let mut last = self.last_dispatch_catalog_refresh.lock().await;
+            if last.is_some_and(|t| t.elapsed() < DISPATCH_CATALOG_COOLDOWN) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        if let Err(err) = self.catalog().await {
+            eprintln!("[loop] catalog refresh on dispatch ({reason}) failed: {err:#}");
+        }
+    }
     async fn dispatch(&self, c: &Value) -> std::result::Result<Value, DispatchError> {
         let call_id = c["callId"]
             .as_str()
@@ -510,10 +582,23 @@ impl Link {
         }
 
         let mut app = self.published.read().await.get(conn_id).cloned();
-        if app.is_none() {
-            if let Err(err) = self.catalog().await {
-                eprintln!("[loop] catalog refresh on dispatch miss failed: {err:#}");
+        let needs_refresh = match &app {
+            None => true,
+            Some(a) => {
+                a.kind == "mcp"
+                    && !a
+                        .tools
+                        .iter()
+                        .any(|t| t["name"].as_str() == Some(tool_name))
             }
+        };
+        if needs_refresh {
+            let reason = if app.is_none() {
+                "missing app"
+            } else {
+                "missing mcp tool"
+            };
+            self.refresh_catalog_for_dispatch(reason).await;
             app = self.published.read().await.get(conn_id).cloned();
         }
         let app = app.ok_or_else(|| {
@@ -565,11 +650,7 @@ impl Link {
             match c["kind"].as_str() {
                 Some("catalog") => {
                     let result = self.live_catalog_snapshot().await;
-                    let _ = self
-                        .request(
-                            "/api/connect/relay/respond",
-                            Some(json!({"callId": call_id, "result": result})),
-                        )
+                    self.respond_relay(&call_id, json!({"callId": call_id, "result": result}))
                         .await;
                     continue;
                 }
@@ -583,50 +664,47 @@ impl Link {
                                 json!({"callId": call_id, "error": format!("Could not refresh catalog: {err}")})
                             }
                         };
-                        let _ = link.request("/api/connect/relay/respond", Some(answer)).await;
+                        link.respond_relay(&call_id, answer).await;
                     });
                     continue;
                 }
                 Some("agent_catalog") => {
-                    let _ = self
-                        .request(
-                            "/api/connect/relay/respond",
-                            Some(json!({
-                                "callId": call_id,
-                                "result": {
-                                    "runners": [],
-                                    "deviceId": self.pair.device.id,
-                                    "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
-                                }
-                            })),
-                        )
-                        .await;
+                    self.respond_relay(
+                        &call_id,
+                        json!({
+                            "callId": call_id,
+                            "result": {
+                                "runners": [],
+                                "deviceId": self.pair.device.id,
+                                "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+                            }
+                        }),
+                    )
+                    .await;
                     continue;
                 }
                 Some(_) => {
-                    let _ = self
-                        .request(
-                            "/api/connect/relay/respond",
-                            Some(json!({
-                                "callId": call_id,
-                                "error": "Update Loop on this computer to do this."
-                            })),
-                        )
-                        .await;
+                    self.respond_relay(
+                        &call_id,
+                        json!({
+                            "callId": call_id,
+                            "error": "Update Loop on this computer to do this."
+                        }),
+                    )
+                    .await;
                     continue;
                 }
                 None => {}
             }
             let Ok(queue_permit) = self.queue_slots.clone().try_acquire_owned() else {
-                let _ = self
-                    .request(
-                        "/api/connect/relay/respond",
-                        Some(json!({
-                            "callId": call_id,
-                            "error": "This computer is busy running too many actions at once. Try again in a moment."
-                        })),
-                    )
-                    .await;
+                self.respond_relay(
+                    &call_id,
+                    json!({
+                        "callId": call_id,
+                        "error": "This computer is busy running too many actions at once. Try again in a moment."
+                    }),
+                )
+                .await;
                 continue;
             };
             let link = self.clone();
@@ -645,7 +723,7 @@ impl Link {
                         "error": format!("Loop Core could not confirm this action ({reason}). Check access, availability and the outcome before retrying.")
                     }),
                 };
-                let _ = link.request("/api/connect/relay/respond", Some(answer)).await;
+                link.respond_relay(&call_id, answer).await;
             });
         }
         Ok(had_calls)
@@ -1052,7 +1130,7 @@ async fn woke_from_sleep() {
     loop {
         sleep(Duration::from_millis(750)).await;
         let now = millis();
-        if now.saturating_sub(previous) > 3_000 {
+        if now.saturating_sub(previous) > 10_000 {
             return;
         }
         previous = now;

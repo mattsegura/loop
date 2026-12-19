@@ -1777,7 +1777,6 @@ fn hosted_tools_for_non_mcp(t: &MapTargetEntry, allowed_subcommands: &[String]) 
                     "description": format!("Arguments to pass to \"{}\", one item each.", t.name)
                 }
             },
-            "required": ["args"],
             "additionalProperties": false
         },
         "annotations": { "title": format!("Run {}", t.name), "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true }

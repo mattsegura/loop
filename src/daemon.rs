@@ -30,8 +30,8 @@ use crate::state::{sanitize_peer_name, ExposedTarget, NodeState, PeerRecord, Pee
 use crate::store::StateStore;
 use crate::sys::{ensure_private_dir, set_private_file_mode, DaemonLock};
 use crate::transport::{
-    bridge_buffered, PeerTransport, HANDSHAKE_TIMEOUT, HEADER_READ_TIMEOUT, TUNNEL_SETUP_TIMEOUT,
-    UNKNOWN_PEER_IDLE_TIMEOUT,
+    bridge_buffered, relay_only_enabled, PeerTransport, HANDSHAKE_TIMEOUT, HEADER_READ_TIMEOUT,
+    TUNNEL_SETUP_TIMEOUT, UNKNOWN_PEER_IDLE_TIMEOUT,
 };
 use crate::whitelist::{action_match, peer_action_policy, validate_pipe_invocation, ActionPolicy};
 
@@ -226,10 +226,17 @@ pub async fn run_daemon_with_bridge(
         Ok(builder)
     };
 
+    // Optional relay-only mode (`LOOP_RELAY_ONLY=1`) disables direct IP transports so personal
+    // devices never bind inbound wildcard UDP sockets or persist `net.sockets`.
+    // Keep direct IP transports when `--no-relay` is explicitly requested (e.g., loopback tests).
+    let relay_only = !opts.no_relay && relay_only_enabled();
+
     // In direct-only networks two devices may restart while the others are
     // offline. Prefer their last local UDP ports, falling back if now in use.
     let mut builder = make_builder()?;
-    if let Some(net) = &initial_state.network {
+    if relay_only {
+        builder = builder.clear_ip_transports();
+    } else if let Some(net) = &initial_state.network {
         for addr in &net.sockets {
             if addr.ip().is_unspecified() {
                 builder = builder.bind_addr(*addr)?;
@@ -238,12 +245,19 @@ pub async fn run_daemon_with_bridge(
     }
     let endpoint = match builder.bind().await {
         Ok(endpoint) => endpoint,
-        Err(_) if initial_state.network.is_some() => make_builder()?.bind().await?,
+        Err(_) if !relay_only && initial_state.network.is_some() => make_builder()?.bind().await?,
         Err(err) => return Err(err).context("Could not open Loop’s secure link on this computer"),
     };
     if let Some(net) = &mut initial_state.network {
-        net.sockets = endpoint.bound_sockets();
-        initial_state.save(&opts.data_dir)?;
+        let next_sockets = if relay_only {
+            Vec::new()
+        } else {
+            endpoint.bound_sockets()
+        };
+        if net.sockets != next_sockets {
+            net.sockets = next_sockets;
+            initial_state.save(&opts.data_dir)?;
+        }
     }
 
     // Wait briefly for relay/address discovery without blocking offline startup.
@@ -289,6 +303,9 @@ pub async fn run_daemon_with_bridge(
         endpoint.id(),
         sock_path.display()
     );
+    if relay_only {
+        eprintln!("[loop] relay-only mode enabled (LOOP_RELAY_ONLY); direct IP transports disabled");
+    }
 
     // Accept incoming P2P QUIC connections with bounded concurrency.
     let accept_shared = shared.clone();
@@ -320,14 +337,14 @@ pub async fn run_daemon_with_bridge(
                                 let msg = format!("{err:#}");
                                 log_rate_limited(
                                     &limiter,
-                                    &format!("accept:{remote_addr}:{msg}"),
+                                    &format!("accept:{msg}"),
                                     &format!("incoming QUIC accept error from={remote_addr}: {msg}"),
                                 );
                             }
                             Err(_) => {
                                 log_rate_limited(
                                     &limiter,
-                                    &format!("timeout:{remote_addr}"),
+                                    "timeout",
                                     &format!("incoming QUIC handshake timed out from={remote_addr}"),
                                 );
                             }

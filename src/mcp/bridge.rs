@@ -109,13 +109,13 @@ pub fn sweep(root: &Path, agent: &str) {
     let active = crate::profiles::Profile::active(root, agent).ok();
     let gen = active.as_ref().map(|p| p.generation.as_str());
     {
-        let mut c = CACHE.lock().unwrap();
+        let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if !c.is_empty() {
             prune(&mut c, gen);
         }
     }
     {
-        let mut idx = ACTION_INDEX.lock().unwrap();
+        let mut idx = ACTION_INDEX.lock().unwrap_or_else(|e| e.into_inner());
         idx.retain(|(g, _), (at, _)| gen == Some(g.as_str()) && at.elapsed() < IDLE);
     }
 }
@@ -135,7 +135,7 @@ pub async fn use_server(
     }
     let key = (generation.to_owned(), route.to_owned());
     let slot = {
-        let mut c = CACHE.lock().unwrap();
+        let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
             c.contains_key(&key) || c.len() < 32,
             "Too many apps are open. Wait a minute and try again."
@@ -165,7 +165,7 @@ pub async fn use_server(
                         Some((n.to_string(), d.to_string()))
                     })
                     .collect();
-                let mut idx = ACTION_INDEX.lock().unwrap();
+                let mut idx = ACTION_INDEX.lock().unwrap_or_else(|e| e.into_inner());
                 if idx.len() < 64 || idx.contains_key(&key) {
                     idx.insert(key, (Instant::now(), summaries));
                 }
@@ -188,7 +188,12 @@ pub async fn action_summaries(
     policy: &ActionPolicy,
 ) -> Option<Vec<ActionSummary>> {
     let key = (generation.to_owned(), route.to_owned());
-    if let Some((at, list)) = ACTION_INDEX.lock().unwrap().get(&key).cloned() {
+    if let Some((at, list)) = ACTION_INDEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
         if at.elapsed() < IDLE {
             return Some(list.into_iter().filter(|(n, _)| policy.allows(n)).collect());
         }

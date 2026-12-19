@@ -41,6 +41,17 @@ fn clean_instructions(raw: String) -> String {
     trimmed.chars().take(MAX_INSTRUCTIONS_CHARS).collect()
 }
 
+fn clean_action_patterns(raw: Vec<String>) -> Result<Vec<String>, String> {
+    let mut clean: Vec<String> = Vec::new();
+    for item in raw {
+        let valid = validate_action_pattern(&item).map_err(|err| err.to_string())?;
+        if !clean.contains(&valid) {
+            clean.push(valid);
+        }
+    }
+    Ok(clean)
+}
+
 fn compute_expires_at(ttl_secs: Option<u64>) -> Result<Option<u64>, String> {
     match ttl_secs {
         None => Ok(None),
@@ -773,6 +784,13 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             {
                 return DaemonReply::err("The app settings contain characters that are not allowed.");
             }
+            if cwd.as_deref().is_some_and(|d| !Path::new(d).is_absolute()) {
+                return DaemonReply::err("--cwd must be an absolute path.");
+            }
+            let clean_subcommands = match clean_action_patterns(allowed_subcommands) {
+                Ok(v) => v,
+                Err(err) => return DaemonReply::err(err),
+            };
             if timeout_secs == 0 || timeout_secs > MAX_CMD_TIMEOUT_SECS {
                 return DaemonReply::err(format!(
                     "--timeout must be between 1 and {MAX_CMD_TIMEOUT_SECS} seconds."
@@ -788,7 +806,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 program: prog,
                 fixed_args,
                 allow_args,
-                allowed_subcommands,
+                allowed_subcommands: clean_subcommands,
                 cwd,
                 env_allow,
                 timeout_secs,
@@ -960,23 +978,23 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             {
                 return DaemonReply::err("The app settings contain characters that are not allowed.");
             }
+            if cwd.as_deref().is_some_and(|d| !Path::new(d).is_absolute()) {
+                return DaemonReply::err("--cwd must be an absolute path.");
+            }
             if mcp && effective_allow_args {
                 return DaemonReply::err("An MCP app starts with fixed arguments. Remove --allow-args and --allow-subcmds (use --allow-actions to limit MCP actions).");
             }
             if !mcp && !allowed_tools.is_empty() {
                 return DaemonReply::err("--allow-actions only applies to --mcp apps or commands.");
             }
-            let mut clean_tools: Vec<String> = Vec::new();
-            for raw_action in allowed_tools {
-                match validate_action_pattern(&raw_action) {
-                    Ok(valid) => {
-                        if !clean_tools.contains(&valid) {
-                            clean_tools.push(valid);
-                        }
-                    }
-                    Err(err) => return DaemonReply::err(err.to_string()),
-                }
-            }
+            let clean_subcommands = match clean_action_patterns(allowed_subcommands) {
+                Ok(v) => v,
+                Err(err) => return DaemonReply::err(err),
+            };
+            let clean_tools = match clean_action_patterns(allowed_tools) {
+                Ok(v) => v,
+                Err(err) => return DaemonReply::err(err),
+            };
             let missing_env: Vec<String> = env_allow
                 .iter()
                 .filter(|k| std::env::var_os(k).is_none())
@@ -988,7 +1006,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 program: prog,
                 fixed_args,
                 allow_args: effective_allow_args,
-                allowed_subcommands,
+                allowed_subcommands: clean_subcommands,
                 allowed_tools: clean_tools,
                 cwd,
                 env_allow,
@@ -1039,6 +1057,9 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             };
             if cwd.as_deref().is_some_and(|d| d.contains('\0')) {
                 return DaemonReply::err("The working folder contains a character that is not allowed.");
+            }
+            if cwd.as_deref().is_some_and(|d| !Path::new(d).is_absolute()) {
+                return DaemonReply::err("--cwd must be an absolute path.");
             }
             if timeout_secs == 0 || timeout_secs > MAX_CMD_TIMEOUT_SECS {
                 return DaemonReply::err(format!(
