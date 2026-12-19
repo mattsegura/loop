@@ -2,8 +2,9 @@
 // Fail-closed command execution (no implicit shell, minimal env allowlist, process-group
 // isolation, timeout, peer-revocation/cancellation propagation, output cap, and streaming).
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex};
 
 use crate::audit::AuditContext;
@@ -24,10 +25,54 @@ use crate::sys::kill_process_group;
 use crate::whitelist::{validate_cmd_invocation, ActionPolicy};
 
 pub const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB total stdout+stderr cap
+const MAX_PIPE_STDERR_TAIL_BYTES: usize = 4 * 1024;
 pub(crate) const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const SAFE_BASE_ENV: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "TMP", "TEMP",
 ];
+
+// Daemons launched by launchd/systemd often inherit a minimal PATH without Homebrew or user bins.
+fn enriched_exec_path() -> OsString {
+    let existing = std::env::var_os("PATH")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"));
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&existing)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    let mut extras = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        extras.push(home.join(".local/bin"));
+        extras.push(home.join(".cargo/bin"));
+    }
+    for dir in extras {
+        if dir.is_dir() && !dirs.iter().any(|d| d == &dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or(existing)
+}
+
+fn apply_exec_env(cmd: &mut Command, env_allow: &[String]) {
+    let exec_path = enriched_exec_path();
+    for key in SAFE_BASE_ENV {
+        if *key == "PATH" {
+            cmd.env("PATH", &exec_path);
+        } else if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    for key in env_allow {
+        if key != "PATH" {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+}
 
 pub(crate) struct ProcessGroupGuard(pub(crate) Option<u32>);
 
@@ -133,16 +178,7 @@ where
     #[cfg(unix)]
     cmd.process_group(0);
 
-    for key in SAFE_BASE_ENV {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
-    for key in env_allow {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
+    apply_exec_env(&mut cmd, env_allow);
     if let Some(dir) = cwd {
         let p = Path::new(dir);
         if !p.is_dir() {
@@ -494,11 +530,89 @@ pub struct SpawnedPipe {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    stderr: ChildStderr,
+    program: String,
     pg_guard: ProcessGroupGuard,
 }
 
+struct StderrTail {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+
+struct PipeExitInfo {
+    cancelled: bool,
+    exited_early: bool,
+    status: Option<std::process::ExitStatus>,
+    stderr_tail: String,
+}
+
+fn spawn_pipe_stderr_drain(
+    mut stderr: ChildStderr,
+) -> (Arc<std::sync::Mutex<StderrTail>>, tokio::task::JoinHandle<()>) {
+    let tail = Arc::new(std::sync::Mutex::new(StderrTail {
+        bytes: VecDeque::new(),
+        truncated: false,
+    }));
+    let tail_writer = tail.clone();
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut guard = tail_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let slice = if n >= MAX_PIPE_STDERR_TAIL_BYTES {
+                        guard.bytes.clear();
+                        guard.truncated = true;
+                        &buf[n - MAX_PIPE_STDERR_TAIL_BYTES..n]
+                    } else {
+                        let overflow =
+                            (guard.bytes.len() + n).saturating_sub(MAX_PIPE_STDERR_TAIL_BYTES);
+                        if overflow > 0 {
+                            guard.truncated = true;
+                            guard.bytes.drain(..overflow);
+                        }
+                        &buf[..n]
+                    };
+                    guard.bytes.extend(slice.iter().copied());
+                }
+            }
+        }
+    });
+    (tail, handle)
+}
+
+fn read_stderr_tail(tail: &std::sync::Mutex<StderrTail>) -> String {
+    let guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.bytes.is_empty() {
+        return String::new();
+    }
+    let mut raw: Vec<u8> = guard.bytes.iter().copied().collect();
+    if guard.truncated {
+        // Drop leading UTF-8 continuation bytes if the ring buffer cut mid-character.
+        let skip = raw.iter().take_while(|b| (*b & 0xC0) == 0x80).count();
+        if skip > 0 {
+            raw.drain(..skip);
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if guard.truncated {
+        format!("...[truncated] {trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Spawns a whitelisted long-lived stdio pipe target directly via OS exec (no implicit shell,
-/// isolated process group, minimal env allowlist, stderr muted).
+/// isolated process group, enriched PATH + minimal env allowlist, bounded stderr tail capture).
 pub fn spawn_pipe_target(
     program: &str,
     fixed_args: &[String],
@@ -511,23 +625,14 @@ pub fn spawn_pipe_target(
         .args(caller_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_clear();
 
     #[cfg(unix)]
     cmd.process_group(0);
 
-    for key in SAFE_BASE_ENV {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
-    for key in env_allow {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
+    apply_exec_env(&mut cmd, env_allow);
     if let Some(dir) = cwd {
         let p = Path::new(dir);
         if !p.is_dir() {
@@ -542,11 +647,14 @@ pub fn spawn_pipe_target(
     let pg_guard = ProcessGroupGuard(child.id());
     let stdin = child.stdin.take().context("Missing pipe child stdin")?;
     let stdout = child.stdout.take().context("Missing pipe child stdout")?;
+    let stderr = child.stderr.take().context("Missing pipe child stderr")?;
 
     Ok(SpawnedPipe {
         child,
         stdin,
         stdout,
+        stderr,
+        program: program.to_string(),
         pg_guard,
     })
 }
@@ -567,6 +675,8 @@ pub async fn bridge_pipe_child<R, W>(
         mut child,
         mut stdin,
         mut stdout,
+        stderr,
+        program,
         mut pg_guard,
     } = spawned;
 
@@ -574,6 +684,7 @@ pub async fn bridge_pipe_child<R, W>(
         return;
     }
 
+    let (stderr_tail, stderr_task) = spawn_pipe_stderr_drain(stderr);
     let leftover = a_reader.buffer().to_vec();
     let mut a_read = a_reader.into_inner();
 
@@ -589,21 +700,37 @@ pub async fn bridge_pipe_child<R, W>(
         let _ = a_write.shutdown().await;
     });
 
-    supervise_pipe_bridge(a2b, b2a, &mut child, &mut cancel_rx, &mut pg_guard).await;
+    let _ = supervise_pipe_bridge(
+        a2b,
+        b2a,
+        &mut child,
+        &program,
+        stderr_tail,
+        stderr_task,
+        &mut cancel_rx,
+        &mut pg_guard,
+    )
+    .await;
 }
 
 /// Supervises bidirectional pipe tasks alongside child exit and peer cancellation.
 /// Tracks completion flags explicitly so a finished `JoinHandle` is never polled twice.
+#[allow(clippy::too_many_arguments)]
 async fn supervise_pipe_bridge(
     mut a2b: tokio::task::JoinHandle<()>,
     mut b2a: tokio::task::JoinHandle<()>,
     child: &mut tokio::process::Child,
+    program: &str,
+    stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
+    mut stderr_task: tokio::task::JoinHandle<()>,
     cancel_rx: &mut watch::Receiver<bool>,
     pg_guard: &mut ProcessGroupGuard,
-) {
+) -> PipeExitInfo {
     let mut a2b_done = false;
     let mut b2a_done = false;
-    let mut exited_early = false;
+    let mut waited = false;
+    let mut cancelled = false;
+    let mut exit_status: Option<std::process::ExitStatus> = None;
 
     while !(a2b_done && b2a_done) {
         tokio::select! {
@@ -613,8 +740,9 @@ async fn supervise_pipe_bridge(
             _ = &mut b2a, if !b2a_done => {
                 b2a_done = true;
             }
-            _ = child.wait() => {
-                exited_early = true;
+            res = child.wait() => {
+                waited = true;
+                exit_status = res.ok();
                 if !a2b_done {
                     a2b.abort();
                 }
@@ -629,13 +757,15 @@ async fn supervise_pipe_bridge(
                 break;
             }
             _ = wait_cancelled(cancel_rx) => {
-                exited_early = true;
+                waited = true;
+                cancelled = true;
                 if !a2b_done {
                     a2b.abort();
                 }
                 if !b2a_done {
                     b2a.abort();
                 }
+                stderr_task.abort();
                 kill_process_group(child.id());
                 let _ = child.kill().await;
                 let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
@@ -645,12 +775,45 @@ async fn supervise_pipe_bridge(
         }
     }
 
-    if !exited_early
-        && tokio::time::timeout(Duration::from_millis(200), child.wait())
+    if !waited {
+        if let Ok(res) = tokio::time::timeout(Duration::from_millis(200), child.wait()).await {
+            exit_status = res.ok();
+            pg_guard.disarm();
+        }
+    }
+
+    let stderr_text = if cancelled {
+        String::new()
+    } else {
+        if tokio::time::timeout(Duration::from_millis(150), &mut stderr_task)
             .await
-            .is_ok()
-    {
-        pg_guard.disarm();
+            .is_err()
+        {
+            stderr_task.abort();
+        }
+        read_stderr_tail(&stderr_tail)
+    };
+
+    let exited_early = !cancelled && (!a2b_done || exit_status.is_some_and(|s| !s.success()));
+    if exited_early && (!stderr_text.is_empty() || exit_status.is_some_and(|s| !s.success())) {
+        let status_label = match exit_status {
+            Some(s) => s.to_string(),
+            None => "unknown status".to_string(),
+        };
+        if stderr_text.is_empty() {
+            eprintln!("[loop] pipe child \"{program}\" exited early ({status_label})");
+        } else {
+            eprintln!(
+                "[loop] pipe child \"{program}\" exited early ({status_label}): {stderr_text}"
+            );
+        }
+    }
+
+    PipeExitInfo {
+        cancelled,
+        exited_early,
+        status: exit_status,
+        stderr_tail: stderr_text,
     }
 }
 
@@ -675,6 +838,8 @@ pub async fn bridge_mcp_pipe_child<R, W>(
         mut child,
         mut stdin,
         stdout,
+        stderr,
+        program,
         mut pg_guard,
     } = spawned;
 
@@ -682,11 +847,14 @@ pub async fn bridge_mcp_pipe_child<R, W>(
         return;
     }
 
+    let (stderr_tail, stderr_task) = spawn_pipe_stderr_drain(stderr);
     let a_write_shared = Arc::new(Mutex::new(a_write));
     let tools_list_ids = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let pending_ids = Arc::new(Mutex::new(HashMap::<String, serde_json::Value>::new()));
 
     let write_for_a2b = a_write_shared.clone();
     let list_ids_for_a2b = tools_list_ids.clone();
+    let pending_for_a2b = pending_ids.clone();
     let policy_for_a2b = policy.clone();
     let audit_for_a2b = audit;
 
@@ -701,6 +869,19 @@ pub async fn bridge_mcp_pipe_child<R, W>(
             async move {
                 let mut w = writer.lock().await;
                 write_json_line(&mut *w, &reply).await.is_ok()
+            }
+        };
+        let track_pending = |pending: &Arc<Mutex<HashMap<String, serde_json::Value>>>,
+                             msg: &serde_json::Value| {
+            let pending = pending.clone();
+            let id = msg.get("id").cloned();
+            async move {
+                if let Some(id) = id {
+                    let mut map = pending.lock().await;
+                    if map.len() < MAX_PENDING_LIST_IDS {
+                        map.insert(id.to_string(), id);
+                    }
+                }
             }
         };
 
@@ -719,6 +900,9 @@ pub async fn bridge_mcp_pipe_child<R, W>(
                     | "notifications/initialized"
                     | "notifications/cancelled"
                     | "ping" => {
+                        if matches!(method, "initialize" | "ping") {
+                            track_pending(&pending_for_a2b, &msg).await;
+                        }
                         if write_json_line(&mut stdin, &msg).await.is_err() {
                             break;
                         }
@@ -742,6 +926,7 @@ pub async fn bridge_mcp_pipe_child<R, W>(
                             }
                             ids.insert(id.to_string());
                         }
+                        track_pending(&pending_for_a2b, &msg).await;
                         if write_json_line(&mut stdin, &msg).await.is_err() {
                             break;
                         }
@@ -755,6 +940,7 @@ pub async fn bridge_mcp_pipe_child<R, W>(
                             if let Some(ref ctx) = audit_for_a2b {
                                 ctx.record(tool_name, "allowed", None);
                             }
+                            track_pending(&pending_for_a2b, &msg).await;
                             if write_json_line(&mut stdin, &msg).await.is_err() {
                                 break;
                             }
@@ -808,6 +994,7 @@ pub async fn bridge_mcp_pipe_child<R, W>(
 
     let write_for_b2a = a_write_shared.clone();
     let list_ids_for_b2a = tools_list_ids.clone();
+    let pending_for_b2a = pending_ids.clone();
 
     let b2a = tokio::spawn(async move {
         let mut child_reader = BufReader::new(stdout);
@@ -818,6 +1005,7 @@ pub async fn bridge_mcp_pipe_child<R, W>(
             if msg.get("method").is_none() {
                 if let Some(id) = msg.get("id") {
                     let key = id.to_string();
+                    pending_for_b2a.lock().await.remove(&key);
                     let is_tools_list = list_ids_for_b2a.lock().await.remove(&key);
                     if is_tools_list {
                         if let Some(tools) = msg
@@ -843,11 +1031,61 @@ pub async fn bridge_mcp_pipe_child<R, W>(
                 break;
             }
         }
-        let mut w = write_for_b2a.lock().await;
-        let _ = w.shutdown().await;
     });
 
-    supervise_pipe_bridge(a2b, b2a, &mut child, &mut cancel_rx, &mut pg_guard).await;
+    let exit = supervise_pipe_bridge(
+        a2b,
+        b2a,
+        &mut child,
+        &program,
+        stderr_tail,
+        stderr_task,
+        &mut cancel_rx,
+        &mut pg_guard,
+    )
+    .await;
+
+    if exit.exited_early && !exit.cancelled {
+        let remaining: Vec<serde_json::Value> =
+            pending_ids.lock().await.drain().map(|(_, v)| v).collect();
+        if !remaining.is_empty()
+            && (exit.status.is_some_and(|s| !s.success()) || !exit.stderr_tail.is_empty())
+        {
+            let status_label = match exit.status {
+                Some(s) => s.to_string(),
+                None => "unknown status".to_string(),
+            };
+            let err_msg = if exit.stderr_tail.is_empty() {
+                format!("MCP server exited early ({status_label}).")
+            } else {
+                format!(
+                    "MCP server exited early ({status_label}): {}",
+                    exit.stderr_tail
+                )
+            };
+            let mut w = a_write_shared.lock().await;
+            for id in remaining {
+                let reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": err_msg }
+                });
+                if tokio::time::timeout(
+                    Duration::from_secs(2),
+                    write_json_line(&mut *w, &reply),
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = w.shutdown().await;
+            return;
+        }
+    }
+    let mut w = a_write_shared.lock().await;
+    let _ = w.shutdown().await;
 }
 
 #[cfg(all(test, unix))]

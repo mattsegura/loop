@@ -76,10 +76,15 @@ impl Progress {
             "failed".to_owned()
         } else {
             // A fresh operation ID is not evidence of a different outcome.
-            let id = result.as_object_mut().unwrap().remove("operationId");
+            let mut id = None;
+            if let Some(obj) = result.as_object_mut() {
+                id = obj.remove("operationId");
+            }
             let digest = fingerprint(result);
             if let Some(id) = id {
-                result["operationId"] = id;
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("operationId".to_owned(), id);
+                }
             }
             digest
         };

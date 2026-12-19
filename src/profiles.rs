@@ -965,11 +965,31 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
                 Some(name) => json!(["--dir", dir, "mcp", "--agent", name]),
                 None => json!(["--dir", dir, "mcp"]),
             };
-            let config = json!({"mcpServers":{"loop":{"command":cmd,"args":args}}});
+            let local_config = json!({"mcpServers":{"loop":{"command":cmd,"args":args}}});
+            let session = crate::auth::load_session(root);
+            let paired_origin = session
+                .as_ref()
+                .filter(|s| s.paired_computer.is_some())
+                .map(|s| s.origin.trim_end_matches('/').to_owned());
+            let mut output = local_config.clone();
+            if let Some(ref origin) = paired_origin {
+                let mcp_url = format!("{origin}/mcp");
+                let connect_cmd = format!("curl -fsSL {origin}/connect.mjs | node -");
+                output["unified"] = json!({
+                    "mcpUrl": mcp_url,
+                    "command": connect_cmd,
+                });
+                if !machine {
+                    println!(
+                        "Unified Cloud + local apps (recommended)\n  {connect_cmd}\n  MCP URL: {mcp_url}\n"
+                    );
+                    println!("Local-only fallback (omits Cloud-hosted apps)");
+                }
+            }
             if !machine {
                 println!(
                     "Claude Desktop / Cursor (JSON)\n{}",
-                    serde_json::to_string_pretty(&config)?
+                    serde_json::to_string_pretty(&local_config)?
                 );
                 println!(
                     "Codex (config.toml)\n[mcp_servers.loop]\ncommand = {}\nargs = {}",
@@ -978,16 +998,19 @@ pub async fn command(root: &Path, args: &[String], machine: bool) -> Result<i32>
                 );
                 println!(
                     "Antigravity (~/.gemini/config/mcp_config.json)\n{}",
-                    serde_json::to_string_pretty(&config)?
+                    serde_json::to_string_pretty(&local_config)?
                 );
-                if let Some(session) = crate::auth::load_session(root) {
-                    let origin = session.origin.trim_end_matches('/');
+                if let Some(origin) = session
+                    .as_ref()
+                    .filter(|_| paired_origin.is_none())
+                    .map(|s| s.origin.trim_end_matches('/'))
+                {
                     println!(
                         "\nNote: You are signed in to {origin}. These snippets run local `loop mcp`, which omits Cloud-hosted apps.\nFor unified Cloud + local apps, connect to {origin}/mcp via `curl -fsSL {origin}/connect.mjs | node -`."
                     );
                 }
             }
-            config
+            output
         }
         ["inspect"] | ["inspect", _] => {
             let name = words.get(1).copied().unwrap_or("assistant");

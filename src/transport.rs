@@ -26,6 +26,14 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(12);
 pub const UNKNOWN_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TUNNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(125);
 
+/// Opt-in relay-only transport mode for personal devices that should not bind
+/// direct inbound wildcard UDP sockets or advertise direct IP addresses.
+pub fn relay_only_enabled() -> bool {
+    std::env::var("LOOP_RELAY_ONLY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 pub struct PeerTransport {
     endpoint: Endpoint,
     /// Unified live connection table (both inbound and outbound) per peer EndpointId.
@@ -102,6 +110,11 @@ impl PeerTransport {
 
     pub fn collect_self_addrs(&self) -> (Vec<String>, Option<String>) {
         let ep_addr = self.endpoint.addr();
+        let relay_url = ep_addr.relay_urls().next().map(|u| u.to_string());
+        let bound_sockets = self.endpoint.bound_sockets();
+        if relay_only_enabled() && bound_sockets.is_empty() {
+            return (Vec::new(), relay_url);
+        }
         let mut addrs: Vec<String> = Vec::new();
         for ip in ep_addr.ip_addrs() {
             let s = ip.to_string();
@@ -109,7 +122,7 @@ impl PeerTransport {
                 addrs.push(s);
             }
         }
-        for sock in self.endpoint.bound_sockets() {
+        for sock in bound_sockets {
             let normalized = if sock.ip().is_unspecified() {
                 if sock.is_ipv4() {
                     format!("127.0.0.1:{}", sock.port())
@@ -123,7 +136,6 @@ impl PeerTransport {
                 addrs.push(normalized);
             }
         }
-        let relay_url = ep_addr.relay_urls().next().map(|u| u.to_string());
         (addrs, relay_url)
     }
 

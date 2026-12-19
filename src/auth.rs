@@ -710,8 +710,12 @@ async fn login_device(data_dir: &Path, origin: &str, no_open: bool, no_relay: bo
         );
         token_ep = format!("{origin}/oauth/device/token");
         start_daemon_background(data_dir, None, crate::env_relay_url().as_deref(), no_relay).await?;
-        let request = crate::connect::pair_request(data_dir).await?;
+        let mut request = crate::connect::pair_request(data_dir).await?;
         owner = request["network_owner"].as_str().unwrap_or_default().to_owned();
+        request
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("Unexpected pairing request payload"))?
+            .insert("scope".to_owned(), Value::String(OAUTH_SCOPE.to_owned()));
         (
             "loop-core".to_owned(),
             request.to_string(),
