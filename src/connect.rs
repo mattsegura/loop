@@ -17,11 +17,9 @@ use base64::{
 };
 use loop_pipe::{
     client::rpc_call,
-    identity::{self, now_unix_secs},
-    network::Action,
+    identity,
     probe,
     protocol::{DaemonData as Data, DaemonRequest as Req},
-    state::sanitize_peer_name,
 };
 use ring::hmac;
 use serde::{Deserialize, Serialize};
@@ -33,7 +31,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{watch, Mutex, Notify, RwLock, Semaphore},
+    sync::{Mutex, Notify, RwLock, Semaphore},
     time::sleep,
 };
 
@@ -43,10 +41,11 @@ pub struct Device {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Pair {
+    #[allow(dead_code)]
     #[serde(default, rename = "networkOwner")]
     pub network_owner: Option<String>,
     device: Device,
-    token: String,
+    pub(crate) token: String,
     #[serde(rename = "callEnvelopeKey")]
     key: String,
 }
@@ -113,19 +112,11 @@ pub async fn pair_request(root: &Path) -> Result<Value> {
     };
     ensure!(status.endpoint_id == key.public().to_string(), "Unexpected Core identity");
     let name = status.name;
-    let owner = match rpc_call(root, &Req::Network { action: Action::Status }).await {
-        Ok(Data::Network(n)) if n.solo_default => String::new(),
-        Ok(Data::Network(n)) => {
-            loop_pipe::transport::parse_endpoint_id(&n.owner_endpoint)?;
-            n.owner_endpoint
-        }
-        Err(e) if e.to_string().contains("loop network create") => String::new(),
-        _ => bail!("Cannot verify the existing Loop network"),
-    };
+    // Cloud computer pairing is independent of the optional P2P My Loop network.
     Ok(json!({
         "client_name":format!("Loop Core ({name})"), "loop_core":true, "pair_computer":true,
         "device_name":name, "device_platform":std::env::consts::OS, "device_public_key":pem,
-        "network_owner":owner,
+        "network_owner":"",
     }))
 }
 
@@ -206,7 +197,6 @@ impl Link {
         }
     }
 }
-const NETWORK: &str = "/api/connect/core/network";
 fn millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -253,6 +243,12 @@ impl Link {
         let method = if data.is_some() { "POST" } else { "GET" };
         let body = data.map(|v| v.to_string());
         let res = self.send_request(method, path, body.as_deref()).await?;
+        if res.status == 401 {
+            auth::clear_paired_computer(&self.root, &self.origin, &self.pair.token);
+            bail!(
+                "Loop rejected this computer's pairing (HTTP 401). Cleared stale pairing; run `loop login` to pair again."
+            );
+        }
         ensure!(
             (200..300).contains(&res.status),
             "Loop Connect HTTP {}",
@@ -272,6 +268,13 @@ impl Link {
                 .await
             {
                 Ok(res) if (200..300).contains(&res.status) => return,
+                Ok(res) if res.status == 401 => {
+                    auth::clear_paired_computer(&self.root, &self.origin, &self.pair.token);
+                    eprintln!(
+                        "[loop] relay respond got HTTP 401 for call {call_id}: cleared stale pairing"
+                    );
+                    return;
+                }
                 Ok(res) if res.status >= 500 => format!("HTTP {}", res.status),
                 Ok(res) => {
                     eprintln!(
@@ -300,94 +303,6 @@ impl Link {
                 );
             }
         }
-    }
-    async fn net(&self, action: Action) -> Result<Data> {
-        ensure!(self.active(), "Session changed");
-        rpc_call(&self.root, &Req::Network { action }).await
-    }
-    async fn sync(&self) -> Result<bool> {
-        let me = self.key.public().to_string();
-        let state = self.request(NETWORK, Some(json!({}))).await?;
-        let owner = state["owner"].as_str().context("Missing owner")?;
-        loop_pipe::transport::parse_endpoint_id(owner)?;
-        ensure!(
-            self.pair.network_owner.as_deref().is_none_or(|expected| expected == owner),
-            "Network owner changed"
-        );
-        let mut network = self.net(Action::Status).await;
-        let needs_enroll = match &network {
-            Err(e) => {
-                ensure!(
-                    e.to_string().contains("loop network create"),
-                    "Network status unavailable"
-                );
-                true
-            }
-            Ok(Data::Network(n)) => n.solo_default && n.owner_endpoint != owner,
-            Ok(_) => false,
-        };
-        if needs_enroll {
-            // A departed, removed or revoked endpoint never automatically rejoins.
-            if state["joined"] == true || state["unavailable"] == true {
-                return Ok(false);
-            }
-            if owner == me {
-                network = self.net(Action::Create).await;
-            } else if let Some(ticket) = state["ticket"].as_str() {
-                let parsed = identity::decode_ticket(&ticket.replacen(
-                    "loopnet1_",
-                    identity::TICKET_PREFIX,
-                    1,
-                ))?;
-                ensure!(
-                    parsed.endpoint_id == owner && parsed.expires_at > now_unix_secs(),
-                    "Unexpected invitation"
-                );
-                network = self
-                    .net(Action::Join {
-                        ticket: ticket.into(),
-                    })
-                    .await;
-            } else {
-                return Ok(false);
-            }
-        }
-        let Data::Network(n) = network? else {
-            bail!("Unexpected network reply")
-        };
-        ensure!(
-            n.owner_endpoint == owner,
-            "Existing My Loop belongs to a different owner"
-        );
-        if state["joined"] != true {
-            self.request(NETWORK, Some(json!({"joined":true}))).await?;
-        }
-        if me == owner {
-            for peer in state["waiting"].as_array().into_iter().flatten().take(32) {
-                let id = peer["endpoint"].as_str().context("Missing endpoint")?;
-                loop_pipe::transport::parse_endpoint_id(id)?;
-                let short = identity::short_device_id(id);
-                if n.members.contains_key(&short) {
-                    continue;
-                }
-                let mut name =
-                    sanitize_peer_name(peer["name"].as_str().unwrap_or_default(), &short);
-                if n.members.values().any(|v| v == &name) {
-                    name = short;
-                }
-                if let Ok(Data::Invite(i)) = self
-                    .net(Action::InviteBound {
-                        name,
-                        endpoint: id.into(),
-                    })
-                    .await
-                {
-                    self.request(NETWORK, Some(json!({"to":id,"ticket":i.ticket})))
-                        .await?;
-                }
-            }
-        }
-        Ok(true)
     }
     async fn target_fingerprint(&self) -> Result<String> {
         let targets = match rpc_call(&self.root, &Req::Targets).await? {
@@ -728,16 +643,9 @@ impl Link {
         }
         Ok(had_calls)
     }
-    async fn watch_target_changes(
-        &self,
-        synced: &watch::Receiver<bool>,
-        catalog_state: &Mutex<CatalogState>,
-    ) {
+    async fn watch_target_changes(&self, catalog_state: &Mutex<CatalogState>) {
         loop {
             self.target_changes.notified().await;
-            if !*synced.borrow() {
-                continue;
-            }
             if let Err(err) = self.refresh_catalog(catalog_state).await {
                 eprintln!("[loop] catalog refresh after target change failed: {err:#}");
             }
@@ -745,24 +653,10 @@ impl Link {
     }
     async fn run_loop(
         &self,
-        synced_tx: &watch::Sender<bool>,
         catalog_state: &Mutex<CatalogState>,
         failures: &mut u32,
     ) -> Result<()> {
-        let mut last_sync: Option<Instant> = None;
-        let mut synced = false;
         loop {
-            // A credential alone does not authorize exposing an unrelated solo
-            // workspace while we wait for the owner's signed invitation.
-            if !synced || last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
-                synced = self.sync().await?;
-                synced_tx.send_replace(synced);
-                last_sync = Some(Instant::now());
-                if !synced {
-                    sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            }
             self.refresh_catalog(catalog_state).await?;
             let had_calls = self.relay().await?;
             *failures = 0;
@@ -772,13 +666,12 @@ impl Link {
         }
     }
     async fn run(&self, failures: &mut u32) -> Result<()> {
-        let (synced_tx, synced_rx) = watch::channel(false);
         let catalog_state = Mutex::new(CatalogState::default());
         // Drive target-change refreshes alongside relay polling so changes push immediately
         // without cancelling an in-flight long poll or dropping its claimed calls.
         tokio::select! {
-            res = self.run_loop(&synced_tx, &catalog_state, failures) => res,
-            _ = self.watch_target_changes(&synced_rx, &catalog_state) => Ok(()),
+            res = self.run_loop(&catalog_state, failures) => res,
+            _ = self.watch_target_changes(&catalog_state) => Ok(()),
         }
     }
 }
@@ -1147,6 +1040,9 @@ async fn maintain_link(link: &Link) {
                 if let Err(e) = result {
                     eprintln!("Loop could not reach the cloud: {e}");
                 }
+                if !link.active() {
+                    return;
+                }
             }
             _ = woke_from_sleep() => {
                 failures = 0;
@@ -1262,5 +1158,43 @@ mod tests {
         let mut unapproved = app_claims.clone();
         unapproved["ownerApproved"] = json!(false);
         assert!(check_envelope(&make(&unapproved), &pair).is_err());
+    }
+
+    #[test]
+    fn clear_paired_computer_clears_matching_stale_session_only() {
+        let root = std::env::temp_dir().join(format!(
+            "loop-clear-pair-{}",
+            loop_pipe::identity::hex_encode(&loop_pipe::identity::random_bytes::<10>().unwrap())
+        ));
+        loop_pipe::sys::ensure_private_dir(&root).unwrap();
+        let session = auth::AuthSession {
+            origin: "https://useloop.sh".into(),
+            client_id: "client_1".into(),
+            access_token: "tok_1".into(),
+            refresh_token: None,
+            expires_at: None,
+            token_endpoint: "https://useloop.sh/oauth/token".into(),
+            revocation_endpoint: None,
+            signed_in_at: 1,
+            paired_computer: Some(Pair {
+                network_owner: None,
+                device: Device { id: "dev_1".into() },
+                token: "pair_tok_1".into(),
+                key: "pair_key_1".into(),
+            }),
+        };
+        auth::save_session(&root, &session).unwrap();
+
+        // Wrong token or wrong origin must leave the active pairing untouched.
+        auth::clear_paired_computer(&root, "https://useloop.sh", "other_tok");
+        assert!(auth::load_session(&root).unwrap().paired_computer.is_some());
+        auth::clear_paired_computer(&root, "https://other.example", "pair_tok_1");
+        assert!(auth::load_session(&root).unwrap().paired_computer.is_some());
+
+        // Matching origin + token clears paired_computer so `loop login` can re-pair immediately.
+        auth::clear_paired_computer(&root, "https://useloop.sh", "pair_tok_1");
+        assert!(auth::load_session(&root).unwrap().paired_computer.is_none());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
