@@ -106,8 +106,6 @@ pub struct McpCallContext {
     /// Canonical existing directory used only as the default `exec` working directory when the
     /// call gives no `cwd` of its own.
     pub default_exec_cwd: Option<PathBuf>,
-    /// Verified signed capability limiting this call (enforced like `loop mcp --capability-token`).
-    pub capability: Option<crate::envelope::AutonomousEnvelope>,
 }
 
 /// Hooks provided by the CLI binary so the library daemon can answer
@@ -692,15 +690,10 @@ async fn handle_incoming_peer_stream(
         _ => TunnelKindFilter::Any,
     };
     let req = match req {
-        PeerRequest::RunCommand {
-            target,
-            args,
-            envelope_json,
-        } => PeerRequest::Run {
+        PeerRequest::RunCommand { target, args } => PeerRequest::Run {
             target,
             args,
             pty: None,
-            envelope_json,
         },
         PeerRequest::OpenMcp { target } | PeerRequest::OpenService { target } => {
             PeerRequest::Tunnel {
@@ -1031,46 +1024,7 @@ async fn handle_incoming_peer_stream(
             }
         }
 
-        PeerRequest::Run {
-            target,
-            args,
-            pty,
-            envelope_json,
-        } => {
-            if let Some(ref raw_env) = envelope_json {
-                let validation_err = match crate::envelope::AutonomousEnvelope::from_json_strict(raw_env) {
-                    Ok(env) => {
-                        if env.signature.is_some() || env.signer_public_key.is_some() {
-                            if let Err(e) = env.verify_envelope_signature() {
-                                Some(format!("Envelope signature verification failed: {e}"))
-                            } else if env.expires_at_unix.is_some_and(|exp| now_unix_secs() >= exp) {
-                                Some("Autonomous envelope has expired".into())
-                            } else {
-                                None
-                            }
-                        } else if env.expires_at_unix.is_some_and(|exp| now_unix_secs() >= exp) {
-                            Some("Autonomous envelope has expired".into())
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => Some(format!("Invalid envelope_json: {e}")),
-                };
-                if let Some(err_msg) = validation_err {
-                    write_json_line(
-                        &mut send,
-                        &RunServerMsg::Exit {
-                            code: 126,
-                            timed_out: false,
-                            truncated: false,
-                            error: Some(err_msg),
-                        },
-                    )
-                    .await?;
-                    let _ = send.finish();
-                    return Ok(());
-                }
-            }
+        PeerRequest::Run { target, args, pty } => {
             let Some(_run_permit) = shared.transport.try_acquire_run() else {
                 write_json_line(
                     &mut send,
@@ -1675,48 +1629,6 @@ pub(crate) fn control_receipt(
     ))
 }
 
-/// Verifies an optional `capability_token` from a control-socket request with the daemon's
-/// trusted issuer key (`LOOP_TRUSTED_ISSUER_KEY`). Returns `None` when no token was sent, so
-/// requests without one behave exactly as before.
-pub(crate) fn verify_socket_capability(
-    capability_token: Option<&str>,
-) -> Result<Option<crate::envelope::AutonomousEnvelope>> {
-    let Some(token) = capability_token else {
-        return Ok(None);
-    };
-    let trusted_key = std::env::var(crate::envelope::TRUSTED_ISSUER_KEY_ENV).ok();
-    crate::envelope::verify_socket_capability_token(token, trusted_key.as_deref(), now_unix_secs())
-        .map(Some)
-}
-
-/// Requires an optional socket capability token to allow `target` (and `action`, if any).
-fn authorize_socket_capability(
-    capability_token: Option<&str>,
-    target: &str,
-    action: Option<&str>,
-) -> Result<()> {
-    match verify_socket_capability(capability_token)? {
-        Some(capability) => crate::envelope::enforce_capability_target(&capability, target, action),
-        None => Ok(()),
-    }
-}
-
-async fn write_run_rejection(
-    mut w: tokio::net::unix::OwnedWriteHalf,
-    err: anyhow::Error,
-) -> Result<()> {
-    write_json_line(
-        &mut w,
-        &RunServerMsg::Exit {
-            code: 126,
-            timed_out: false,
-            truncated: false,
-            error: Some(format!("{err:#}")),
-        },
-    )
-    .await
-}
-
 async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result<()> {
     let (r, w) = stream.into_split();
     let mut reader = BufReader::new(r);
@@ -1731,30 +1643,10 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
     };
 
     match req {
-        DaemonRequest::RunCommand {
-            target,
-            args,
-            envelope_json,
-            capability_token,
-        } => {
-            let action = args.first().map(String::as_str);
-            if let Err(err) = authorize_socket_capability(capability_token.as_deref(), &target, action)
-            {
-                return write_run_rejection(w, err).await;
-            }
-            return handle_local_run(shared, target, args, None, envelope_json, reader, w, true)
-                .await;
+        DaemonRequest::RunCommand { target, args } => {
+            return handle_local_run(shared, target, args, None, reader, w, true).await;
         }
-        DaemonRequest::OpenMcp {
-            target,
-            capability_token,
-        } => {
-            if let Err(err) =
-                authorize_socket_capability(capability_token.as_deref(), &target, None)
-            {
-                let mut w = w;
-                return write_json_line(&mut w, &DaemonReply::err(format!("{err:#}"))).await;
-            }
+        DaemonRequest::OpenMcp { target } => {
             return handle_local_tunnel(
                 shared,
                 target,
@@ -1765,16 +1657,7 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
             )
             .await;
         }
-        DaemonRequest::OpenService {
-            target,
-            capability_token,
-        } => {
-            if let Err(err) =
-                authorize_socket_capability(capability_token.as_deref(), &target, None)
-            {
-                let mut w = w;
-                return write_json_line(&mut w, &DaemonReply::err(format!("{err:#}"))).await;
-            }
+        DaemonRequest::OpenService { target } => {
             return handle_local_tunnel(
                 shared,
                 target,
@@ -1785,19 +1668,8 @@ async fn handle_local_client(shared: SharedDaemon, stream: UnixStream) -> Result
             )
             .await;
         }
-        DaemonRequest::Run {
-            target,
-            args,
-            pty,
-            envelope_json,
-            capability_token,
-        } => {
-            if let Err(err) =
-                authorize_socket_capability(capability_token.as_deref(), &target, None)
-            {
-                return write_run_rejection(w, err).await;
-            }
-            handle_local_run(shared, target, args, pty, envelope_json, reader, w, false).await?;
+        DaemonRequest::Run { target, args, pty } => {
+            handle_local_run(shared, target, args, pty, reader, w, false).await?;
             return Ok(());
         }
         DaemonRequest::Tunnel { target, args } => {
@@ -1830,7 +1702,6 @@ async fn handle_local_run<R, W>(
     raw_target: String,
     args: Vec<String>,
     pty: Option<PtySize>,
-    envelope_json: Option<String>,
     mut client_reader: BufReader<R>,
     mut client_writer: W,
     checked: bool,
@@ -1839,36 +1710,6 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    if let Some(ref raw_env) = envelope_json {
-        let validation_err = match crate::envelope::AutonomousEnvelope::from_json_strict(raw_env) {
-            Ok(env) => {
-                if (env.signature.is_some() || env.signer_public_key.is_some())
-                    && env.verify_envelope_signature().is_err()
-                {
-                    Some("Envelope signature verification failed".into())
-                } else if env.expires_at_unix.is_some_and(|exp| now_unix_secs() >= exp) {
-                    Some("Autonomous envelope has expired".into())
-                } else {
-                    None
-                }
-            }
-            Err(e) => Some(format!("Invalid envelope_json: {e}")),
-        };
-        if let Some(err_msg) = validation_err {
-            write_json_line(
-                &mut client_writer,
-                &RunServerMsg::Exit {
-                    code: 126,
-                    timed_out: false,
-                    truncated: false,
-                    error: Some(err_msg),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-    }
-
     let s_for_cb = shared.clone();
     let route = match resolve_route(&shared.store, &shared.transport, &raw_target, move |conn| {
         spawn_outbound_acceptor(&s_for_cb, conn)
@@ -1968,14 +1809,12 @@ where
                     PeerRequest::RunCommand {
                         target: target_name,
                         args,
-                        envelope_json,
                     }
                 } else {
                     PeerRequest::Run {
                         target: target_name,
                         args,
                         pty,
-                        envelope_json,
                     }
                 },
             )

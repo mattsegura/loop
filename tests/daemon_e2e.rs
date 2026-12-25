@@ -694,32 +694,6 @@ fn e2e_unified_add_use_and_mcp_http_service() {
         "expected studio/echo online in unified list: {unified_list}"
     );
 
-    // Wrap discovers local and online remote routes, even with a clean child environment.
-    assert!(run_loop_json(mac.path(), None, &["add", "localcheck", "/bin/echo"]).0);
-    let (ok, receipt) = run_loop_json(
-        mac.path(),
-        None,
-        &[
-            "wrap",
-            "--no-auto",
-            "--clean-env",
-            "--",
-            "/bin/sh",
-            "-c",
-            r#"
-            test "$LOOP_DAEMON_ONLINE" = 1 && test "$LOOP_DEVICE_NAME" = mac || exit 1
-            case "$LOOP_DAEMON_TARGETS" in *studio/echo*) ;; *) exit 2 ;; esac
-            case "$LOOP_DAEMON_TARGETS" in *mac/localcheck*) ;; *) exit 3 ;; esac
-        "#,
-        ],
-    );
-    assert!(ok);
-    assert_eq!(receipt["daemon"]["device_name"], "mac");
-    let targets = receipt["daemon"]["targets"].as_array().unwrap();
-    assert!(targets.contains(&json!("studio/echo")) && targets.contains(&json!("mac/localcheck")));
-    let signed: loop_pipe::envelope::FlightReceipt = serde_json::from_value(receipt).unwrap();
-    signed.verify_receipt_signature().unwrap();
-
     // Location-free `loop inspect` and `loop use` resolve unique remote targets without `studio/`.
     let (ok, inspected) = run_loop_json(mac.path(), None, &["inspect", "echo"]);
     assert!(ok, "location-free inspect failed: {inspected}");
@@ -935,8 +909,7 @@ fn e2e_canonical_mcp_surface_effective_access_and_socket_mcp_call() {
             "read_file",
             "write_file",
             "job",
-            "stop_job",
-            "loop__work"
+            "stop_job"
         ]
     );
 
@@ -999,28 +972,10 @@ fn e2e_canonical_mcp_surface_effective_access_and_socket_mcp_call() {
     // 2. Enroll a restricted Selected agent (`reader`) with only `say:hi`.
     assert!(run_loop_json(mac.path(), None, &["agents", "add", "reader", "--only", "say:hi"]).0);
 
-    let (ok, case) = run_loop_json(mac.path(), None, &["reason", "--example"]);
-    assert!(ok);
     let reader_replies = run_mcp_session(
         Some("reader"),
-        &[
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"loop__search",
-                "arguments":{"type":"next_check","case":case}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"loop__search",
-                "arguments":{"type":"next_check","case":case,"query":"echo"}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"loop__work",
-                "arguments":{"action":"projects"}}}),
-        ],
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})],
     );
-    let reader_result = |id: u64| &reader_replies.iter().find(|r| r["id"] == id).unwrap()["result"];
-    let plan = &reader_result(2)["structuredContent"];
-    assert_eq!(plan["type"], "next_check");
-    assert_eq!(plan["next"]["check"], "export has rows");
-    assert!(plan.get("apps").is_none());
-    assert_eq!(reader_result(3)["isError"], true);
-    assert_eq!(reader_result(4)["isError"], true);
-    assert_eq!(reader_result(4)["structuredContent"]["code"], "AGENT_ACCESS_DENIED");
     let reader_tools: Vec<&str> = reader_replies
         .iter()
         .find(|r| r["id"] == 1)
@@ -1215,151 +1170,4 @@ fn ranked_discovery_is_consistent_without_relaxing_invocation() {
     assert!(ok);
     assert_eq!(local["targets"][0]["name"], "gh");
     assert!(!call(&["inspect", "docs/prs"]).0);
-}
-
-/// Sends one JSON line on `loop.sock` (plus an `eof` frame for run requests) and returns every
-/// JSON line the daemon answers with until it closes the stream.
-fn socket_exchange(dir: &Path, request: &Value, send_eof: bool) -> Vec<Value> {
-    use std::io::{BufRead, BufReader, Write};
-    let path = loop_pipe::client::control_socket_path(dir).unwrap();
-    let mut sock = std::os::unix::net::UnixStream::connect(path).unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    writeln!(sock, "{request}").unwrap();
-    if send_eof {
-        writeln!(sock, "{}", json!({"type": "eof"})).unwrap();
-    }
-    let mut lines = Vec::new();
-    for line in BufReader::new(sock).lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let value: Value = serde_json::from_str(&line).unwrap();
-        let done = value["type"] == "exit" || value.get("ok").is_some();
-        lines.push(value);
-        if done {
-            break;
-        }
-    }
-    lines
-}
-
-#[test]
-fn e2e_socket_capability_token_scopes_pipe_bridge_requests() {
-    use base64::Engine;
-    use loop_pipe::envelope::{generate_ed25519_pkcs8, AutonomousEnvelope, TRUSTED_ISSUER_KEY_ENV};
-
-    let pkcs8 = generate_ed25519_pkcs8().unwrap();
-    let mut cap = AutonomousEnvelope::new("cap-sock", "cap-task");
-    cap.expires_at_unix = Some(loop_pipe::identity::now_unix_secs() + 600);
-    cap.network.allowed_hosts = vec!["echo".into()];
-    cap.sign_envelope(&pkcs8).unwrap();
-    let issuer_key = cap.signer_public_key.clone().unwrap();
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(serde_json::to_vec(&cap).unwrap());
-
-    // Daemon with a trusted issuer key.
-    let keyed = TempDir::new("capk");
-    let up = Command::new(loop_bin())
-        .env(TRUSTED_ISSUER_KEY_ENV, &issuer_key)
-        .arg("--dir")
-        .arg(keyed.path())
-        .args(["--json", "up", "--name", "capbox", "--no-relay"])
-        .output()
-        .unwrap();
-    assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
-    assert!(run_loop_json(keyed.path(), None, &["add", "echo", "--", "/bin/echo"]).0);
-    assert!(run_loop_json(keyed.path(), None, &["add", "other", "--", "/bin/echo"]).0);
-
-    let exit_of = |frames: &[Value]| frames.last().cloned().unwrap_or(Value::Null);
-    let stdout_of = |frames: &[Value]| -> String {
-        use base64::Engine;
-        frames
-            .iter()
-            .filter(|f| f["type"] == "stdout")
-            .map(|f| {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(f["data"].as_str().unwrap())
-                    .unwrap();
-                String::from_utf8(bytes).unwrap()
-            })
-            .collect()
-    };
-
-    // The token allows its target...
-    let allowed = socket_exchange(
-        keyed.path(),
-        &json!({"cmd": "run_command", "target": "echo", "args": ["hi-cap"], "capability_token": token}),
-        true,
-    );
-    assert_eq!(exit_of(&allowed)["code"], 0, "{allowed:?}");
-    assert!(stdout_of(&allowed).contains("hi-cap"), "{allowed:?}");
-
-    // ...and denies every other target, for run and tunnel requests alike.
-    let denied = socket_exchange(
-        keyed.path(),
-        &json!({"cmd": "run", "target": "other", "args": ["x"], "capability_token": token}),
-        true,
-    );
-    let denied_exit = exit_of(&denied);
-    assert_eq!(denied_exit["code"], 126, "{denied:?}");
-    assert!(denied_exit["error"].as_str().unwrap().contains("does not allow"), "{denied:?}");
-    let tunnel = socket_exchange(
-        keyed.path(),
-        &json!({"cmd": "open_service", "target": "other", "capability_token": token}),
-        false,
-    );
-    assert_eq!(tunnel[0]["ok"], false, "{tunnel:?}");
-    assert!(tunnel[0]["error"].as_str().unwrap().contains("does not allow"), "{tunnel:?}");
-
-    // A forged token is rejected; a request without a token behaves as before.
-    let forged = socket_exchange(
-        keyed.path(),
-        &json!({"cmd": "run_command", "target": "echo", "args": ["x"], "capability_token": "e30"}),
-        true,
-    );
-    assert_eq!(exit_of(&forged)["code"], 126, "{forged:?}");
-    assert!(exit_of(&forged)["error"].as_str().unwrap().contains("Capability token rejected"));
-    let plain = socket_exchange(
-        keyed.path(),
-        &json!({"cmd": "run_command", "target": "other", "args": ["plain"]}),
-        true,
-    );
-    assert_eq!(exit_of(&plain)["code"], 0, "{plain:?}");
-    assert!(stdout_of(&plain).contains("plain"));
-
-    // mcp_call: a bad cwd is rejected before dispatch; the token gates the tool call.
-    let bad_cwd = socket_exchange(
-        keyed.path(),
-        &json!({"cmd": "mcp_call", "tool": "loop__search", "arguments": {"type": "status"}, "cwd": "relative/dir"}),
-        false,
-    );
-    assert_eq!(bad_cwd[0]["ok"], false, "{bad_cwd:?}");
-    assert!(bad_cwd[0]["error"].as_str().unwrap().contains("absolute path"), "{bad_cwd:?}");
-    let gated = socket_exchange(
-        keyed.path(),
-        &json!({"cmd": "mcp_call", "tool": "loop__run", "arguments": {"tool": "other__run", "arguments": {}}, "capability_token": token}),
-        false,
-    );
-    assert_eq!(gated[0]["ok"], false, "{gated:?}");
-    assert!(gated[0]["error"].as_str().unwrap().contains("does not allow"), "{gated:?}");
-
-    // Daemon without a trusted issuer key: any token fails closed.
-    let unkeyed = TempDir::new("capu");
-    let up = Command::new(loop_bin())
-        .env_remove(TRUSTED_ISSUER_KEY_ENV)
-        .arg("--dir")
-        .arg(unkeyed.path())
-        .args(["--json", "up", "--name", "capnokey", "--no-relay"])
-        .output()
-        .unwrap();
-    assert!(up.status.success());
-    assert!(run_loop_json(unkeyed.path(), None, &["add", "echo", "--", "/bin/echo"]).0);
-    let no_key = socket_exchange(
-        unkeyed.path(),
-        &json!({"cmd": "run_command", "target": "echo", "args": ["x"], "capability_token": token}),
-        true,
-    );
-    assert_eq!(exit_of(&no_key)["code"], 126, "{no_key:?}");
-    assert!(exit_of(&no_key)["error"].as_str().unwrap().contains("no trusted issuer key"), "{no_key:?}");
 }
