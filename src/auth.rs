@@ -97,6 +97,26 @@ pub(crate) fn save_session(data_dir: &Path, session: &AuthSession) -> Result<()>
     Ok(())
 }
 
+/// Clears a stale `paired_computer` entry when Loop Cloud rejects it with HTTP 401
+/// (e.g. after the computer was removed from the dashboard), only if origin and token still match.
+pub(crate) fn clear_paired_computer(data_dir: &Path, origin: &str, token: &str) {
+    let Ok(_operation) = account_lock(data_dir) else {
+        return;
+    };
+    let Some(mut session) = load_session(data_dir) else {
+        return;
+    };
+    if session.origin == origin
+        && session
+            .paired_computer
+            .as_ref()
+            .is_some_and(|p| p.token == token)
+    {
+        session.paired_computer = None;
+        let _ = save_session(data_dir, &session);
+    }
+}
+
 /// Seconds before the stored expiry at which a saved `loop login` access token counts as expired,
 /// so a hub call does not race the deadline.
 const ACCESS_TOKEN_EXPIRY_SKEW_SECS: u64 = 30;
@@ -571,27 +591,19 @@ pub async fn account_command(data_dir: &Path, args: &[String], json_mode: bool) 
             if !load_session(data_dir).is_some_and(|s| s.paired_computer.is_some()) {
                 let session = login_device(data_dir, DEFAULT_ORIGIN, false, false).await?;
                 save_session(data_dir, &session)?;
+                if session.paired_computer.is_some()
+                    && std::env::var_os("LOOP_NO_AUTOSTART").is_none()
+                {
+                    let _ = crate::autostart::enable_quiet(data_dir);
+                }
             }
         }
         "logout" => return cmd_logout(data_dir, &[], json_mode).await,
         _ => bail!("Usage: loop account status|login|logout"),
     }
-    let mut status = status_json(data_dir);
-    if let Some(owner) = load_session(data_dir)
-        .and_then(|s| s.paired_computer)
-        .and_then(|p| p.network_owner)
-    {
-        use loop_pipe::protocol::{DaemonData, DaemonRequest};
-        let req = DaemonRequest::Network { action: loop_pipe::network::Action::Status };
-        status["networkReady"] = json!(matches!(
-            loop_pipe::client::rpc_call(data_dir, &req).await,
-            Ok(DaemonData::Network(n)) if n.owner_endpoint == owner
-        ));
-    }
+    let status = status_json(data_dir);
     if json_mode {
         crate::print_json(&status);
-    } else if status["networkReady"] == false {
-        println!("Signed in. Waiting for your network owner.");
     } else if status["computerPaired"] == true {
         println!("Signed in to Loop.");
     } else if status["signedIn"] == true {
@@ -986,6 +998,13 @@ pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Res
     }
 
     save_session(data_dir, &session)?;
+    let autostart_enabled = if session.paired_computer.is_some()
+        && std::env::var_os("LOOP_NO_AUTOSTART").is_none()
+    {
+        crate::autostart::enable_quiet(data_dir).is_ok()
+    } else {
+        false
+    };
     if json_mode {
         crate::print_json(&json!({
             "ok": true,
@@ -993,6 +1012,7 @@ pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Res
             "expiresAt": session.expires_at,
             "daemonOnline": daemon.is_ok(),
             "computerPaired": session.paired_computer.is_some(),
+            "autostartEnabled": autostart_enabled,
             "defaultAccess": "My Loop",
             "authorizedAgents": authorized_agents,
             "tools": granted_tools,
@@ -1000,7 +1020,7 @@ pub async fn cmd_login(data_dir: &Path, args: &[String], json_mode: bool) -> Res
     } else {
         println!("Signed in to Loop ({}).", session.origin);
         if session.paired_computer.is_some() {
-            println!("This computer is added. Run `loop network status` to check.");
+            println!("This computer is added. Run `loop status` to check.");
         } else {
             println!("Signed in. Use `loop network join` to connect this computer.");
         }

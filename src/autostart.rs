@@ -311,6 +311,10 @@ mod imp {
     }
 }
 
+pub fn enable_quiet(data_dir: &Path) -> Result<Value> {
+    imp::enable(data_dir)
+}
+
 pub fn command(data_dir: &Path, args: &[String], json_mode: bool) -> Result<i32> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let res = match words.as_slice() {
