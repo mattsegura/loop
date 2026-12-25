@@ -22,7 +22,6 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use zeroize::Zeroizing;
 
 pub const DEFAULT_ORIGIN: &str = "https://useloop.sh";
 const OAUTH_SCOPE: &str = "mcp:tools";
@@ -36,6 +35,7 @@ pub struct AuthSession {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub expires_at: Option<u64>,
+    #[allow(dead_code)]
     pub token_endpoint: String,
     #[serde(default)]
     pub revocation_endpoint: Option<String>,
@@ -114,100 +114,6 @@ pub(crate) fn clear_paired_computer(data_dir: &Path, origin: &str, token: &str) 
     {
         session.paired_computer = None;
         let _ = save_session(data_dir, &session);
-    }
-}
-
-/// Seconds before the stored expiry at which a saved `loop login` access token counts as expired,
-/// so a hub call does not race the deadline.
-const ACCESS_TOKEN_EXPIRY_SKEW_SECS: u64 = 30;
-
-fn access_token_expired(session: &AuthSession, now: u64) -> bool {
-    session
-        .expires_at
-        .is_some_and(|exp| exp <= now.saturating_add(ACCESS_TOKEN_EXPIRY_SKEW_SECS))
-}
-
-/// Renews the saved `loop login` access token with its refresh token at the token endpoint saved
-/// by `loop login`, then saves the updated session atomically (0600). `stale_access_token` is the
-/// token the caller found expired or rejected: when another process already replaced it, the
-/// saved session is returned without another refresh. Tokens never appear in errors.
-pub async fn refresh_session(data_dir: &Path, stale_access_token: &str) -> Result<AuthSession> {
-    let _operation = account_lock(data_dir)?;
-    let mut session = load_session(data_dir)
-        .ok_or_else(|| anyhow!("Not signed in to Loop (run `loop login`)"))?;
-    if session.access_token != stale_access_token
-        && !access_token_expired(&session, now_unix_secs())
-    {
-        return Ok(session);
-    }
-    let refresh_token = session
-        .refresh_token
-        .clone()
-        .filter(|t| !t.trim().is_empty())
-        .ok_or_else(|| {
-            anyhow!("Your Loop sign-in expired and cannot be renewed. Run `loop login` again.")
-        })?;
-    let body = Zeroizing::new(form_encode(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", &refresh_token),
-        ("client_id", &session.client_id),
-    ]));
-    let resp = http_request(
-        "POST",
-        &session.token_endpoint,
-        &[
-            ("Content-Type", "application/x-www-form-urlencoded"),
-            ("Accept", "application/json"),
-        ],
-        Some(&body),
-    )
-    .await
-    .context("Could not renew your Loop sign-in")?;
-    drop(body);
-    let parsed: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
-    if !(200..300).contains(&resp.status) {
-        let code = parsed["error"].as_str().map(crate::sanitize_terminal_text).unwrap_or_default();
-        bail!(
-            "Loop did not renew your sign-in (code {}{}). Run `loop login` again.",
-            resp.status,
-            if code.is_empty() { String::new() } else { format!(": {code}") }
-        );
-    }
-    let access_token = parsed["access_token"]
-        .as_str()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| anyhow!("Loop did not send a renewed sign-in"))?;
-    let now = now_unix_secs();
-    session.access_token = access_token.to_string();
-    if let Some(rotated) = parsed["refresh_token"]
-        .as_str()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        session.refresh_token = Some(rotated.to_string());
-    }
-    session.expires_at = parsed["expires_in"].as_u64().map(|secs| now.saturating_add(secs));
-    save_session(data_dir, &session)?;
-    Ok(session)
-}
-
-/// Returns the saved `loop login` session for `origin`, renewing its access token first when the
-/// stored expiry has passed. A failed renewal keeps the saved session so the hub can answer 401.
-pub async fn current_session_for_origin(data_dir: &Path, origin: &str) -> Option<AuthSession> {
-    let session = load_session(data_dir)?;
-    if session.origin.trim().trim_end_matches('/') != origin.trim().trim_end_matches('/') {
-        return None;
-    }
-    if !access_token_expired(&session, now_unix_secs()) || session.refresh_token.is_none() {
-        return Some(session);
-    }
-    match refresh_session(data_dir, &session.access_token).await {
-        Ok(renewed) => Some(renewed),
-        Err(err) => {
-            eprintln!("Note: {err:#}");
-            Some(session)
-        }
     }
 }
 
@@ -1096,134 +1002,8 @@ pub async fn cmd_logout(data_dir: &Path, args: &[String], json_mode: bool) -> Re
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    /// One-shot mock OAuth token endpoint: reads one full request, answers `status` + `response`,
-    /// and returns the raw request text.
-    pub(crate) async fn spawn_mock_token_endpoint(
-        status: u16,
-        response: Value,
-    ) -> (String, tokio::task::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = sock.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&raw).to_string();
-                if let Some(idx) = text.find("\r\n\r\n") {
-                    let len = text[..idx]
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                        })
-                        .unwrap_or(0);
-                    if raw.len() >= idx + 4 + len {
-                        break;
-                    }
-                }
-            }
-            let body = response.to_string();
-            let resp = format!(
-                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-            String::from_utf8_lossy(&raw).to_string()
-        });
-        (format!("http://127.0.0.1:{}/oauth/token", addr.port()), handle)
-    }
-
-    pub(crate) fn test_session(origin: &str, token_endpoint: &str, expires_at: Option<u64>) -> AuthSession {
-        AuthSession {
-            origin: origin.into(),
-            client_id: "cid_test".into(),
-            access_token: "tok-old-access".into(),
-            refresh_token: Some("tok-refresh-1".into()),
-            expires_at,
-            token_endpoint: token_endpoint.into(),
-            revocation_endpoint: None,
-            signed_in_at: 1,
-            paired_computer: None,
-        }
-    }
-
-    fn temp_data_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "loop-auth-{tag}-{}",
-            hex_encode(&random_bytes::<8>().unwrap())
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[tokio::test]
-    async fn current_session_for_origin_renews_expired_access_token_and_saves_0600() {
-        let dir = temp_data_dir("renew");
-        let (token_ep, handle) = spawn_mock_token_endpoint(
-            200,
-            json!({"access_token": "tok-new-access", "refresh_token": "tok-refresh-2", "expires_in": 3600, "token_type": "Bearer"}),
-        )
-        .await;
-        save_session(&dir, &test_session("https://hub.example", &token_ep, Some(10))).unwrap();
-
-        let renewed = current_session_for_origin(&dir, "https://hub.example/").await.unwrap();
-        assert_eq!(renewed.access_token, "tok-new-access");
-        let raw = handle.await.unwrap();
-        assert!(raw.starts_with("POST /oauth/token HTTP/1.1"));
-        let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
-        assert!(body.contains("grant_type=refresh_token"), "{body}");
-        assert!(body.contains("refresh_token=tok-refresh-1"), "{body}");
-        assert!(body.contains("client_id=cid_test"), "{body}");
-
-        let saved = load_session(&dir).unwrap();
-        assert_eq!(saved.access_token, "tok-new-access");
-        assert_eq!(saved.refresh_token.as_deref(), Some("tok-refresh-2"));
-        assert!(saved.expires_at.unwrap() > now_unix_secs() + 3000);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dir.join("auth.json")).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-
-        // A token that is not expired is used as-is (no token endpoint call), and another origin
-        // never receives the saved session.
-        assert_eq!(
-            current_session_for_origin(&dir, "https://hub.example").await.unwrap().access_token,
-            "tok-new-access"
-        );
-        assert!(current_session_for_origin(&dir, "https://other.example").await.is_none());
-
-        // Another process already replaced the rejected token: no second refresh.
-        let again = refresh_session(&dir, "tok-old-access").await.unwrap();
-        assert_eq!(again.access_token, "tok-new-access");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn refresh_session_rejection_keeps_saved_session_and_hides_tokens() {
-        let dir = temp_data_dir("renew-fail");
-        let (token_ep, handle) =
-            spawn_mock_token_endpoint(400, json!({"error": "invalid_grant"})).await;
-        save_session(&dir, &test_session("https://hub.example", &token_ep, None)).unwrap();
-        let err = refresh_session(&dir, "tok-old-access").await.unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("invalid_grant") && msg.contains("loop login"), "{msg}");
-        assert!(!msg.contains("tok-refresh-1") && !msg.contains("tok-old-access"));
-        handle.await.unwrap();
-        assert_eq!(load_session(&dir).unwrap().access_token, "tok-old-access");
-        let _ = fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn parse_http_response_skips_100_and_proxy_connect() {

@@ -5,9 +5,6 @@
 //! `loop agents revoke <name>` to block one, or `loop agents allow <name>` to restore default access.
 //! No MCP request can choose an agent name or change permissions.
 use anyhow::{bail, ensure, Context, Result};
-use loop_pipe::envelope::{
-    capability_pattern_matches, normalize_http_path, parse_http_url, AutonomousEnvelope,
-};
 use loop_pipe::{
     client::{effective_access as rpc_effective_access, rpc_call},
     identity::{atomic_write_private, hex_encode, now_unix_secs, random_bytes, short_device_id},
@@ -106,86 +103,6 @@ pub fn validate(name: &str) -> Result<()> {
         validate_target_name(name)? == name && name.len() <= 36,
         "Use a short lowercase agent name"
     );
-    Ok(())
-}
-
-/// Applies a signed capability envelope to an MCP tool call before any daemon/network work.
-pub fn enforce_capability_call(
-    envelope: &AutonomousEnvelope,
-    name: &str,
-    args: &Value,
-) -> Result<()> {
-    if matches!(
-        name,
-        "loop__search"
-            | "loop_search"
-            | "status"
-            | "find_apps"
-            | "loop__inspect"
-            | "loop_inspect"
-            | "get_app"
-    ) {
-        return Ok(());
-    }
-    let nested = args.get("arguments").unwrap_or(args);
-    let tool = args
-        .get("tool")
-        .or_else(|| args.get("app"))
-        .or_else(|| args.get("target"))
-        .and_then(Value::as_str)
-        .unwrap_or(name);
-    let app = tool.split_once("__").map_or(tool, |(app, _)| app);
-    let short_app = app.rsplit('/').next().unwrap_or(app);
-
-    let mut destination_host = nested
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if destination_host.is_none() {
-        for key in ["url", "path"] {
-            if let Some(raw) = nested.get(key).and_then(Value::as_str) {
-                if raw.starts_with("http://") || raw.starts_with("https://") {
-                    destination_host = Some(parse_http_url(raw)?.host);
-                    break;
-                }
-            }
-        }
-    }
-    let permitted = envelope.network.allowed_hosts.iter().any(|pattern| {
-        capability_pattern_matches(tool, pattern)
-            || capability_pattern_matches(app, pattern)
-            || capability_pattern_matches(short_app, pattern)
-            || destination_host
-                .as_deref()
-                .is_some_and(|host| capability_pattern_matches(host, pattern))
-    });
-    ensure!(
-        permitted,
-        "Signed capability token does not allow tool or host \"{tool}\""
-    );
-
-    if let Some(method) = nested.get("method").and_then(Value::as_str) {
-        ensure!(
-            envelope
-                .network
-                .allowed_methods
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(method)),
-            "Signed capability token does not allow HTTP method {method}"
-        );
-    }
-    if let Some(path) = nested.get("path").and_then(Value::as_str) {
-        let normalized = normalize_http_path(path);
-        ensure!(
-            !envelope
-                .network
-                .denied_path_prefixes
-                .iter()
-                .any(|denied| normalized == *denied
-                    || normalized.starts_with(&format!("{}/", denied.trim_end_matches('/')))),
-            "Signed capability token denies request path"
-        );
-    }
     Ok(())
 }
 

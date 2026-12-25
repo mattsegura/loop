@@ -113,8 +113,8 @@ fn mcp_call_peer_mismatch(
     (actual != expected).then(|| {
         format!(
             "peer \"{}\" does not match target \"{}\"",
-            crate::proxy::sanitize_terminal_text(peer),
-            crate::proxy::sanitize_terminal_text(target)
+            crate::sys::sanitize_terminal_text(peer),
+            crate::sys::sanitize_terminal_text(target)
         )
     })
 }
@@ -1216,13 +1216,7 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             operation_id,
             peer,
             cwd,
-            capability_token,
         } => {
-            let capability =
-                match crate::daemon::verify_socket_capability(capability_token.as_deref()) {
-                    Ok(capability) => capability,
-                    Err(err) => return DaemonReply::err(format!("{err:#}")),
-                };
             let default_exec_cwd = match cwd.as_deref().map(validate_mcp_call_cwd).transpose() {
                 Ok(dir) => dir,
                 Err(err) => return DaemonReply::err(format!("{err:#}")),
@@ -1239,7 +1233,6 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
             }
             let context = crate::daemon::McpCallContext {
                 default_exec_cwd,
-                capability,
             };
             let agent_name = agent
                 .as_deref()
@@ -1280,16 +1273,6 @@ pub(crate) async fn handle_local_rpc(shared: SharedDaemon, req: DaemonRequest) -
                 Err(e) => DaemonReply::err(e.to_string()),
             }
         }
-
-        DaemonRequest::EnvelopeStatus { envelope_id } => DaemonReply::ok(DaemonData::Report {
-            report: serde_json::json!({
-                "ok": true,
-                "envelope_id": envelope_id,
-                "active": false,
-                "schema_version": 1,
-                "max_attenuation_depth": crate::envelope::MAX_ATTENUATION_DEPTH,
-            }),
-        }),
 
         DaemonRequest::RunCommand { .. }
         | DaemonRequest::OpenMcp { .. }

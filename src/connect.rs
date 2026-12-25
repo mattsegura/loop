@@ -458,15 +458,8 @@ impl Link {
             let profile = Profile::active(&self.root, "hosted").map_err(|_| {
                 DispatchError::BeforeStart("Cloud access is disabled on this computer.".into())
             })?;
-            let shared = is_work_action(tool_name);
-            if shared {
-                if !shell::allowed(&profile) || !args.is_object() {
-                    return Err(DispatchError::BeforeStart("Full owner access and object inputs required.".into()));
-                }
-            } else {
-                shell::validate(&profile, tool_name, args)
-                    .map_err(|e| DispatchError::BeforeStart(e.to_string()))?;
-            }
+            shell::validate(&profile, tool_name, args)
+                .map_err(|e| DispatchError::BeforeStart(e.to_string()))?;
             let start = self
                 .request("/api/connect/relay/start", Some(json!({"callId":call_id})))
                 .await
@@ -481,12 +474,10 @@ impl Link {
                         .unwrap_or_else(|| "cloud rejected start confirmation".into())
                 }));
             }
-            let result = if shared {
-                run_work_action(&self.root, tool_name, args).await
-            } else {
-                let params = json!({"name":tool_name,"arguments":args});
-                mcp::call(&self.root, "hosted", &params).await
-            }.map_err(|e| DispatchError::PostRun(e.to_string()))?;
+            let params = json!({"name":tool_name,"arguments":args});
+            let result = mcp::call(&self.root, "hosted", &params)
+                .await
+                .map_err(|e| DispatchError::PostRun(e.to_string()))?;
             if !self.active() {
                 return Err(DispatchError::Ambiguous(
                     "device disconnected after running the computer action".into(),
@@ -774,22 +765,6 @@ fn build_hosted_run_args(app: &HostedApp, tool_name: &str, args: &Value) -> Resu
     }))
 }
 
-// These actions share the same signed owner-only computer boundary as file
-// access. They cannot be invoked via an app name or a guest profile.
-fn is_work_action(name: &str) -> bool {
-    matches!(name, "work" | "next_check")
-}
-
-async fn run_work_action(root: &std::path::Path, name: &str, args: &Value) -> Result<Value> {
-    let profile = Profile::active(root, "hosted")?;
-    ensure!(shell::allowed(&profile), "Full owner access required");
-    match name {
-        "work" => mcp::trusted_work(root, "hosted", args.clone()).await,
-        "next_check" => crate::reason::analyze(args),
-        _ => bail!("Unknown work action"),
-    }
-}
-
 fn relay_outcome(result: &Value) -> Value {
     json!({
         "status": result["status"],
@@ -811,10 +786,6 @@ fn format_computer_tool_result(tool_name: &str, result: Value) -> Result<Value> 
         // A background job has no stdout/stderr to print: its state is the answer.
         _ if matches!(tool_name, "job" | "stop_job") || result["background"] == true => json!({
             "content":[{"type":"text","text":result.to_string()}], "isError":is_error
-        }),
-        "work" | "next_check" => json!({
-            "content":[{"type":"text","text":result.to_string()}],
-            "structuredContent":result, "isError":is_error
         }),
         "read_file" => {
             let content = result["content"].as_str().unwrap_or("");
@@ -838,7 +809,7 @@ fn format_computer_tool_result(tool_name: &str, result: Value) -> Result<Value> 
     };
     if formatted.get("structuredContent").is_none() {
         formatted["structuredContent"] = outcome;
-    } else if !is_work_action(tool_name) {
+    } else {
         formatted["_meta"] = json!({"loop/outcome":outcome});
     }
     let size = formatted.to_string().len();
@@ -976,8 +947,7 @@ fn check_envelope<'a>(c: &'a Value, p: &Pair) -> Result<(&'a str, &'a str)> {
     .map_err(|_| anyhow::anyhow!("Invalid relay signature"))?;
     let v: Value = serde_json::from_slice(&URL.decode(encoded)?)?;
     let conn_ok = if conn_id == CONNECTION {
-        v["profile"] == "all" && v["caller"]["ownerFullAccess"] == true
-            && (shell::is_tool(name) || is_work_action(name))
+        v["profile"] == "all" && v["caller"]["ownerFullAccess"] == true && shell::is_tool(name)
     } else if is_valid_core_conn_id(conn_id) {
         v["profile"].as_str().is_some_and(|s| !s.trim().is_empty())
     } else {
@@ -1085,23 +1055,15 @@ pub async fn serve(root: PathBuf, target_changes: Arc<Notify>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn paired_owner_work_uses_same_store_and_revocation_blocks_access() {
-        let root = std::env::temp_dir().join(format!("loop-work-relay-{}", loop_pipe::identity::hex_encode(&loop_pipe::identity::random_bytes::<10>().unwrap())));
-        loop_pipe::sys::ensure_private_dir(&root).unwrap();
-        let request = json!({"action":"remember","revision":0,"project":"case","key":"units","text":"meters","source":"fixture"});
-        let saved = run_work_action(&root,"work",&request).await.unwrap();
-        assert_eq!(saved["revision"],1);
-        let query = json!({"action":"recall","project":"case"});
-        let r = crate::work::execute(&root,"local",query.clone()).unwrap();
-        assert_eq!(r["facts"]["units"]["text"],"meters");
-        let reply=format_computer_tool_result("work",r).unwrap();
-        assert_eq!(reply["structuredContent"]["revision"],1);
-        let verified = format_computer_tool_result("write_file",json!({"ok":true,"verification":{"verified":true}})).unwrap();
-        assert_eq!(verified["structuredContent"]["verification"]["verified"],true);
-        crate::profiles::revoke_agent(&root,"hosted").unwrap();
-        assert!(run_work_action(&root,"work",&query).await.is_err());
-        std::fs::remove_dir_all(root).unwrap();
+
+    #[test]
+    fn write_file_verification_passes_through_structured_content() {
+        let verified = format_computer_tool_result(
+            "write_file",
+            json!({"ok":true,"verification":{"verified":true}}),
+        )
+        .unwrap();
+        assert_eq!(verified["structuredContent"]["verification"]["verified"], true);
     }
 
     #[test]
@@ -1125,15 +1087,6 @@ mod tests {
         };
         let mut good = make(&claims);
         assert_eq!(check_envelope(&good, &pair).unwrap(), ("loop_core", "exec"));
-        for name in ["work", "next_check"] {
-            let mut work = claims.clone();
-            work["toolName"] = json!(name);
-            assert_eq!(check_envelope(&make(&work), &pair).unwrap(), ("loop_core", name));
-            work["caller"]["ownerFullAccess"] = json!(false);
-            assert!(check_envelope(&make(&work), &pair).is_err());
-            work["caller"] = json!({"kind":"guests_agent","ownerFullAccess":true});
-            assert!(check_envelope(&make(&work), &pair).is_err());
-        }
         good["toolName"] = json!("run");
         assert!(check_envelope(&good, &pair).is_err());
         for (field, value) in [
